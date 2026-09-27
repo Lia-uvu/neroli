@@ -4,6 +4,24 @@
 > 不写下来，下一个 session 的维护者就得重新考古一遍。
 > 日常巡检入口：`bin/status.sh`（只读体检，专抓"该发生的没发生"）。
 
+## 2026-09-27 ChatGPT.app 更新后内置 Codex 路径变化
+
+**症状**：白天 auto-cards 从 01:03 起连续报 `No such file or directory: 'codex'`；13:00
+nightly 的 last24 summary 同型失败并保留上一版，但其余步骤正常收尾。交互 shell 运行
+`bin/status.sh` 又显示 codex 可达，容易误判为瞬时故障。
+
+**根因**：ChatGPT.app 更新把内置 CLI 从旧的 `Contents/Resources/codex` 移到
+`Contents/Resources/codex-cli/bin/codex`（实际二进制位于内层 CodexCLI.app）。launchd 的
+固定 PATH 不含交互 shell 的 NVM bin；`_codex_bin` 不认识新 App 布局后回退成裸 `codex`。
+因此 shell 体检能找到 NVM 安装，launchd 任务却找不到同名命令。
+
+**修复**：`_codex_bin` 同时识别 ChatGPT.app / Codex.app 的当前 wrapper、内层二进制和旧路径，
+保持显式环境变量与 PATH 的既有优先级；新增无 PATH 时发现当前 App 布局的回归测试。修复后补跑
+积压 auto-cards，并重建 last24 summary。
+
+**教训**：运行时依赖排障必须用服务同款 PATH 复现；交互 shell 的 `which codex` 不能证明
+launchd 可达。App 内置路径属于会随版本漂移的兼容面，至少要覆盖当前与前一布局。
+
 ## 2026-09-18 实体裁判模型失效，索引连续软降级
 
 **症状**：nightly 连续正常收尾，但 `rebuild index` 的 `resolve` 从 9 月 11 日起一直是

@@ -12,7 +12,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from model import CLIModel, _build_codex_cmd_with_effort, default_codex_command
+from model import CLIModel, _build_codex_cmd_with_effort, _codex_bin, default_codex_command
 
 
 class CLIModelSuccessArtifactTest(unittest.TestCase):
@@ -85,6 +85,13 @@ class CLIModelSuccessArtifactTest(unittest.TestCase):
 
 
 class CodexCommandTest(unittest.TestCase):
+    def test_codex_bin_finds_current_chatgpt_app_layout_without_path(self):
+        current = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
+        with mock.patch.dict("model.os.environ", {}, clear=True), \
+                mock.patch("model.shutil.which", return_value=None), \
+                mock.patch("model.os.path.exists", side_effect=lambda path: path == current):
+            self.assertEqual(_codex_bin(), current)
+
     def assert_uses_minimal_instructions(self, command: str):
         argv = shlex.split(command)
         overrides = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-c"]

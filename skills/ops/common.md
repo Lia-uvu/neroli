@@ -38,7 +38,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.recall-watch-cards
 
 `codex` 丢失时的表现：ingest watcher 和 cards rebuild 正常运行（无模型调用），但 card watcher 的 `auto-cards`、last24 summary、实体去重、nightly curator 失败（日志报 `No such file or directory: 'codex'`）。`cards-last-24.md` 照常刷新，**只是不再产出新卡/新 summary**——容易误判为"一切正常"。
 
-`settings.model_access.provider=cli` 且 `cli_cmd` 为空时默认走 codex；填了 `cli_cmd`（如 `claude -p`）则用自定义命令，不依赖 codex。查找顺序：`$CLAUDE_MEMORY_CODEX_BIN` → PATH → ChatGPT.app/Codex.app 内置路径 → 裸 `codex`（见 `src/model.py:_codex_bin`）。
+`settings.model_access.provider=cli` 且 `cli_cmd` 为空时默认走 codex；填了 `cli_cmd`（如 `claude -p`）则用自定义命令，不依赖 codex。查找顺序：`$CLAUDE_MEMORY_CODEX_BIN` → PATH → ChatGPT.app/Codex.app 内置路径（兼容旧的 `Resources/codex` 与当前 `Resources/codex-cli/...` 布局）→ 裸 `codex`（见 `src/model.py:_codex_bin`）。
 
 默认 codex 命令会通过 `model_instructions_file` 指向仓库内的
 `prompts/minimal-instructions.txt`（运行时解析成绝对路径），以 `.` 替换 Codex 内置的
