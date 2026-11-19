@@ -54,6 +54,16 @@ class CardRef:
 
 
 @dataclass
+class SearchDiagnostics:
+    """Observable route counts for one keyword search."""
+
+    query_terms: list[str] | None = None
+    exact_and_count: int = 0
+    or_fallback_count: int = 0
+    tag_fallback_count: int = 0
+
+
+@dataclass
 class CardDetail:
     card_id: str
     session_id: str
@@ -69,6 +79,17 @@ class CardDetail:
     @property
     def local_time(self) -> str:
         return format_local_timestamp(self.timestamp)
+
+
+@dataclass
+class BranchTrajectory:
+    """One deterministic root-to-branch Card trajectory selected from search hits."""
+
+    root_session_id: str
+    branch_session_id: str
+    tree_hit_count: int
+    branch_hit_count: int
+    cards: list[CardDetail]
 
 
 def _subtree_ids(conn: sqlite3.Connection, cluster_id: str) -> list[str]:
@@ -272,6 +293,7 @@ def search(
     viewer: str | None = None,
     since: str | None = None,
     until: str | None = None,
+    diagnostics: SearchDiagnostics | None = None,
 ) -> list[CardRef]:
     """FTS 关键词检索（jieba 分词）＋ tag 匹配。
 
@@ -289,9 +311,15 @@ def search(
     since / until 是 ISO 日期或时间戳，按 cards.timestamp 过滤。
     """
     exprs, flat_tokens = _jieba_query_exprs(query)
+    if diagnostics is not None:
+        diagnostics.query_terms = list(dict.fromkeys(flat_tokens))
     if not exprs:
         return []
-    and_expr = " ".join(exprs)
+    # FTS5 accepts implicit AND between plain phrases, but not reliably when a
+    # phrase is followed by a parenthesized OR expansion (for example
+    # ``"蜈蚣" ("吸尘器" OR "吸尘")``).  Keep the intended AND-first semantics
+    # explicit so query-side jieba expansion cannot produce invalid grammar.
+    and_expr = " AND ".join(exprs)
     # 补位一路带 * 前缀匹配：索引侧切成长词（"梧桐树"）时，查"梧桐"也能照到
     or_expr = " OR ".join(f"{_quote_fts(t)}*" for t in flat_tokens)
     viewer_room = _viewer_room(viewer)
@@ -341,10 +369,15 @@ def search(
                 best[r["card_id"]] = (r["rank"], r)
         return [r for _, r in sorted(best.values(), key=lambda t: t[0])]
 
-    ordered = _dedupe(_both_routes(and_expr), set())
+    ordered = _dedupe(_both_routes(and_expr), set())[:limit]
+    if diagnostics is not None:
+        diagnostics.exact_and_count = len(ordered)
     seen = {r["card_id"] for r in ordered}
     if len(ordered) < limit:
-        ordered += _dedupe(_both_routes(or_expr), seen)
+        fallback_rows = _dedupe(_both_routes(or_expr), seen)[: limit - len(ordered)]
+        ordered += fallback_rows
+        if diagnostics is not None:
+            diagnostics.or_fallback_count = len(fallback_rows)
         seen = {r["card_id"] for r in ordered}
 
     out: list[CardRef] = []
@@ -373,13 +406,166 @@ def search(
             """,
             [f"%{t}%" for t in terms] + list(visible_params) + time_params + [limit],
         ).fetchall()
-        out += [
+        tag_hits = [
             CardRef(r["card_id"], r["timestamp"], r["headline"], r["room"],
                     why=f"tag: {r['hit_tags']}")
             for r in rows if r["card_id"] not in seen
         ][: limit - len(out)]
+        out += tag_hits
+        if diagnostics is not None:
+            diagnostics.tag_fallback_count = len(tag_hits)
 
     return out[:limit]
+
+
+def search_branch_trajectory(
+    conn: sqlite3.Connection,
+    hits: list[CardRef],
+    viewer: str | None = None,
+) -> BranchTrajectory | None:
+    """Pick the best canonical conversation tree and its smallest matching path.
+
+    Only Cards with ``card_nodes`` membership participate; legacy Cards are not
+    guessed into a conversation tree. First choose the root tree containing the
+    most distinct search hits. Within it, each Card branch is a candidate
+    root-to-branch trajectory: maximize hits on that trajectory, then minimize
+    the number of visible Cards. Search rank and stable IDs break remaining ties.
+    """
+    if not hits:
+        return None
+    hit_rank = {hit.card_id: rank for rank, hit in enumerate(hits)}
+    placeholders = ",".join("?" for _ in hit_rank)
+    rows = conn.execute(
+        f"""
+        SELECT DISTINCT c.card_id, branch.session_id
+        FROM cards c
+        JOIN card_nodes membership ON membership.card_id = c.card_id
+        JOIN conversation_card_branches branch ON branch.session_id = c.session_id
+        WHERE c.card_id IN ({placeholders})
+        """,
+        list(hit_rank),
+    ).fetchall()
+    if not rows:
+        return None
+
+    branch_rows = conn.execute(
+        "SELECT session_id, parent_session_id FROM conversation_card_branches"
+    ).fetchall()
+    parents = {row["session_id"]: row["parent_session_id"] for row in branch_rows}
+
+    def lineage(session_id: str) -> tuple[str, ...]:
+        path: list[str] = []
+        seen: set[str] = set()
+        current: str | None = session_id
+        while current is not None:
+            if current in seen:
+                raise ValueError(f"conversation Card branch cycle at {current}")
+            seen.add(current)
+            path.append(current)
+            current = parents.get(current)
+        path.reverse()
+        return tuple(path)
+
+    hit_branch = {row["card_id"]: row["session_id"] for row in rows}
+    tree_hits: dict[str, list[str]] = {}
+    for card_id, session_id in hit_branch.items():
+        root = lineage(session_id)[0]
+        tree_hits.setdefault(root, []).append(card_id)
+    chosen_root, chosen_tree_hits = min(
+        tree_hits.items(),
+        key=lambda item: (-len(item[1]), min(hit_rank[card_id] for card_id in item[1]), item[0]),
+    )
+
+    visible_clause, visible_params = card_visible_clause(viewer, "c")
+
+    def trajectory_cards(branch_id: str, path: tuple[str, ...]) -> list[CardDetail]:
+        branch_order = {session_id: index for index, session_id in enumerate(path)}
+        branch_ph = ",".join("?" for _ in path)
+        tips = conn.execute(
+            """
+            SELECT n.node_id, n.parent_node_id
+            FROM conversation_nodes n
+            JOIN conversation_node_branches owned ON owned.node_id = n.node_id
+            WHERE owned.session_id = ?
+              AND NOT EXISTS (
+                SELECT 1
+                FROM conversation_nodes child
+                JOIN conversation_node_branches child_owned
+                  ON child_owned.node_id = child.node_id
+                WHERE child.parent_node_id = n.node_id
+                  AND child_owned.session_id = owned.session_id
+              )
+            """,
+            (branch_id,),
+        ).fetchall()
+        if len(tips) != 1:
+            raise ValueError(
+                f"conversation Card branch {branch_id} must have one owned tip, found {len(tips)}"
+            )
+        card_rows = conn.execute(
+            f"""
+            WITH RECURSIVE node_path(node_id, parent_node_id) AS (
+              SELECT node_id, parent_node_id FROM conversation_nodes WHERE node_id = ?
+              UNION ALL
+              SELECT parent.node_id, parent.parent_node_id
+              FROM conversation_nodes parent
+              JOIN node_path child ON parent.node_id = child.parent_node_id
+            )
+            SELECT c.card_id, c.session_id, c.turn_start, c.timestamp
+            FROM cards c
+            JOIN card_nodes membership ON membership.card_id = c.card_id
+            JOIN node_path ON node_path.node_id = membership.node_id
+            WHERE c.session_id IN ({branch_ph}) AND {visible_clause}
+            GROUP BY c.card_id
+            """,
+            [tips[0]["node_id"], *path, *visible_params],
+        ).fetchall()
+        card_rows = sorted(
+            card_rows,
+            key=lambda row: (
+                branch_order[row["session_id"]],
+                row["turn_start"] if row["turn_start"] is not None else 0,
+                row["timestamp"] or "",
+                row["card_id"],
+            ),
+        )
+        return [
+            detail
+            for row in card_rows
+            if (detail := card_detail(conn, row["card_id"], viewer=viewer)) is not None
+        ]
+
+    candidates: list[tuple[tuple, str, list[str], list[CardDetail]]] = []
+    for branch_id in parents:
+        path = lineage(branch_id)
+        if path[0] != chosen_root:
+            continue
+        path_set = set(path)
+        matching = [
+            card_id for card_id in chosen_tree_hits
+            if hit_branch[card_id] in path_set
+        ]
+        if not matching:
+            continue
+        cards = trajectory_cards(branch_id, path)
+        score = (
+            -len(matching),
+            len(cards),
+            min(hit_rank[card_id] for card_id in matching),
+            branch_id,
+        )
+        candidates.append((score, branch_id, matching, cards))
+
+    if not candidates:
+        return None
+    _, branch_id, matching, cards = min(candidates, key=lambda item: item[0])
+    return BranchTrajectory(
+        root_session_id=chosen_root,
+        branch_session_id=branch_id,
+        tree_hit_count=len(chosen_tree_hits),
+        branch_hit_count=len(matching),
+        cards=cards,
+    )
 
 
 def semantic_search(
@@ -552,11 +738,11 @@ def _print_communities(rows: list[Community]) -> None:
         print(f"📁 [{c.cluster_id}] {c.size:>3}卡 {rng} ({kind})  {c.summary[:44]}")
 
 
-def _print_cards(rows: list[CardRef]) -> None:
+def _print_cards(rows: list[CardRef] | list[CardDetail]) -> None:
     for r in rows:
         print(f"📄 {r.card_id}  {r.local_time}  [{r.room}] {r.headline}")
-        if r.why:
-            print(f"    ⌙ {r.why}")
+        if why := getattr(r, "why", ""):
+            print(f"    ⌙ {why}")
 
 
 def _log_access(conn: sqlite3.Connection, card_id: str, viewer: str | None) -> None:
@@ -608,6 +794,8 @@ def _main() -> None:
     ap.add_argument("--before", nargs="?", const="all", metavar="N|all",
                     help="配合 --card：列同 session 此前 N 张卡；省略 N 或写 all 列全部")
     ap.add_argument("--sem", action="store_true", help="语义检索（向量相似度），关键词失手时用")
+    ap.add_argument("--branch", action="store_true",
+                    help="搜索后选命中最多的 canonical conversation tree，并列最小命中分支轨迹")
     ap.add_argument("--wander", nargs="?", const=3, type=int, metavar="N",
                     help="随手翻 N 张冷卡（默认 3，偏向没被翻过的旧卡）")
     ap.add_argument("--expand", type=int, metavar="N",
@@ -626,6 +814,8 @@ def _main() -> None:
             ap.error("--before 需要正整数或 all")
     if args.before is not None and not args.card:
         ap.error("--before 需要配合 --card ID")
+    if args.branch and not args.query:
+        ap.error("--branch 需要配合关键词查询")
     conn = connect()
 
     if args.top:
@@ -688,9 +878,18 @@ def _main() -> None:
                           since=args.since, until=args.until)
         if not hits:
             print("（无命中）" + ("" if args.sem else "；试试 --sem 语义检索"))
-        _print_cards(hits)
-        for ref in hits[: args.expand or 0]:
-            d = card_detail(conn, ref.card_id, viewer=args.viewer)
+        trajectory = search_branch_trajectory(conn, hits, viewer=args.viewer) if args.branch else None
+        if args.branch and trajectory is None and hits:
+            print("（命中卡没有 canonical conversation tree 轨迹）")
+        shown = trajectory.cards if trajectory is not None else ([] if args.branch else hits)
+        if trajectory is not None:
+            print(
+                f"── conversation tree 命中 {trajectory.tree_hit_count} 张；"
+                f"最小分支命中 {trajectory.branch_hit_count} 张，轨迹 {len(trajectory.cards)} 张 ──"
+            )
+        _print_cards(shown)
+        for ref in shown[: args.expand or 0]:
+            d = ref if isinstance(ref, CardDetail) else card_detail(conn, ref.card_id, viewer=args.viewer)
             if d is None:
                 continue
             _log_access(conn, d.card_id, args.viewer)

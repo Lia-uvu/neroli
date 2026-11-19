@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -52,6 +53,36 @@ class NeroliMcpServerTest(unittest.TestCase):
                 private="只有 den 能看的细节",
                 turns=(1, 2),
             ),
+        )
+        writable.execute(
+            """
+            INSERT INTO conversation_nodes
+            (node_id, source, room, native_node_id, parent_node_id,
+             occurred_at, kind, source_type, role, text, message_json)
+            VALUES ('den-history-user', 'porch', 'den', 'history-user', NULL,
+                    '2026-10-24T00:45:00Z', 'message', 'message', 'user',
+                    '家里突然出现一只蜈蚣', '{}')
+            """
+        )
+        writable.execute(
+            """
+            INSERT INTO conversation_nodes
+            (node_id, source, room, native_node_id, parent_node_id,
+             occurred_at, kind, source_type, role, text, message_json)
+            VALUES ('den-history-assistant', 'porch', 'den', 'history-assistant',
+                    'den-history-user', '2026-10-24T00:46:00Z', 'message',
+                    'message', 'assistant', '用吸尘器处理了它', '{}')
+            """
+        )
+        writable.execute(
+            """
+            INSERT INTO conversation_observations
+            (observation_id, source, room, native_context_id, kind, observed_at,
+             node_id, native_node_id, payload_json)
+            VALUES ('den-history-observation', 'porch', 'den', 'den-context',
+                    'cursor', '2026-10-24T00:47:00Z', 'den-history-assistant',
+                    'history-assistant', '{}')
+            """
         )
         db.insert_card(
             writable,
@@ -127,7 +158,9 @@ class NeroliMcpServerTest(unittest.TestCase):
         result = mcp_server.call_tool(self.conn, default_viewer, name, arguments)
         if result.get("isError"):
             return result
-        return json.loads(result["content"][0]["text"])
+        text_payload = json.loads(result["content"][0]["text"])
+        self.assertEqual(result["structuredContent"], text_payload)
+        return result["structuredContent"]
 
     def test_server_connection_is_query_only(self) -> None:
         with self.assertRaises(sqlite3.OperationalError):
@@ -150,6 +183,7 @@ class NeroliMcpServerTest(unittest.TestCase):
         self.assertEqual(
             {tool["name"] for tool in listed["result"]["tools"]},
             {
+                "neroli_recall",
                 "neroli_search",
                 "neroli_card",
                 "neroli_session_context",
@@ -226,6 +260,73 @@ class NeroliMcpServerTest(unittest.TestCase):
             [item["card_id"] for item in before["expanded_cards"]], ["den#1"]
         )
 
+    def test_home_recall_combines_cards_with_cross_room_history_snippets(self) -> None:
+        recalled = self.call(
+            "neroli_recall",
+            {
+                "viewer": "workshop",
+                "query": "蜈蚣 吸尘器",
+                "history_room": "den",
+                "limit": 4,
+                "history_limit": 3,
+                "expand": 0,
+            },
+        )
+
+        self.assertEqual(recalled["routes"], ["cards", "home_history"])
+        self.assertEqual(recalled["history_search"]["scope"], "den")
+        self.assertEqual(recalled["history_search"]["count"], 1)
+        context = recalled["history_search"]["contexts"][0]
+        self.assertEqual(context["room"], "den")
+        self.assertIn("吸尘器", context["snippet"])
+
+        missing_scope = mcp_server.call_tool(
+            self.conn,
+            None,
+            "neroli_recall",
+            {"viewer": "workshop", "query": "蜈蚣 吸尘器"},
+        )
+        self.assertTrue(missing_scope["isError"])
+        self.assertIn("history_room must be", missing_scope["content"][0]["text"])
+
+    def test_card_search_degrades_to_terms_and_reports_why(self) -> None:
+        real_search = mcp_server.retrieval.search
+
+        def fail_combined(conn, query, **kwargs):
+            if query == "礼物 吸尘器":
+                raise sqlite3.OperationalError("simulated FTS grammar failure")
+            return real_search(conn, query, **kwargs)
+
+        with mock.patch.object(
+            mcp_server.retrieval, "search", side_effect=fail_combined
+        ):
+            result = self.call(
+                "neroli_search",
+                {"viewer": "den", "query": "礼物 吸尘器", "expand": 0},
+            )
+
+        self.assertEqual(result["search_mode"], "term_fallback")
+        self.assertIn("OperationalError", result["warning"])
+        self.assertIn("den#1", [item["card_id"] for item in result["cards"]])
+        self.assertEqual(result["match_counts"]["term_fallback"], len(result["cards"]))
+
+    def test_card_search_reports_broader_fallback_results(self) -> None:
+        result = self.call(
+            "neroli_search",
+            {
+                "viewer": "den",
+                "query": "礼物 q7v9z2k4m8",
+                "limit": 4,
+                "expand": 0,
+            },
+        )
+
+        self.assertEqual(result["search_mode"], "or_fallback")
+        self.assertIn("q7v9z2k4m8", result["query_terms"])
+        self.assertEqual(result["match_counts"]["exact_and"], 0)
+        self.assertGreater(result["match_counts"]["or_fallback"], 0)
+        self.assertIn("may not satisfy every query term", result["warning"])
+
     def test_wander_and_recent_can_expand_results(self) -> None:
         wandered = self.call(
             "neroli_wander", {"viewer": "den", "limit": 2, "expand": 2}
@@ -255,6 +356,47 @@ class NeroliMcpServerTest(unittest.TestCase):
         )
         self.assertTrue(result["isError"])
         self.assertIn("unknown arguments", result["content"][0]["text"])
+        self.assertEqual(
+            result["structuredContent"]["error"]["message"],
+            result["content"][0]["text"],
+        )
+
+    def test_invalid_or_reversed_time_range_is_an_input_error(self) -> None:
+        malformed = mcp_server.call_tool(
+            self.conn,
+            None,
+            "neroli_recent",
+            {"viewer": "den", "since": "not-a-date"},
+        )
+        self.assertTrue(malformed["isError"])
+        self.assertIn("valid YYYY-MM-DD", malformed["content"][0]["text"])
+
+        reversed_range = mcp_server.call_tool(
+            self.conn,
+            None,
+            "neroli_search",
+            {
+                "viewer": "den",
+                "query": "礼物",
+                "since": "2026-08-04",
+                "until": "2026-08-01",
+            },
+        )
+        self.assertTrue(reversed_range["isError"])
+        self.assertIn("since must not be later", reversed_range["content"][0]["text"])
+
+    def test_timestamp_offsets_are_normalized_before_search(self) -> None:
+        result = self.call(
+            "neroli_recent",
+            {
+                "viewer": "den",
+                "since": "2026-08-03T17:00:00+08:00",
+                "until": "2026-08-03T19:00:00+08:00",
+                "limit": 10,
+                "expand": 0,
+            },
+        )
+        self.assertEqual(result["count"], 3)
 
     def test_startup_viewer_is_only_a_compatibility_default(self) -> None:
         inherited = self.call("neroli_card", {"card_id": "den#1"}, default_viewer="den")
