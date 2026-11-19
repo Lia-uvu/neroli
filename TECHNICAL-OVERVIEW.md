@@ -52,13 +52,11 @@ views that can be rebuilt.
 ## 1. Source-neutral conversation capture
 
 Neroli does not make an agent runtime's session format its own data model. A source
-adapter translates native records into one of two public contracts:
-
-- [`neroli-conversation-tree-v1`](docs/conversation-tree-adapter-contract.md) accepts
-  incremental immutable nodes, at most one authoritative parent per node, and optional
-  append-only observations;
-- [`neroli-normalized-v2`](docs/normalized-adapter-contract.md) remains a compatibility
-  path for sources that deliver complete linear trajectories.
+adapter translates native records into the canonical structured contract
+[`neroli-conversation-tree-v1`](docs/conversation-tree-adapter-contract.md), which
+accepts incremental immutable nodes, at most one authoritative parent per node, and
+optional append-only observations (the legacy `neroli-normalized-v2` draft format is
+retired).
 
 The tree contract stores a plain conversation forest. It does not label a branch as
 main, active, preferred, continued, abandoned, or withdrawn. A parent edge is a source
@@ -236,12 +234,14 @@ eligible same-workspace Card. This keeps transcript access more restricted than 
 access and makes search results explainable through headlines, snippets, tags, and
 Card IDs.
 
-For agent runtimes, the read-only MCP surface exposes keyword search, Card detail,
-same-room raw turns, bounded session context, time browsing, and low-frequency
+For agent runtimes, the thin read-only MCP surface exposes keyword/semantic/auto search,
+trajectory lookup, Card detail, room-owned raw transcript nodes (`include_raw` +
+`raw_context_turns`), sibling session context, time browsing, and low-frequency
 resurfacing of older Cards. Search and browse calls can expand a bounded number of
-results in one round trip. Each tool call declares its viewer; the SQLite connection
-uses read-only and `query_only` modes. Semantic/model-backed search, canonical History,
-ingestion, and memory writes are outside that surface. See
+results in one round trip. Each tool call declares its viewer (room name, list, or
+`"*"`), and `neroli_recall` applies the same `policy` viewer across both Cards and
+canonical History; the SQLite connection uses read-only and `query_only` modes,
+and writes/ingestion remain outside that surface. See
 [`src/mcp_server.py`](src/mcp_server.py).
 
 ## 5. Two time scales of generated context
@@ -286,16 +286,18 @@ Each Card has an origin plus `share` and `private` text. The central visibility 
 - it can see another workspace's Card only when that Card has non-empty shared text;
 - private text and source turns are available only to the owning workspace.
 
-The predicate is implemented once in the storage layer and reused by Search, recent
-context, tree snapshots, and curator exports. Keyword search evaluates shared fields
-for all visible Cards but private text only for the owner. Cross-workspace semantic
-search uses share-safe vectors rather than full-text vectors.
+The predicate is implemented once in [`src/policy.py`](src/policy.py) and reused by
+Search, History, recent context, tree snapshots, MCP, and workbench wrappers. Keyword
+search evaluates shared fields for all visible Cards and private text only for the owner.
+Cross-workspace semantic search uses share-safe vectors (`Field.FULL_VECTOR`) rather than
+full-text vectors.
 
-The curator does not receive the canonical database. It receives a filtered copy in
-which invisible Cards are absent and private fields on shared foreign Cards are blank.
-The MCP server applies the same storage predicate to the viewer declared by each call.
-This keeps field filtering deterministic, while viewer identity is a caller-honored
-boundary rather than an authenticated claim.
+The workbench wrapper (`src/workbench.py`) connects read-only directly to the canonical
+database under `--viewer <room> --readonly` (without copying a second database), while
+`curator` pre-renders tree reports and mainline paths via `policy.where` and stages
+shared constant updates across all midlayer-enabled rooms.
+The MCP server applies the exact same `policy.py` rules to the viewer declared by each
+call, with helpful notes when a view covers only a subset of rooms or omits raw access.
 
 Two current limitations are documented rather than hidden: Card tags may be derived
 from private text and can currently participate in cross-workspace tag matches for an

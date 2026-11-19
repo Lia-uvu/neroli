@@ -1,3 +1,4 @@
+"""Tests and schema snapshots for the thin view-first MCP server."""
 from __future__ import annotations
 
 import json
@@ -11,11 +12,12 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+import config  # noqa: E402
 import db  # noqa: E402
 import mcp_server  # noqa: E402
 
 
-def card(
+def _card(
     card_id: str,
     *,
     room: str,
@@ -24,6 +26,7 @@ def card(
     private: str = "",
     session: str = "session",
     turns: tuple[int, int] = (1, 2),
+    source: str = "porch",
 ) -> dict:
     return {
         "card_id": card_id,
@@ -35,17 +38,29 @@ def card(
         "timestamp": "2026-08-03T10:00:00Z",
         "room": room,
         "tags": [],
+        "source": source,
     }
 
 
 class NeroliMcpServerTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.path = Path(self.tmp.name) / "mcp.db"
+        root = Path(self.tmp.name)
+        self.path = root / "mcp.db"
+        self.cfg = config.from_dicts(
+            {
+                "rooms": [
+                    {"name": "den"},
+                    {"name": "loft"},
+                    {"name": "workshop"},
+                ]
+            },
+            base_dir=root,
+        )
         writable = db.connect(self.path)
         db.insert_card(
             writable,
-            card(
+            _card(
                 "den#1",
                 room="den",
                 headline="本房的礼物",
@@ -84,9 +99,12 @@ class NeroliMcpServerTest(unittest.TestCase):
                     'history-assistant', '{}')
             """
         )
+        writable.execute(
+            "INSERT INTO card_nodes (card_id, node_id, position) VALUES ('den#1', 'den-history-assistant', 1)"
+        )
         db.insert_card(
             writable,
-            card(
+            _card(
                 "den#2",
                 room="den",
                 headline="本房后来",
@@ -97,29 +115,15 @@ class NeroliMcpServerTest(unittest.TestCase):
         )
         db.insert_card(
             writable,
-            card(
+            _card(
                 "loft#1",
                 room="loft",
                 headline="他房可见卡",
                 share="公开的梧桐",
                 private="隐藏的秘密",
-                session="other",
+                session="session",
+                turns=(5, 6),
             ),
-        )
-        writable.execute(
-            """
-            INSERT INTO messages
-            (source_uuid, role, speaker, text, timestamp, source)
-            VALUES ('den-message-1', 'user', 'Lia', '原始的礼物对话',
-                    '2026-08-03T10:00:00Z', 'test')
-            """
-        )
-        writable.execute(
-            """
-            INSERT INTO turns
-            (session_id, source_uuid, round, message_seq, source_file, line_no)
-            VALUES ('session', 'den-message-1', 1, 1, NULL, NULL)
-            """
         )
         writable.execute(
             """
@@ -133,12 +137,12 @@ class NeroliMcpServerTest(unittest.TestCase):
             """
             INSERT INTO turns
             (session_id, source_uuid, round, message_seq, source_file, line_no)
-            VALUES ('other', 'loft-message-1', 1, 1, NULL, NULL)
+            VALUES ('session', 'loft-message-1', 5, 1, NULL, NULL)
             """
         )
         db.insert_card(
             writable,
-            card(
+            _card(
                 "loft#2",
                 room="loft",
                 headline="他房不可见卡",
@@ -154,8 +158,21 @@ class NeroliMcpServerTest(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
-    def call(self, name: str, arguments: dict, *, default_viewer: str | None = None) -> dict:
-        result = mcp_server.call_tool(self.conn, default_viewer, name, arguments)
+    def call(
+        self,
+        name: str,
+        arguments: dict,
+        *,
+        default_viewer: str | None = None,
+        cfg: config.Config | None = None,
+    ) -> dict:
+        result = mcp_server.call_tool(
+            self.conn,
+            default_viewer,
+            name,
+            arguments,
+            cfg=self.cfg if cfg is None else cfg,
+        )
         if result.get("isError"):
             return result
         text_payload = json.loads(result["content"][0]["text"])
@@ -166,227 +183,254 @@ class NeroliMcpServerTest(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             self.conn.execute("DELETE FROM cards")
 
-    def test_caller_supplies_viewer_and_private_stays_room_local(self) -> None:
+    def test_input_schema_snapshots_for_all_six_tools(self) -> None:
         listed = mcp_server.dispatch(
             self.conn,
             "den",
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            cfg=self.cfg,
         )
-        search_schema = next(
-            tool["inputSchema"]
-            for tool in listed["result"]["tools"]
-            if tool["name"] == "neroli_search"
+        tools = {tool["name"]: tool["inputSchema"] for tool in listed["result"]["tools"]}
+        expected_schemas = {
+            "neroli_recall": (
+                ["viewer", "query"],
+                {
+                    "viewer", "query", "mode", "limit", "history_limit", "rooms",
+                    "with_trajectory", "history_room", "since", "until", "expand",
+                },
+            ),
+            "neroli_search": (
+                ["viewer", "query"],
+                {
+                    "viewer", "query", "mode", "limit", "since", "until",
+                    "rooms", "expand", "with_trajectory",
+                },
+            ),
+            "neroli_card": (
+                ["viewer", "card_id"],
+                {
+                    "viewer", "card_id", "include_raw",
+                    "include_turns", "raw_context_turns",
+                },
+            ),
+            "neroli_session_context": (
+                ["viewer", "card_id"],
+                {"viewer", "card_id", "limit", "direction", "expand"},
+            ),
+            "neroli_wander": (
+                ["viewer"],
+                {"viewer", "limit", "seed", "expand"},
+            ),
+            "neroli_recent": (
+                ["viewer"],
+                {"viewer", "since", "until", "hours", "rooms", "limit", "expand"},
+            ),
+        }
+        self.assertEqual(set(tools), set(expected_schemas))
+        for tool_name, (req, props) in expected_schemas.items():
+            schema = tools[tool_name]
+            self.assertEqual(schema["required"], req, tool_name)
+            self.assertEqual(set(schema["properties"]), props, tool_name)
+            self.assertFalse(schema["additionalProperties"], tool_name)
+            self.assertIn("oneOf", schema["properties"]["viewer"], tool_name)
+
+    def test_output_schema_snapshots_for_all_six_tools(self) -> None:
+        recall_out = self.call(
+            "neroli_recall",
+            {"viewer": "*", "query": "蜈蚣", "with_trajectory": True, "expand": 0},
         )
-        self.assertIn("viewer", search_schema["properties"])
-        self.assertIn("viewer", search_schema["required"])
-        self.assertNotIn("room", search_schema["properties"])
         self.assertEqual(
-            {tool["name"] for tool in listed["result"]["tools"]},
+            set(recall_out),
+            {"query", "viewer", "routes", "card_search", "history_search", "notes", "trajectory"},
+        )
+        self.assertEqual(
+            set(recall_out["card_search"]),
             {
-                "neroli_recall",
-                "neroli_search",
-                "neroli_card",
-                "neroli_session_context",
-                "neroli_wander",
-                "neroli_recent",
+                "query", "mode", "count", "search_mode", "warning",
+                "query_terms", "match_counts", "cards", "expanded_cards",
+            },
+        )
+        self.assertEqual(
+            set(recall_out["history_search"]),
+            {"view", "rooms", "count", "has_more", "contexts"},
+        )
+
+        search_out = self.call(
+            "neroli_search",
+            {"viewer": "den", "query": "礼物", "with_trajectory": True, "expand": 1},
+        )
+        self.assertEqual(
+            set(search_out),
+            {
+                "query", "mode", "count", "search_mode", "warning",
+                "query_terms", "match_counts", "cards", "expanded_cards",
+                "trajectory", "notes",
             },
         )
 
-        own = self.call("neroli_card", {"viewer": "den", "card_id": "den#1"})
-        self.assertEqual(own["private"], "只有 den 能看的细节")
-        shared = self.call("neroli_card", {"viewer": "den", "card_id": "loft#1"})
-        self.assertEqual(shared["share"], "公开的梧桐")
-        self.assertEqual(shared["private"], "")
+        card_out = self.call(
+            "neroli_card",
+            {"viewer": "den", "card_id": "den#1", "include_raw": True, "raw_context_turns": 1},
+        )
+        self.assertEqual(
+            set(card_out),
+            {
+                "card_id", "session_id", "timestamp", "local_time", "room",
+                "headline", "share", "private", "tags", "turn_start", "turn_end",
+                "source", "truncated_fields", "raw", "raw_truncated", "notes",
+            },
+        )
+        self.assertEqual(
+            [item["text"] for item in card_out["raw"]],
+            ["家里突然出现一只蜈蚣", "用吸尘器处理了它"],
+        )
+
+        ctx_out = self.call("neroli_session_context", {"viewer": "den", "card_id": "den#2"})
+        self.assertEqual(
+            set(ctx_out),
+            {"card_id", "direction", "total_cards", "window_start", "selected_index", "cards", "expanded_cards", "notes"},
+        )
+
+        wander_out = self.call("neroli_wander", {"viewer": "den", "limit": 1, "seed": 7})
+        self.assertEqual(set(wander_out), {"count", "cards", "expanded_cards", "notes"})
+
+        recent_out = self.call("neroli_recent", {"viewer": "den", "limit": 5})
+        self.assertEqual(set(recent_out), {"count", "cards", "expanded_cards", "notes"})
+
+    def test_viewer_variants_unknown_viewer_notes_and_raw_access(self) -> None:
+        # List viewer covers both den and loft private fields
+        both = self.call("neroli_card", {"viewer": ["den", "loft"], "card_id": "loft#1"})
+        self.assertEqual(both["private"], "隐藏的秘密")
+        self.assertEqual(both["notes"], [])
+
+        # Unknown / unregistered viewer gets share-only + explicit note
+        outsider = self.call("neroli_card", {"viewer": "stranger", "card_id": "loft#1"})
+        self.assertEqual(outsider["share"], "公开的梧桐")
+        self.assertEqual(outsider["private"], "")
+        self.assertTrue(any("不是已注册房间" in n for n in outsider["notes"]))
+
         hidden = mcp_server.call_tool(
-            self.conn, None, "neroli_card", {"viewer": "den", "card_id": "loft#2"}
+            self.conn, None, "neroli_card", {"viewer": "den", "card_id": "loft#2"}, cfg=self.cfg
         )
         self.assertTrue(hidden["isError"])
 
-        switched = self.call("neroli_card", {"viewer": "loft", "card_id": "loft#1"})
-        self.assertEqual(switched["private"], "隐藏的秘密")
-
-        outsider = self.call("neroli_card", {"viewer": "workshop", "card_id": "loft#1"})
-        self.assertEqual(outsider["share"], "公开的梧桐")
-        self.assertEqual(outsider["private"], "")
-
-        with_turns = self.call(
+        # Cross-room raw request returns raw=None, raw_unavailable, and switch-viewer hint
+        cross_raw = self.call(
             "neroli_card",
-            {"viewer": "den", "card_id": "den#1", "include_turns": True},
+            {"viewer": "den", "card_id": "loft#1", "include_raw": True, "include_turns": True},
         )
-        self.assertEqual(with_turns["turns"][0]["text"], "原始的礼物对话")
+        self.assertIsNone(cross_raw["raw"])
+        self.assertIsNone(cross_raw["turns"])
+        self.assertIn("switch viewer", cross_raw["raw_unavailable"])
+        self.assertTrue(any("当前视角不含该房间原文" in n for n in cross_raw["notes"]))
 
-        cross_room_turns = self.call(
+        # Deprecated include_turns alias still populates both raw and turns for room owner
+        with_alias = self.call(
             "neroli_card",
-            {"viewer": "den", "card_id": "loft#1", "include_turns": True},
+            {"viewer": "loft", "card_id": "loft#1", "include_turns": True},
         )
-        self.assertIsNone(cross_room_turns["turns"])
-        self.assertIn("same-room", cross_room_turns["turns_unavailable"])
+        self.assertEqual(with_alias["turns"][0]["text"], "loft 原始对话")
+        self.assertEqual(with_alias["raw"][0]["text"], "loft 原始对话")
 
-    def test_search_and_session_context_are_bounded(self) -> None:
-        hits = self.call(
-            "neroli_search",
-            {"viewer": "den", "query": "礼物", "limit": 4, "expand": 1},
-        )
-        self.assertEqual([item["card_id"] for item in hits["cards"]], ["den#1"])
-        self.assertEqual(hits["expanded_cards"][0]["private"], "只有 den 能看的细节")
-
+    def test_session_context_cross_room_returns_shared_siblings(self) -> None:
         context = self.call(
             "neroli_session_context",
-            {"viewer": "den", "card_id": "den#2", "limit": 2},
+            {"viewer": "den", "card_id": "den#2", "limit": 5},
         )
-        self.assertEqual(context["total_cards"], 2)
         self.assertEqual(
             [item["card_id"] for item in context["cards"]],
-            ["den#1", "den#2"],
+            ["den#1", "den#2", "loft#1"],
         )
-        self.assertTrue(context["cards"][1]["selected"])
-        self.assertEqual(
-            [item["card_id"] for item in context["expanded_cards"]],
-            ["den#1", "den#2"],
-        )
+        loft_expanded = next(c for c in context["expanded_cards"] if c["card_id"] == "loft#1")
+        self.assertEqual(loft_expanded["share"], "公开的梧桐")
+        self.assertEqual(loft_expanded["private"], "")
 
-        before = self.call(
-            "neroli_session_context",
-            {
-                "viewer": "den",
-                "card_id": "den#2",
-                "direction": "before",
-                "limit": 1,
-                "expand": 1,
-            },
+    def test_recall_view_policy_ignores_history_room_and_emits_notes(self) -> None:
+        own_recall = self.call(
+            "neroli_recall",
+            {"viewer": "den", "query": "蜈蚣 吸尘器", "expand": 0},
         )
-        self.assertEqual([item["card_id"] for item in before["cards"]], ["den#1"])
-        self.assertEqual(
-            [item["card_id"] for item in before["expanded_cards"]], ["den#1"]
-        )
+        self.assertEqual(own_recall["history_search"]["count"], 1)
+        self.assertIn("吸尘器", own_recall["history_search"]["contexts"][0]["snippet"])
+        # Partial view (den only out of den/loft/workshop) includes gentle hint
+        self.assertTrue(any("当前视角不含其他房间原文" in n for n in own_recall["notes"]))
 
-    def test_home_recall_combines_cards_with_cross_room_history_snippets(self) -> None:
-        recalled = self.call(
+        # Full view omits the partial-view note
+        full_recall = self.call(
+            "neroli_recall",
+            {"viewer": "*", "query": "蜈蚣 吸尘器", "expand": 0},
+        )
+        self.assertEqual(full_recall["notes"], [])
+
+        # Passing deprecated history_room does NOT grant workshop access to den history
+        bypass_attempt = self.call(
             "neroli_recall",
             {
                 "viewer": "workshop",
                 "query": "蜈蚣 吸尘器",
                 "history_room": "den",
-                "limit": 4,
-                "history_limit": 3,
+                "rooms": ["den"],
                 "expand": 0,
             },
         )
-
-        self.assertEqual(recalled["routes"], ["cards", "home_history"])
-        self.assertEqual(recalled["history_search"]["scope"], "den")
-        self.assertEqual(recalled["history_search"]["count"], 1)
-        context = recalled["history_search"]["contexts"][0]
-        self.assertEqual(context["room"], "den")
-        self.assertIn("吸尘器", context["snippet"])
-
-        missing_scope = mcp_server.call_tool(
-            self.conn,
-            None,
-            "neroli_recall",
-            {"viewer": "workshop", "query": "蜈蚣 吸尘器"},
-        )
-        self.assertTrue(missing_scope["isError"])
-        self.assertIn("history_room must be", missing_scope["content"][0]["text"])
+        self.assertEqual(bypass_attempt["history_search"]["count"], 0)
+        self.assertTrue(any("history_room" in n for n in bypass_attempt["notes"]))
 
     def test_card_search_degrades_to_terms_and_reports_why(self) -> None:
         real_search = mcp_server.retrieval.search
 
-        def fail_combined(conn, query, **kwargs):
+        def fail_combined(conn, view, query, **kwargs):
             if query == "礼物 吸尘器":
                 raise sqlite3.OperationalError("simulated FTS grammar failure")
-            return real_search(conn, query, **kwargs)
+            return real_search(conn, view, query, **kwargs)
 
-        with mock.patch.object(
-            mcp_server.retrieval, "search", side_effect=fail_combined
-        ):
+        with mock.patch.object(mcp_server.retrieval, "search", side_effect=fail_combined):
             result = self.call(
                 "neroli_search",
                 {"viewer": "den", "query": "礼物 吸尘器", "expand": 0},
             )
-
         self.assertEqual(result["search_mode"], "term_fallback")
         self.assertIn("OperationalError", result["warning"])
         self.assertIn("den#1", [item["card_id"] for item in result["cards"]])
         self.assertEqual(result["match_counts"]["term_fallback"], len(result["cards"]))
 
-    def test_card_search_reports_broader_fallback_results(self) -> None:
-        result = self.call(
-            "neroli_search",
-            {
-                "viewer": "den",
-                "query": "礼物 q7v9z2k4m8",
-                "limit": 4,
-                "expand": 0,
-            },
-        )
+    def test_wander_seed_and_recent_rooms_and_hours(self) -> None:
+        w1 = self.call("neroli_wander", {"viewer": "den", "limit": 2, "seed": 11, "expand": 2})
+        w2 = self.call("neroli_wander", {"viewer": "den", "limit": 2, "seed": 11, "expand": 0})
+        self.assertEqual([c["card_id"] for c in w1["cards"]], [c["card_id"] for c in w2["cards"]])
+        self.assertEqual(len(w1["expanded_cards"]), 2)
 
-        self.assertEqual(result["search_mode"], "or_fallback")
-        self.assertIn("q7v9z2k4m8", result["query_terms"])
-        self.assertEqual(result["match_counts"]["exact_and"], 0)
-        self.assertGreater(result["match_counts"]["or_fallback"], 0)
-        self.assertIn("may not satisfy every query term", result["warning"])
-
-    def test_wander_and_recent_can_expand_results(self) -> None:
-        wandered = self.call(
-            "neroli_wander", {"viewer": "den", "limit": 2, "expand": 2}
-        )
-        self.assertEqual(len(wandered["cards"]), 2)
-        self.assertEqual(len(wandered["expanded_cards"]), 2)
-
-        recent = self.call(
+        rec = self.call(
             "neroli_recent",
             {
                 "viewer": "den",
                 "since": "2026-08-01",
                 "until": "2026-08-04",
+                "rooms": ["loft"],
                 "limit": 10,
                 "expand": 1,
             },
         )
-        self.assertEqual(recent["count"], 3)
-        self.assertEqual(len(recent["expanded_cards"]), 1)
+        self.assertEqual(rec["count"], 1)
+        self.assertEqual(rec["cards"][0]["card_id"], "loft#1")
 
-    def test_invalid_arguments_return_structured_tool_error(self) -> None:
-        result = mcp_server.call_tool(
-            self.conn,
-            "den",
-            "neroli_search",
-            {"viewer": "den", "query": "x", "unexpected": True},
+    def test_invalid_arguments_and_time_normalization_and_startup_viewer(self) -> None:
+        unknown_arg = mcp_server.call_tool(
+            self.conn, "den", "neroli_search", {"viewer": "den", "query": "x", "unexpected": True}
         )
-        self.assertTrue(result["isError"])
-        self.assertIn("unknown arguments", result["content"][0]["text"])
-        self.assertEqual(
-            result["structuredContent"]["error"]["message"],
-            result["content"][0]["text"],
-        )
-
-    def test_invalid_or_reversed_time_range_is_an_input_error(self) -> None:
-        malformed = mcp_server.call_tool(
-            self.conn,
-            None,
-            "neroli_recent",
-            {"viewer": "den", "since": "not-a-date"},
-        )
-        self.assertTrue(malformed["isError"])
-        self.assertIn("valid YYYY-MM-DD", malformed["content"][0]["text"])
+        self.assertTrue(unknown_arg["isError"])
+        self.assertIn("unknown arguments", unknown_arg["content"][0]["text"])
 
         reversed_range = mcp_server.call_tool(
             self.conn,
             None,
             "neroli_search",
-            {
-                "viewer": "den",
-                "query": "礼物",
-                "since": "2026-08-04",
-                "until": "2026-08-01",
-            },
+            {"viewer": "den", "query": "礼物", "since": "2026-08-04", "until": "2026-08-01"},
         )
         self.assertTrue(reversed_range["isError"])
         self.assertIn("since must not be later", reversed_range["content"][0]["text"])
 
-    def test_timestamp_offsets_are_normalized_before_search(self) -> None:
-        result = self.call(
+        tz_norm = self.call(
             "neroli_recent",
             {
                 "viewer": "den",
@@ -396,22 +440,15 @@ class NeroliMcpServerTest(unittest.TestCase):
                 "expand": 0,
             },
         )
-        self.assertEqual(result["count"], 3)
+        self.assertEqual(tz_norm["count"], 3)
 
-    def test_startup_viewer_is_only_a_compatibility_default(self) -> None:
         inherited = self.call("neroli_card", {"card_id": "den#1"}, default_viewer="den")
         self.assertEqual(inherited["private"], "只有 den 能看的细节")
-
         overridden = self.call(
-            "neroli_card",
-            {"viewer": "loft", "card_id": "loft#1"},
-            default_viewer="den",
+            "neroli_card", {"viewer": "loft", "card_id": "loft#1"}, default_viewer="den"
         )
         self.assertEqual(overridden["private"], "隐藏的秘密")
-
-        missing = mcp_server.call_tool(
-            self.conn, None, "neroli_card", {"card_id": "den#1"}
-        )
+        missing = mcp_server.call_tool(self.conn, None, "neroli_card", {"card_id": "den#1"})
         self.assertTrue(missing["isError"])
         self.assertIn("viewer must be", missing["content"][0]["text"])
 

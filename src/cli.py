@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
+"""Command-line interface for Neroli.
+
+Supports clean subcommands (``ingest``, ``cards``, ``index``, ``last24``,
+``curate``, ``history``, ``config``) alongside backward-compatible legacy flags
+for Porch, launchd jobs, and existing scripts.
+"""
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
 import json
 import os
 import shlex
+import sys
+from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
-from config import (
-    MEMORY,
-    PROJECT_DIRS,
-    ROOMS,
-    custom_cli_cmd,
-    load_settings,
-    model_provider,
-    project_tree_cards_for_source,
-    room_for_source_file,
-)
+import config
+from config import MEMORY, custom_cli_cmd, load_settings, model_provider
 from context import rebuild_context
 from db import (
     DB,
@@ -31,488 +31,24 @@ from db import (
 )
 from loaders import load_conversation_tree, load_sources_for_ingest, message_to_dict
 from model import build_model
-from pipeline import auto_generate_cards, finalize_card_updates, process_session, rebuild_index, reroom_cards
+from pipeline import (
+    auto_generate_cards,
+    check_card_gen_threshold,
+    finalize_card_updates,
+    process_session,
+    rebuild_index,
+    reroom_cards,
+    sessions_needing_update,
+)
+from policy import View, parse_view
+
+SUBCOMMANDS = frozenset({"ingest", "cards", "index", "last24", "curate", "history", "config"})
 
 
-# 调用方式跟 settings.model_access.provider 走；显式 --provider 照旧覆盖。
-DEFAULT_PROVIDER = model_provider()
-
-
-def default_model() -> str:
-    """未显式给 --model 时的模型：settings.card_gen.model。"""
-    return load_settings().get("card_gen", {}).get("model", "gpt-5.4-mini")
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Neroli: ingest transcripts, build factual memory.")
-    parser.add_argument("inputs", nargs="*", type=Path, help="Claude JSONL, normalized JSON, or test txt files.")
-    parser.add_argument("--provider", choices=["ollama", "api", "cli"], default=DEFAULT_PROVIDER, help="Model provider (default: cli).")
-    parser.add_argument("--model", default=None, help="Model name for the selected provider.")
-    parser.add_argument("--model-cmd", default=None, help="Full command line for --provider cli.")
-    parser.add_argument("--api-base-url", default=None, help="OpenAI-compatible API base URL.")
-    parser.add_argument("--api-key-env", default="CLAUDE_MEMORY_API_KEY", help="Environment variable containing the API key.")
-    parser.add_argument("--api-temperature", type=float, default=0.0, help="Temperature for API calls.")
-    parser.add_argument("--api-max-tokens", type=int, default=None, help="Optional max_tokens for API calls.")
-    parser.add_argument("--api-timeout", type=float, default=240.0, help="API timeout in seconds.")
-    parser.add_argument("--db", type=Path, default=DB)
-    parser.add_argument("--max-messages", type=int, default=80, help="Tail limit for --dump-json convenience only; use 0 for all. Ingest always reads full files.")
-    parser.add_argument("--rebuild-cards", "--rebuild-context", dest="rebuild_context",
-                        action="store_true",
-                        help="Only rewrite <room>/cards-last-24.md from existing DB.")
-    parser.add_argument("--rebuild-index", action="store_true", help="Only rebuild the card index from existing cards.")
-    parser.add_argument("--rebuild-forks", action="store_true", help="Only rebuild inferred session fork relationships.")
-    parser.add_argument("--reroom-cards", action="store_true", help="Re-derive each card's room from its session source file and rebuild context.")
-    parser.add_argument("--list-forks", action="store_true", help="List inferred session fork relationships.")
-    parser.add_argument("--render-history", action="store_true", help="Print source-neutral conversation trees and latest render observations as JSON.")
-    parser.add_argument("--list-history-contexts", action="store_true", help="Print a bounded page of recent history contexts as JSON.")
-    parser.add_argument("--search-history", action="store_true", help="Search canonical portable history text and print a bounded context page as JSON.")
-    parser.add_argument("--history-query", default=None, help="Keyword query for --search-history; whitespace-separated terms must all match the conversation.")
-    parser.add_argument("--history-room", default=None, help=f"Optional room filter for history lists; required by --render-history ({'/'.join(ROOMS)}).")
-    parser.add_argument("--history-source", default=None, help="Optional adapter source filter for --render-history.")
-    parser.add_argument("--history-context", default=None, help="Optional native context/session filter for --render-history.")
-    parser.add_argument("--history-limit", type=int, default=30, help="Page size for history list/search (1-100).")
-    parser.add_argument("--history-offset", type=int, default=0, help="Page offset for history list/search.")
-    parser.add_argument("--dump-json", type=Path, help="Normalize inputs to JSON, then exit.")
-    parser.add_argument("--ingest-only", action="store_true", help="Write input turns to SQLite without running the model.")
-    parser.add_argument(
-        "--ingest-claude-tree",
-        action="store_true",
-        help="Also normalize configured Claude Code JSONL into canonical tree history.",
-    )
-    parser.add_argument("--process-existing", action="store_true", help="Run the model from turns already in SQLite without reading input files.")
-    parser.add_argument("--session-id", action="append", help="Limit processing to one session id. Can be passed more than once.")
-    parser.add_argument("--session-file", type=Path, help="Read session ids from a text file.")
-    parser.add_argument("--skip-processed", action="store_true", help="Skip sessions that already have cards.")
-    parser.add_argument("--process-yesterday", action="store_true", help="Card the last day of already-ingested turns (first-run convenience; implies --process-existing --skip-processed).")
-    parser.add_argument("--dry-run", action="store_true", help="Print selected sessions and exit.")
-    parser.add_argument("--viewer", dest="context_room", default=None, help=argparse.SUPPRESS)
-    parser.add_argument("--context-room", dest="context_room", default=None, help=f"Rebuild context for one room only ({'/'.join(ROOMS)}).")
-    parser.add_argument("--room", default=None, help=f"Force room tag for generated cards ({'/'.join(ROOMS)}). Default: auto-detect per session from source file.")
-    parser.add_argument("--auto-cards", action="store_true", help="Check dual threshold and generate cards if conditions met.")
-    parser.add_argument("--summarize-last24", action="store_true",
-                        help="Rebuild cards-last-24 and use an agentic CLI + recall to write summary-last-24.")
-    parser.add_argument("--last24-export-workbench", action="store_true",
-                        help="Rebuild cards-last-24 and export last-24 workbenches without calling a model.")
-    parser.add_argument("--curate", action="store_true", help="Midlayer full nightly: snapshot + per-room curator agent (digest + constants). Needs a model.")
-    parser.add_argument("--curate-snapshot", action="store_true", help="Midlayer: snapshot tonight's cluster tree into tree_snapshots (no model).")
-    parser.add_argument("--curate-dry-run", action="store_true", help="Midlayer: print the tree-change report without calling the model (tune thresholds).")
-    parser.add_argument("--curate-export-workbench", action="store_true", help="Midlayer: export per-room viewer-filtered workbenches (no model).")
-    parser.add_argument("--night", default=None, help="Override the night (local date) for --curate-* commands.")
-    return parser
-
-
-def run(argv: list[str] | None = None) -> int:
-    load_env_file(MEMORY / ".env")
-    args = build_parser().parse_args(argv)
-    if args.process_yesterday:
-        args.process_existing = True
-        args.skip_processed = True
-    inputs = [] if args.process_existing else (args.inputs or default_inputs())
-    all_scan_inputs = list(inputs)
-    has_explicit_inputs = bool(args.inputs)
-    # 扫描模式 = watcher 那种「不给输入、不指定 session、不 process-existing」的全房间重读。
-    # 只有它才做增量文件选择；显式输入 / 指定 session 的手动调用照旧全读。
-    scan_mode = not (args.process_existing or args.inputs or args.session_id or args.session_file)
-
-    if args.dump_json:
-        # 与 ingest 同一条加载路径（全量读 + 跨文件去重 + 统一编号），dump 才能和入库一致。
-        # --max-messages 仅作 dump 时的查看便利，在聚合编号之后再截尾。
-        loaded_sources = load_sources_for_ingest(inputs)
-        loaded = list(loaded_sources.messages)
-        if args.max_messages > 0:
-            loaded = loaded[-args.max_messages:]
-        messages = [message_to_dict(msg) for msg in loaded]
-        payload: object = messages
-        if loaded_sources.conversation_trees:
-            payload = {
-                "messages": messages,
-                "conversation_trees": [asdict(batch) for batch in loaded_sources.conversation_trees],
-            }
-        args.dump_json.parent.mkdir(parents=True, exist_ok=True)
-        args.dump_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"wrote {args.dump_json}")
-        return 0
-
-    conn = connect(args.db)
-
-    if args.list_history_contexts:
-        from history import list_history_contexts
-        print(json.dumps(list_history_contexts(
-            conn,
-            room=args.history_room,
-            source=args.history_source,
-            limit=args.history_limit,
-            offset=args.history_offset,
-        ), ensure_ascii=False, indent=2))
-        return 0
-
-    if args.search_history:
-        if not args.history_query:
-            raise ValueError("--search-history requires --history-query")
-        from history import search_history_contexts
-        print(json.dumps(search_history_contexts(
-            conn,
-            query=args.history_query,
-            room=args.history_room,
-            source=args.history_source,
-            limit=args.history_limit,
-            offset=args.history_offset,
-        ), ensure_ascii=False, indent=2))
-        return 0
-
-    if args.render_history:
-        if not args.history_room:
-            raise ValueError("--render-history requires --history-room")
-        from history import render_history
-        print(json.dumps(render_history(
-            conn,
-            room=args.history_room,
-            source=args.history_source,
-            native_context_id=args.history_context,
-        ), ensure_ascii=False, indent=2))
-        return 0
-
-    if args.rebuild_context:
-        rebuild_context(conn, viewer=args.context_room)
-        print("wrote <room>/cards-last-24.md")
-        return 0
-
-    if args.rebuild_index:
-        stats = rebuild_index(conn)
-        print(f"rebuilt index: {stats}")
-        return 0
-
-    if args.rebuild_forks:
-        n = refresh_session_forks(conn)
-        conn.commit()
-        print(f"rebuilt forks: {n}")
-        return 0
-
-    if args.reroom_cards:
-        stats = reroom_cards(conn)
-        rebuild_context(conn, viewer=args.context_room)
-        print(f"rerooted cards: {stats}")
-        print("wrote <room>/cards-last-24.md")
-        return 0
-
-    if args.list_forks:
-        rows = conn.execute(
-            """
-            SELECT child_session_id, parent_session_id, fork_round,
-                   delta_start_round, shared_turns, child_turns,
-                   parent_turns, child_shared_ratio
-            FROM session_forks
-            ORDER BY detected_at DESC, child_session_id
-            """
-        ).fetchall()
-        for r in rows:
-            ratio = f"{r['child_shared_ratio']:.2f}"
-            print(
-                f"{r['child_session_id'][:8]} <- {r['parent_session_id'][:8]} "
-                f"fork=R{r['fork_round']} delta=R{r['delta_start_round']} "
-                f"shared={r['shared_turns']}/{r['child_turns']} ratio={ratio}"
-            )
-        print(f"forks: {len(rows)}")
-        return 0
-
-    if args.auto_cards:
-        s = load_settings().get("card_gen", {})
-        from pipeline import check_card_gen_threshold, sessions_needing_update
-        targets = sessions_needing_update(conn)[: s.get("max_sessions_per_trigger", 3)]
-        ok, reason = check_card_gen_threshold(conn)
-        if args.dry_run:
-            # 与 auto_generate_cards 同一套阈值+选点，不建模型、不落 pipeline_run。
-            if not ok or not targets:
-                why = reason if not ok else "no eligible sessions"
-                suffix = f"; {len(targets)} pending" if targets and not ok else ""
-                print(f"auto-cards dry-run: not triggered ({why}{suffix})")
-                return 0
-            for session_id, room in targets:
-                print(f"{session_id} [{room}]")
-            print(f"auto-cards dry-run: would update {len(targets)} sessions")
-            return 0
-        if not ok or not targets:
-            why = reason if not ok else "no eligible sessions"
-            suffix = f"; {len(targets)} pending" if targets and not ok else ""
-            print(f"auto-cards: not triggered ({why}{suffix})")
-            return 0
-        model_name = args.model or default_model()
-        if args.provider == "cli" and not args.model_cmd:
-            effort = s.get("reasoning_effort", "low")
-            from model import _build_codex_cmd_with_effort
-            args.model_cmd = custom_cli_cmd(model_name) or _build_codex_cmd_with_effort(model_name, effort)
-        model = make_model(args.provider, model_name, args)
-        run_id = create_pipeline_run(conn, model.name, None, [])
-        n = auto_generate_cards(conn, run_id, model)
-        if n:
-            print(f"auto-cards: updated {n} sessions")
-            run_last24_summary(conn, args, viewer=args.context_room)
-        return 0
-
-    if args.summarize_last24 or args.last24_export_workbench:
-        rebuild_context(conn, viewer=args.context_room)
-        print("wrote <room>/cards-last-24.md")
-        import last24
-        if args.last24_export_workbench:
-            rooms = last24.enabled_rooms(args.context_room)
-            for room in rooms:
-                print(f"workbench: {last24.export_workbench(conn, room, args.db)}")
-            return 0
-        run_last24_summary(conn, args, viewer=args.context_room)
-        return 0
-
-    if args.curate or args.curate_snapshot or args.curate_dry_run or args.curate_export_workbench:
-        # 中期层（夜间 curator）。midlayer.enabled=false 时整体跳过（同 index.enabled 样式）。
-        settings = load_settings()
-        if not settings.get("midlayer", {}).get("enabled", True):
-            print("curate skipped (settings.midlayer.enabled=false)")
-            return 0
-        import treesnap
-        night = args.night or treesnap.tonight_night()
-        if args.curate:
-            # 全流程（有模型成本）：快照 → 每房间导出工作台 + agent 调用 → 落 digest/constants。
-            import curator
-            from model import _build_codex_cmd_with_effort
-            ms = settings.get("midlayer", {})
-            model_name = args.model or ms.get("model", default_model())
-            model_cmd = args.model_cmd
-            if args.provider == "cli" and not model_cmd:
-                # curator 需要在工作台里跑 ./submit 落 submission.json → workspace-write。
-                # 自定义 cli_cmd 时沙盒由用户的命令自己负责：须是能写 cwd 的 agentic CLI。
-                model_cmd = custom_cli_cmd(model_name) or _build_codex_cmd_with_effort(
-                    model_name, ms.get("reasoning_effort", "low"), sandbox="workspace-write")
-            timeout = float(ms.get("timeout_seconds", 900))
-            treesnap.snapshot(conn, night=night)  # 先落今夜快照，diff 才有今夜可比
-
-            def make_curator_model(cwd: str):
-                return build_model(
-                    args.provider, model_name,
-                    api_base_url=args.api_base_url or os.environ.get("CLAUDE_MEMORY_API_BASE_URL"),
-                    api_key_env=args.api_key_env, temperature=args.api_temperature,
-                    max_tokens=args.api_max_tokens, timeout=timeout,
-                    model_cmd=model_cmd, cwd=cwd, success_artifact="submission.json",
-                )
-
-            results = curator.run_curation(conn, make_curator_model, night=night, db_path=args.db)
-            if not results:
-                print("no rooms enabled for curation (settings.midlayer.rooms)")
-            for r in results:
-                if r.get("skipped"):
-                    print(f"curate {r['room']}: skipped ({r['skipped']})")
-                    continue
-                via = "submit" if r.get("submitted") else "stdout-fallback"
-                print(f"curate {r['room']}: digest {r['digest_chars']}字 [{via}], constants {r['constants']}")
-            return 0
-        if args.curate_snapshot:
-            print(f"snapshot: {treesnap.snapshot(conn, night=night)}")
-        if args.curate_dry_run:
-            print(treesnap.render_report(conn, night=night, viewer=args.context_room))
-        if args.curate_export_workbench:
-            import curator
-            dests = curator.export_all_workbenches(conn, night=night, db_path=args.db)
-            for d in dests:
-                print(f"workbench: {d}")
-            if not dests:
-                print("no rooms enabled for curation (settings.midlayer.rooms)")
-        return 0
-
-    session_ids: list[str] = args.session_id or []
-    if args.session_file:
-        session_ids.extend(read_session_file(args.session_file))
-    if args.process_yesterday:
-        rows = conn.execute(
-            """
-            SELECT DISTINCT t.session_id FROM turns t
-            JOIN messages m ON m.source_uuid = t.source_uuid
-            WHERE substr(m.timestamp,1,10) >= date('now','-1 day')
-            """
-        ).fetchall()
-        session_ids.extend(r["session_id"] for r in rows)
-        # 空结果必须在这里退出：漏过这行会掉进下面「无 session 则全量」的兜底，把全库都拿去出卡。
-        if not session_ids:
-            print("no sessions with turns in the last day; nothing to card")
-            return 0
-
-    # 增量：扫描模式下只把 mtime 变过的文件（及与之共享 session 的文件）喂给 ingest。
-    # 每个被触碰的 session 仍从它的全部文件一起加载，round 跨文件一次性算不受影响。
-    state_path = None
-    new_mtimes = None
-    if scan_mode and inputs:
-        if load_settings().get("watcher", {}).get("incremental_ingest", True):
-            from incremental import load_state, save_state, select_incremental, state_path_for
-            state_path = state_path_for(args.db)
-            inputs, new_mtimes = select_incremental(conn, inputs, load_state(state_path))
-
-    claude_trees = []
-    if args.ingest_claude_tree and inputs:
-        from claude_code_adapter import export_claude_code_tree
-
-        tree_inputs = all_scan_inputs if scan_mode else list(inputs)
-        by_room: dict[str, list[Path]] = {}
-        for path in tree_inputs:
-            if path.suffix.lower() != ".jsonl":
-                continue
-            room = room_for_source_file(str(path))
-            if room is None:
-                raise ValueError(
-                    f"Claude Code tree input is outside configured project dirs: {path}"
-                )
-            by_room.setdefault(room, []).append(path)
-        for room, room_paths in sorted(by_room.items()):
-            envelope = export_claude_code_tree(room_paths, room=room)
-            claude_trees.append(
-                load_conversation_tree(
-                    envelope, Path(f"claude-code-{room}-tree.json")
-                )
-            )
-
-    if inputs or claude_trees:
-        # ingest 必须读完整文件：round 编号跨文件一次性算，截断会让轮次漂移。
-        # --max-messages 不影响 ingest（出卡步在 generate() 里自己开窗），只用于 --dump-json。
-        loaded = load_sources_for_ingest(inputs)
-        all_messages = list(loaded.messages)
-        new_session_ids = ingest_turns(conn, all_messages) if all_messages else []
-        all_trees = [*loaded.conversation_trees, *claude_trees]
-        for tree in all_trees:
-            new_session_ids.extend(
-                ingest_conversation_tree(
-                    conn,
-                    tree,
-                    project_cards=project_tree_cards_for_source(tree.source),
-                )
-            )
-        new_session_ids = sorted(set(new_session_ids))
-        if not session_ids:
-            session_ids = new_session_ids
-        else:
-            session_ids = sorted(set(session_ids) & set(new_session_ids))
-        tree_nodes = sum(len(tree.nodes) for tree in all_trees)
-        observations = sum(len(tree.observations) for tree in all_trees)
-        print(
-            f"loaded {len(all_messages)} messages + {tree_nodes} tree nodes + "
-            f"{observations} observations; sessions with new turns: {len(session_ids)}"
-        )
-    elif new_mtimes is not None:
-        print("no changed files since last ingest")
-
-    # ingest 成功后才推进状态：中途异常则不写，下次仍会重读那些变化文件（幂等 upsert）。
-    if new_mtimes is not None:
-        save_state(state_path, new_mtimes)
-
-    pruned = reconcile_deleted_files(conn, PROJECT_DIRS)
-    if pruned:
-        refresh_session_forks(conn)
-        conn.commit()
-        print(f"reconcile: removed {pruned} turns from deleted source files")
-
-    if args.ingest_only:
-        print(f"wrote {args.db}")
-        return 0
-
-    if not session_ids:
-        if has_explicit_inputs:
-            print("no new turns ingested")
-            rebuild_context(conn, viewer=args.context_room)
-            print(f"wrote {args.db}")
-            return 0
-        session_ids = get_session_ids(conn)
-    if not session_ids:
-        print("no turns found")
-        return 1
-    if args.skip_processed:
-        before = len(session_ids)
-        session_ids = skip_processed_sessions(conn, session_ids)
-        print(f"skipped {before - len(session_ids)} already processed sessions; remaining: {len(session_ids)}")
-    if not session_ids:
-        print("no selected sessions to process")
-        rebuild_context(conn, viewer=args.context_room)
-        return 0
-    if args.dry_run:
-        for session_id in session_ids:
-            print(session_id)
-        return 0
-
-    # 主处理路径（补漏出卡等）：模型与 reasoning effort 都跟 settings.card_gen 走，
-    # 和 --auto-cards 同一套默认；显式 --model / --model-cmd 照旧覆盖。
-    s = load_settings().get("card_gen", {})
-    model_name = args.model or default_model()
-    if args.provider == "cli" and not args.model_cmd:
-        from model import _build_codex_cmd_with_effort
-        args.model_cmd = custom_cli_cmd(model_name) or _build_codex_cmd_with_effort(model_name, s.get("reasoning_effort", "low"))
-    model = make_model(args.provider, model_name, args)
-    run_id = create_pipeline_run(conn, model.name, None, inputs)
-
-    failed = []
-    changed = False
-    for idx, session_id in enumerate(session_ids, 1):
-        try:
-            changed = process_session(conn, run_id, session_id, model, room=args.room) or changed
-            conn.commit()
-        except Exception as exc:
-            conn.rollback()
-            failed.append(session_id)
-            print(f"[{idx}/{len(session_ids)}] FAILED {session_id}: {exc}")
-        else:
-            print(f"[{idx}/{len(session_ids)}] {session_id}")
-    if failed:
-        print(f"\n{len(failed)} sessions failed (timeout/API error)")
-
-    if changed:
-        index_stats = finalize_card_updates(conn)
-        run_last24_summary(conn, args, viewer=args.context_room)
-    else:
-        rebuild_context(conn)
-        index_stats = {"status": "skipped", "reason": "no card changes"}
-    print(f"wrote {args.db}")
-    print(f"rebuilt index: {index_stats}")
-    print("wrote <room>/cards-last-24.md")
-    return 1 if failed else 0
-
-
-def run_last24_summary(conn, args: argparse.Namespace, viewer: str | None = None) -> list[dict]:
-    """Build the dedicated Sol exec used for recent summaries."""
-    import last24
-    settings = load_settings()
-    cfg = settings.get("last24_summary", {})
-    if not cfg.get("enabled", True):
-        print("last24 summary skipped (settings.last24_summary.enabled=false)")
-        return []
-    if args.provider != "cli":
-        raise RuntimeError("last24 summary requires provider=cli so recall and ./submit can run")
-    from model import _build_codex_cmd_with_effort
-    direct = bool(args.summarize_last24)
-    model_name = (args.model if direct else None) or cfg.get("model", "gpt-5.6-sol")
-    model_cmd = (args.model_cmd if direct else None) or custom_cli_cmd(model_name) or _build_codex_cmd_with_effort(
-        model_name, cfg.get("reasoning_effort", "medium"), sandbox="workspace-write")
-    timeout = float(cfg.get("timeout_seconds", 900))
-
-    def model_factory(cwd: str):
-        return build_model(
-            "cli", model_name, timeout=timeout, model_cmd=model_cmd, cwd=cwd,
-            success_artifact="submission.json")
-
-    results = last24.run_summaries(conn, model_factory, viewer=viewer, db_path=args.db)
-    for result in results:
-        via = "no-model" if not result["model"] else (
-            "submit" if result.get("submitted") else "stdout-fallback")
-        print(f"last24 {result['room']}: {result['summary_chars']}字 [{via}]")
-    return results
-
-
-def make_model(provider: str, model_name: str, args: argparse.Namespace):
-    api_base_url = args.api_base_url
-    if api_base_url is None:
-        api_base_url = os.environ.get("CLAUDE_MEMORY_API_BASE_URL")
-    return build_model(
-        provider,
-        model_name,
-        api_base_url=api_base_url,
-        api_key_env=args.api_key_env,
-        temperature=args.api_temperature,
-        max_tokens=args.api_max_tokens,
-        timeout=args.api_timeout,
-        model_cmd=args.model_cmd,
-    )
+def default_model(settings: dict[str, Any] | None = None) -> str:
+    """Default generation model configured in ``settings.card_gen.model``."""
+    s = settings if settings is not None else load_settings()
+    return str(s.get("card_gen", {}).get("model", "gpt-5.5"))
 
 
 def load_env_file(path: Path) -> None:
@@ -537,11 +73,12 @@ def load_env_file(path: Path) -> None:
         os.environ[key] = parsed[0] if parsed else value.strip().strip("\"'")
 
 
-def default_inputs() -> list[Path]:
+def default_inputs(cfg: config.Config | None = None) -> list[Path]:
+    active_cfg = cfg or config.load()
     paths: list[Path] = []
-    for project_dir in PROJECT_DIRS:
-        if project_dir.exists():
-            paths.extend(project_dir.glob("*.jsonl"))
+    for src in active_cfg.sources(adapter="claude-code"):
+        if src.path is not None and src.path.exists():
+            paths.extend(src.path.glob("*.jsonl"))
     return sorted(paths, key=lambda path: path.stat().st_mtime)
 
 
@@ -566,7 +103,986 @@ def skip_processed_sessions(conn, session_ids: list[str]) -> list[str]:
             session_ids,
         ).fetchall()
     }
-    return [session_id for session_id in session_ids if session_id not in processed]
+    return [sid for sid in session_ids if sid not in processed]
+
+
+def make_model(provider: str, model_name: str, args: argparse.Namespace):
+    api_base_url = getattr(args, "api_base_url", None) or os.environ.get(
+        "CLAUDE_MEMORY_API_BASE_URL"
+    )
+    return build_model(
+        provider,
+        model_name,
+        api_base_url=api_base_url,
+        api_key_env=getattr(args, "api_key_env", "CLAUDE_MEMORY_API_KEY"),
+        temperature=getattr(args, "api_temperature", 0.0),
+        max_tokens=getattr(args, "api_max_tokens", None),
+        timeout=getattr(args, "api_timeout", 240.0),
+        model_cmd=getattr(args, "model_cmd", None),
+    )
+
+
+def _add_model_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--provider",
+        choices=["ollama", "api", "cli"],
+        default=None,
+        help="Model provider (default from settings).",
+    )
+    parser.add_argument("--model", default=None, help="Model name for the selected provider.")
+    parser.add_argument("--model-cmd", default=None, help="Full command template for --provider cli.")
+    parser.add_argument("--api-base-url", default=None, help="OpenAI-compatible API base URL.")
+    parser.add_argument(
+        "--api-key-env",
+        default="CLAUDE_MEMORY_API_KEY",
+        help="Environment variable containing the API key.",
+    )
+    parser.add_argument("--api-temperature", type=float, default=0.0, help="Temperature for API calls.")
+    parser.add_argument("--api-max-tokens", type=int, default=None, help="Optional max_tokens for API calls.")
+    parser.add_argument("--api-timeout", type=float, default=240.0, help="API timeout in seconds.")
+
+
+def _resolved_provider(args: argparse.Namespace, cfg: config.Config) -> str:
+    return getattr(args, "provider", None) or model_provider(cfg.settings or None)
+
+
+# ── Ingest helpers ───────────────────────────────────────────────────────────
+
+def _dump_json(inputs: list[Path], out_path: Path, max_messages: int, cfg: config.Config) -> int:
+    loaded_sources = load_sources_for_ingest(inputs, cfg=cfg)
+    loaded = list(loaded_sources.messages)
+    if max_messages > 0:
+        loaded = loaded[-max_messages:]
+    messages = [message_to_dict(msg) for msg in loaded]
+    payload: object = messages
+    if loaded_sources.conversation_trees:
+        payload = {
+            "messages": messages,
+            "conversation_trees": [asdict(batch) for batch in loaded_sources.conversation_trees],
+        }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"wrote {out_path}")
+    return 0
+
+
+def _collect_claude_trees(
+    paths: list[Path], cfg: config.Config
+) -> list[Any]:
+    from claude_code_adapter import export_claude_code_tree
+
+    by_room: dict[str, list[Path]] = {}
+    for path in paths:
+        if path.suffix.lower() != ".jsonl":
+            continue
+        room = cfg.room_for_source_path(path)
+        if room is None:
+            raise ValueError(
+                f"Claude Code tree input is outside configured project dirs: {path}"
+            )
+        by_room.setdefault(room, []).append(path)
+    trees = []
+    for room, room_paths in sorted(by_room.items()):
+        envelope = export_claude_code_tree(room_paths, room=room)
+        trees.append(
+            load_conversation_tree(
+                envelope, Path(f"claude-code-{room}-tree.json"), cfg=cfg
+            )
+        )
+    return trees
+
+
+def _run_ingest(
+    conn,
+    cfg: config.Config,
+    inputs: list[Path],
+    *,
+    scan_mode: bool,
+    ingest_claude_tree: bool,
+    db_path: Path,
+    reconcile_deleted: bool = False,
+) -> list[str]:
+    all_scan_inputs = list(inputs)
+    state_path = None
+    new_mtimes = None
+    if scan_mode and inputs:
+        if cfg.settings.get("watcher", load_settings().get("watcher", {})).get(
+            "incremental_ingest", True
+        ):
+            from incremental import load_state, save_state, select_incremental, state_path_for
+
+            state_path = state_path_for(db_path)
+            inputs, new_mtimes = select_incremental(conn, inputs, load_state(state_path))
+
+    claude_trees = (
+        _collect_claude_trees(all_scan_inputs if scan_mode else list(inputs), cfg)
+        if ingest_claude_tree and inputs
+        else []
+    )
+
+    new_session_ids: list[str] = []
+    if inputs or claude_trees:
+        loaded = load_sources_for_ingest(inputs, cfg=cfg)
+        all_messages = list(loaded.messages)
+        if all_messages:
+            new_session_ids.extend(ingest_turns(conn, all_messages))
+        all_trees = [*loaded.conversation_trees, *claude_trees]
+        claude_tree_ids = {id(tree) for tree in claude_trees}
+        for tree in all_trees:
+            src_cfg = cfg.source_for(tree.source, tree.room)
+            # Claude Code tree nodes are history-only in Phase 1 to avoid duplicating turns.
+            project_cards = (
+                False
+                if id(tree) in claude_tree_ids
+                else bool(src_cfg and src_cfg.cards)
+            )
+            new_session_ids.extend(
+                ingest_conversation_tree(conn, tree, project_cards=project_cards)
+            )
+        new_session_ids = sorted(set(new_session_ids))
+        tree_nodes = sum(len(tree.nodes) for tree in all_trees)
+        observations = sum(len(tree.observations) for tree in all_trees)
+        print(
+            f"loaded {len(all_messages)} messages + {tree_nodes} tree nodes + "
+            f"{observations} observations; sessions with new turns: {len(new_session_ids)}"
+        )
+    elif new_mtimes is not None:
+        print("no changed files since last ingest")
+
+    if new_mtimes is not None and state_path is not None:
+        save_state(state_path, new_mtimes)
+
+    if reconcile_deleted:
+        project_dirs = [
+            src.path for src in cfg.sources(adapter="claude-code") if src.path is not None
+        ]
+        pruned = reconcile_deleted_files(conn, project_dirs)
+        if pruned:
+            refresh_session_forks(conn)
+            conn.commit()
+            print(f"reconcile: removed {pruned} turns from deleted source files")
+
+    return new_session_ids
+
+
+# ── Pipeline stage handlers ──────────────────────────────────────────────────
+
+def run_last24_summary(
+    conn, args: argparse.Namespace, viewer: str | None = None, *, cfg: config.Config | None = None
+) -> list[dict]:
+    """Generate recent per-room last-24 summaries via configured agentic CLI."""
+    import last24
+    from model import _build_codex_cmd_with_effort
+
+    active_cfg = cfg or config.load()
+    settings = active_cfg.settings or load_settings()
+    l24_cfg = settings.get("last24_summary", {})
+    if not l24_cfg.get("enabled", True):
+        print("last24 summary skipped (settings.last24_summary.enabled=false)")
+        return []
+    provider = _resolved_provider(args, active_cfg)
+    if provider != "cli":
+        raise RuntimeError("last24 summary requires provider=cli so recall and ./submit can run")
+    direct = bool(getattr(args, "summarize_last24", False) or getattr(args, "summarize", False))
+    model_name = (getattr(args, "model", None) if direct else None) or l24_cfg.get(
+        "model", default_model(settings)
+    )
+    model_cmd = (
+        (getattr(args, "model_cmd", None) if direct else None)
+        or custom_cli_cmd(model_name, settings)
+        or _build_codex_cmd_with_effort(
+            model_name, l24_cfg.get("reasoning_effort", "medium"), sandbox="workspace-write"
+        )
+    )
+    timeout = float(l24_cfg.get("timeout_seconds", 900))
+
+    def model_factory(cwd: str):
+        return build_model(
+            "cli",
+            model_name,
+            timeout=timeout,
+            model_cmd=model_cmd,
+            cwd=cwd,
+            success_artifact="submission.json",
+        )
+
+    results = last24.run_summaries(
+        conn, model_factory, viewer=viewer, db_path=args.db, cfg=active_cfg
+    )
+    for result in results:
+        via = (
+            "no-model"
+            if not result["model"]
+            else ("submit" if result.get("submitted") else "stdout-fallback")
+        )
+        print(f"last24 {result['room']}: {result['summary_chars']}字 [{via}]")
+    return results
+
+
+def _run_auto_cards(conn, args: argparse.Namespace, cfg: config.Config, *, dry_run: bool) -> int:
+    s = (cfg.settings or load_settings()).get("card_gen", {})
+    targets = sessions_needing_update(conn, cfg=cfg)[: s.get("max_sessions_per_trigger", 3)]
+    ok, reason = check_card_gen_threshold(conn, cfg=cfg)
+    if dry_run:
+        if not ok or not targets:
+            why = reason if not ok else "no eligible sessions"
+            suffix = f"; {len(targets)} pending" if targets and not ok else ""
+            print(f"auto-cards dry-run: not triggered ({why}{suffix})")
+            return 0
+        for session_id, room in targets:
+            print(f"{session_id} [{room}]")
+        print(f"auto-cards dry-run: would update {len(targets)} sessions")
+        return 0
+    if not ok or not targets:
+        why = reason if not ok else "no eligible sessions"
+        suffix = f"; {len(targets)} pending" if targets and not ok else ""
+        print(f"auto-cards: not triggered ({why}{suffix})")
+        return 0
+    provider = _resolved_provider(args, cfg)
+    model_name = args.model or default_model(cfg.settings or None)
+    if provider == "cli" and not args.model_cmd:
+        effort = s.get("reasoning_effort", "low")
+        from model import _build_codex_cmd_with_effort
+
+        args.model_cmd = custom_cli_cmd(model_name, cfg.settings or None) or _build_codex_cmd_with_effort(
+            model_name, effort
+        )
+    model = make_model(provider, model_name, args)
+    run_id = create_pipeline_run(conn, model.name, None, [])
+    n = auto_generate_cards(conn, run_id, model, cfg=cfg)
+    if n:
+        print(f"auto-cards: updated {n} sessions")
+        run_last24_summary(conn, args, viewer=args.context_room, cfg=cfg)
+    return 0
+
+
+def _run_process_sessions(
+    conn,
+    args: argparse.Namespace,
+    cfg: config.Config,
+    session_ids: list[str],
+    *,
+    inputs: list[Path],
+    has_explicit_inputs: bool,
+    process_yesterday: bool,
+    skip_processed: bool,
+    dry_run: bool,
+) -> int:
+    if process_yesterday:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT t.session_id FROM turns t
+            JOIN messages m ON m.source_uuid = t.source_uuid
+            WHERE substr(m.timestamp,1,10) >= date('now','-1 day')
+            """
+        ).fetchall()
+        session_ids.extend(r["session_id"] for r in rows)
+        if not session_ids:
+            print("no sessions with turns in the last day; nothing to card")
+            return 0
+
+    if not session_ids:
+        if has_explicit_inputs:
+            print("no new turns ingested")
+            rebuild_context(conn, viewer=args.context_room, cfg=cfg)
+            print(f"wrote {args.db}")
+            return 0
+        session_ids = get_session_ids(conn)
+    if not session_ids:
+        print("no turns found")
+        return 1
+    if skip_processed:
+        before = len(session_ids)
+        session_ids = skip_processed_sessions(conn, session_ids)
+        print(
+            f"skipped {before - len(session_ids)} already processed sessions; "
+            f"remaining: {len(session_ids)}"
+        )
+    if not session_ids:
+        print("no selected sessions to process")
+        rebuild_context(conn, viewer=args.context_room, cfg=cfg)
+        return 0
+    if dry_run:
+        for session_id in session_ids:
+            print(session_id)
+        return 0
+
+    settings = cfg.settings or load_settings()
+    s = settings.get("card_gen", {})
+    provider = _resolved_provider(args, cfg)
+    model_name = args.model or default_model(settings)
+    if provider == "cli" and not args.model_cmd:
+        from model import _build_codex_cmd_with_effort
+
+        args.model_cmd = custom_cli_cmd(model_name, settings) or _build_codex_cmd_with_effort(
+            model_name, s.get("reasoning_effort", "low")
+        )
+    model = make_model(provider, model_name, args)
+    run_id = create_pipeline_run(conn, model.name, None, inputs)
+
+    failed = []
+    changed = False
+    for idx, session_id in enumerate(session_ids, 1):
+        try:
+            changed = (
+                process_session(conn, run_id, session_id, model, room=args.room, cfg=cfg)
+                or changed
+            )
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            failed.append(session_id)
+            print(f"[{idx}/{len(session_ids)}] FAILED {session_id}: {exc}")
+        else:
+            print(f"[{idx}/{len(session_ids)}] {session_id}")
+    if failed:
+        print(f"\n{len(failed)} sessions failed (timeout/API error)")
+
+    if changed:
+        index_stats = finalize_card_updates(conn, cfg=cfg)
+        run_last24_summary(conn, args, viewer=args.context_room, cfg=cfg)
+    else:
+        rebuild_context(conn, cfg=cfg)
+        index_stats = {"status": "skipped", "reason": "no card changes"}
+    print(f"wrote {args.db}")
+    print(f"rebuilt index: {index_stats}")
+    print("wrote <room>/cards-last-24.md")
+    return 1 if failed else 0
+
+
+def _run_curate_stage(
+    conn,
+    args: argparse.Namespace,
+    cfg: config.Config,
+    *,
+    full: bool = False,
+    snapshot: bool = False,
+    dry_run: bool = False,
+    export_workbench: bool = False,
+) -> int:
+    settings = cfg.settings or load_settings()
+    ms = settings.get("midlayer", {})
+    if not ms.get("enabled", True):
+        print("curate skipped (settings.midlayer.enabled=false)")
+        return 0
+    import treesnap
+
+    night = args.night or treesnap.tonight_night(cfg=cfg)
+    if full:
+        import curator
+        from model import _build_codex_cmd_with_effort
+
+        provider = _resolved_provider(args, cfg)
+        model_name = args.model or ms.get("model", default_model(settings))
+        model_cmd = args.model_cmd
+        if provider == "cli" and not model_cmd:
+            model_cmd = custom_cli_cmd(model_name, settings) or _build_codex_cmd_with_effort(
+                model_name, ms.get("reasoning_effort", "low"), sandbox="workspace-write"
+            )
+        timeout = float(ms.get("timeout_seconds", 900))
+        treesnap.snapshot(conn, night=night)
+
+        def make_curator_model(cwd: str):
+            return build_model(
+                provider,
+                model_name,
+                api_base_url=args.api_base_url or os.environ.get("CLAUDE_MEMORY_API_BASE_URL"),
+                api_key_env=args.api_key_env,
+                temperature=args.api_temperature,
+                max_tokens=args.api_max_tokens,
+                timeout=timeout,
+                model_cmd=model_cmd,
+                cwd=cwd,
+                success_artifact="submission.json",
+            )
+
+        results = curator.run_curation(conn, make_curator_model, night=night, db_path=args.db, cfg=cfg)
+        if not results:
+            print("no rooms enabled for curation (rooms.json outputs.midlayer)")
+        for r in results:
+            if r.get("skipped"):
+                print(f"curate {r['room']}: skipped ({r['skipped']})")
+                continue
+            via = "submit" if r.get("submitted") else "stdout-fallback"
+            print(f"curate {r['room']}: digest {r['digest_chars']}字 [{via}], constants {r['constants']}")
+        return 0
+
+    if snapshot:
+        print(f"snapshot: {treesnap.snapshot(conn, night=night)}")
+    if dry_run:
+        print(
+            treesnap.render_report(
+                conn, night=night, viewer=parse_view(args.context_room or "*")
+            )
+        )
+    if export_workbench:
+        import curator
+
+        dests = curator.export_all_workbenches(conn, night=night, db_path=args.db, cfg=cfg)
+        for d in dests:
+            print(f"workbench: {d}")
+        if not dests:
+            print("no rooms enabled for curation (rooms.json outputs.midlayer)")
+    return 0
+
+
+def _list_forks(conn) -> int:
+    rows = conn.execute(
+        """
+        SELECT child_session_id, parent_session_id, fork_round,
+               delta_start_round, shared_turns, child_turns,
+               parent_turns, child_shared_ratio
+        FROM session_forks
+        ORDER BY detected_at DESC, child_session_id
+        """
+    ).fetchall()
+    for r in rows:
+        ratio = f"{r['child_shared_ratio']:.2f}"
+        print(
+            f"{r['child_session_id'][:8]} <- {r['parent_session_id'][:8]} "
+            f"fork=R{r['fork_round']} delta=R{r['delta_start_round']} "
+            f"shared={r['shared_turns']}/{r['child_turns']} ratio={ratio}"
+        )
+    print(f"forks: {len(rows)}")
+    return 0
+
+
+# ── Shared subcommand / legacy-flag executors ────────────────────────────────
+
+def _exec_history(
+    conn,
+    view: View,
+    action: str,
+    *,
+    rooms: list[str] | None = None,
+    room: str | None = None,
+    source: str | None = None,
+    native_context_id: str | None = None,
+    query: str | None = None,
+    limit: int = 30,
+    offset: int = 0,
+) -> int:
+    from history import list_history_contexts, render_history, search_history_contexts
+
+    if action == "list":
+        payload = list_history_contexts(
+            conn, view, rooms=rooms, source=source, limit=limit, offset=offset
+        )
+    elif action == "search":
+        if not query:
+            raise ValueError("history search requires a query")
+        payload = search_history_contexts(
+            conn, view, query=query, rooms=rooms, source=source, limit=limit, offset=offset
+        )
+    elif action == "render":
+        if not room:
+            raise ValueError("--render-history requires --history-room")
+        payload = render_history(
+            conn, view, room=room, source=source, native_context_id=native_context_id
+        )
+    else:
+        raise ValueError(f"unknown history action: {action!r}")
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _exec_rebuild_cards(conn, cfg: config.Config, context_room: str | None) -> int:
+    rebuild_context(conn, viewer=context_room, cfg=cfg)
+    print("wrote <room>/cards-last-24.md")
+    return 0
+
+
+def _exec_rebuild_index(conn) -> int:
+    print(f"rebuilt index: {rebuild_index(conn)}")
+    return 0
+
+
+def _exec_rebuild_forks(conn) -> int:
+    n = refresh_session_forks(conn)
+    conn.commit()
+    print(f"rebuilt forks: {n}")
+    return 0
+
+
+def _exec_reroom_cards(conn, cfg: config.Config, context_room: str | None) -> int:
+    stats = reroom_cards(conn, cfg=cfg)
+    rebuild_context(conn, viewer=context_room, cfg=cfg)
+    print(f"rerooted cards: {stats}")
+    print("wrote <room>/cards-last-24.md")
+    return 0
+
+
+def _exec_last24(
+    conn,
+    args: argparse.Namespace,
+    cfg: config.Config,
+    *,
+    rebuild_only: bool = False,
+    export_workbench: bool = False,
+) -> int:
+    rebuild_context(conn, viewer=args.context_room, cfg=cfg)
+    print("wrote <room>/cards-last-24.md")
+    if rebuild_only and not export_workbench:
+        return 0
+    if export_workbench:
+        import last24
+
+        for room in last24.enabled_rooms(args.context_room, cfg=cfg):
+            print(f"workbench: {last24.export_workbench(conn, room, args.db, cfg=cfg)}")
+        return 0
+    run_last24_summary(conn, args, viewer=args.context_room, cfg=cfg)
+    return 0
+
+
+def _exec_ingest_and_cards(
+    conn,
+    args: argparse.Namespace,
+    cfg: config.Config,
+    *,
+    process_existing: bool,
+    skip_processed: bool,
+    process_yesterday: bool,
+    ingest_claude_tree: bool,
+    reconcile_deleted: bool,
+    ingest_only: bool,
+    dry_run: bool,
+) -> int:
+    if process_yesterday:
+        process_existing = True
+        skip_processed = True
+    inputs = [] if process_existing else (args.inputs or default_inputs(cfg))
+    has_explicit_inputs = bool(args.inputs)
+    scan_mode = not (
+        process_existing
+        or args.inputs
+        or getattr(args, "session_id", None)
+        or getattr(args, "session_file", None)
+    )
+    session_ids: list[str] = list(getattr(args, "session_id", None) or [])
+    if getattr(args, "session_file", None):
+        session_ids.extend(read_session_file(args.session_file))
+    if inputs:
+        new_ids = _run_ingest(
+            conn,
+            cfg,
+            inputs,
+            scan_mode=scan_mode,
+            ingest_claude_tree=ingest_claude_tree,
+            db_path=args.db,
+            reconcile_deleted=reconcile_deleted,
+        )
+        session_ids = (
+            new_ids if not session_ids else sorted(set(session_ids) & set(new_ids))
+        )
+    if ingest_only:
+        print(f"wrote {args.db}")
+        return 0
+    return _run_process_sessions(
+        conn,
+        args,
+        cfg,
+        session_ids,
+        inputs=inputs,
+        has_explicit_inputs=has_explicit_inputs,
+        process_yesterday=process_yesterday,
+        skip_processed=skip_processed,
+        dry_run=dry_run,
+    )
+
+
+def _load_cli_config(args: argparse.Namespace) -> config.Config:
+    rooms_file = getattr(args, "rooms_file", None)
+    settings_file = getattr(args, "settings_file", None)
+    if rooms_file is not None or settings_file is not None:
+        return config.load(rooms_path=rooms_file, settings_path=settings_file)
+    return config.load()
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    action = args.config_action
+    cfg = _load_cli_config(args)
+    if action == "validate":
+        src_count = len(cfg.source_configs)
+        print(
+            f"ok: {len(cfg.rooms)} rooms ({', '.join(cfg.room_names)}), "
+            f"{src_count} source grants"
+        )
+        return 0
+    if action == "rooms":
+        if args.with_output:
+            rooms = cfg.rooms_with(args.with_output)
+        elif args.with_dir:
+            rooms = cfg.rooms_with_dir()
+        else:
+            rooms = cfg.rooms
+        for room in rooms:
+            if args.with_dir and room.dir is not None:
+                print(f"{room.name}\t{room.dir}")
+            else:
+                print(room.name)
+        return 0
+    if action == "sources":
+        matched = cfg.sources(
+            adapter=args.adapter,
+            room=args.room,
+            watch=True if args.watch else None,
+            cards=True if args.cards else None,
+        )
+        if args.paths_only or args.watch:
+            for src in matched:
+                if src.path is not None:
+                    print(src.path)
+            return 0
+        for src in matched:
+            path_str = str(src.path) if src.path is not None else "-"
+            print(
+                f"{src.adapter}\t{','.join(src.rooms)}\t{path_str}\t"
+                f"watch={str(src.watch).lower()}\tcards={str(src.cards).lower()}"
+            )
+        return 0
+    if action == "setting":
+        cur: Any = cfg.settings or load_settings(getattr(args, "settings_file", None))
+        for part in args.key.split("."):
+            if isinstance(cur, dict) and part in cur:
+                cur = cur[part]
+            else:
+                if args.default is not None:
+                    print(args.default)
+                    return 0
+                print(f"missing setting: {args.key}", file=sys.stderr)
+                return 1
+        if isinstance(cur, bool):
+            print("true" if cur else "false")
+        elif isinstance(cur, (dict, list)):
+            print(json.dumps(cur, ensure_ascii=False))
+        else:
+            print(cur)
+        return 0
+    raise ValueError(f"unknown config action: {action!r}")
+
+
+def _cmd_history(args: argparse.Namespace) -> int:
+    view = parse_view(args.viewer or "*")
+    conn = connect(args.db)
+    try:
+        rooms = list(args.rooms or [])
+        if getattr(args, "room", None):
+            rooms.append(args.room)
+        return _exec_history(
+            conn,
+            view,
+            args.history_action,
+            rooms=rooms or None,
+            room=args.room,
+            source=args.source,
+            native_context_id=getattr(args, "context", None),
+            query=getattr(args, "query", None) or getattr(args, "history_query", None),
+            limit=getattr(args, "limit", 30),
+            offset=getattr(args, "offset", 0),
+        )
+    finally:
+        conn.close()
+
+
+def _run_subcommand(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="neroli", description="Neroli CLI subcommands")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    # ingest
+    p_ing = sub.add_parser("ingest", help="Ingest conversation inputs without generating cards.")
+    p_ing.add_argument("inputs", nargs="*", type=Path)
+    p_ing.add_argument("--db", type=Path, default=DB)
+    p_ing.add_argument("--claude-tree", "--ingest-claude-tree", dest="claude_tree", action="store_true")
+    p_ing.add_argument("--dump-json", type=Path, default=None)
+    p_ing.add_argument("--max-messages", type=int, default=80)
+    p_ing.add_argument("--reconcile-deleted", action="store_true", help="Explicit opt-in: prune turns for deleted JSONL files.")
+
+    # cards
+    p_cards = sub.add_parser("cards", help="Generate, update, rebuild, or audit event cards.")
+    p_cards.add_argument("inputs", nargs="*", type=Path)
+    p_cards.add_argument("--db", type=Path, default=DB)
+    _add_model_args(p_cards)
+    p_cards.add_argument("--auto", action="store_true")
+    p_cards.add_argument("--dry-run", action="store_true")
+    p_cards.add_argument("--process-existing", action="store_true")
+    p_cards.add_argument("--skip-processed", action="store_true")
+    p_cards.add_argument("--process-yesterday", action="store_true")
+    p_cards.add_argument("--session-id", action="append")
+    p_cards.add_argument("--session-file", type=Path)
+    p_cards.add_argument("--room", default=None)
+    p_cards.add_argument("--context-room", default=None)
+    p_cards.add_argument("--rebuild", action="store_true", help="Rewrite <room>/cards-last-24.md.")
+    p_cards.add_argument("--reroom", action="store_true")
+    p_cards.add_argument("--rebuild-forks", action="store_true")
+    p_cards.add_argument("--list-forks", action="store_true")
+    p_cards.add_argument("--claude-tree", "--ingest-claude-tree", dest="claude_tree", action="store_true")
+
+    # index
+    p_idx = sub.add_parser("index", help="Rebuild the Leiden card index.")
+    p_idx.add_argument("--db", type=Path, default=DB)
+    p_idx.add_argument("--rebuild", action="store_true", default=True)
+
+    # last24
+    p_l24 = sub.add_parser("last24", help="Build cards-last-24 and run/export last24 summaries.")
+    p_l24.add_argument("--db", type=Path, default=DB)
+    _add_model_args(p_l24)
+    p_l24.add_argument("--rebuild-cards", action="store_true")
+    p_l24.add_argument("--export-workbench", action="store_true")
+    p_l24.add_argument("--summarize", action="store_true")
+    p_l24.add_argument("--context-room", default=None)
+
+    # curate
+    p_cur = sub.add_parser("curate", help="Run nightly tree snapshots and per-room curator.")
+    p_cur.add_argument("--db", type=Path, default=DB)
+    _add_model_args(p_cur)
+    p_cur.add_argument("--snapshot", action="store_true")
+    p_cur.add_argument("--dry-run", action="store_true")
+    p_cur.add_argument("--export-workbench", action="store_true")
+    p_cur.add_argument("--night", default=None)
+    p_cur.add_argument("--context-room", default=None)
+
+    # history
+    p_hist = sub.add_parser("history", help="Query or render canonical conversation history.")
+    h_sub = p_hist.add_subparsers(dest="history_action", required=True)
+    h_parent = argparse.ArgumentParser(add_help=False)
+    h_parent.add_argument("--db", type=Path, default=DB)
+    h_parent.add_argument("--viewer", default="*")
+    h_parent.add_argument("--source", default=None)
+    h_parent.add_argument("--rooms", nargs="+", default=None)
+    h_parent.add_argument("--room", default=None)
+
+    h_list = h_sub.add_parser("list", parents=[h_parent])
+    h_list.add_argument("--limit", type=int, default=30)
+    h_list.add_argument("--offset", type=int, default=0)
+
+    h_search = h_sub.add_parser("search", parents=[h_parent])
+    h_search.add_argument("query", nargs="?")
+    h_search.add_argument("--query", dest="history_query", default=None)
+    h_search.add_argument("--limit", type=int, default=20)
+    h_search.add_argument("--offset", type=int, default=0)
+
+    h_render = h_sub.add_parser("render", parents=[h_parent])
+    h_render.add_argument("--context", default=None)
+
+    # config
+    p_cfg = sub.add_parser("config", help="Validate and inspect Neroli room/source configuration.")
+    cfg_parent = argparse.ArgumentParser(add_help=False)
+    cfg_parent.add_argument("--rooms-file", type=Path, default=None)
+    cfg_parent.add_argument("--settings-file", type=Path, default=None)
+    c_sub = p_cfg.add_subparsers(dest="config_action", required=True)
+    c_sub.add_parser("validate", parents=[cfg_parent])
+    c_rooms = c_sub.add_parser("rooms", parents=[cfg_parent])
+    c_rooms.add_argument("--with-dir", action="store_true")
+    c_rooms.add_argument("--with-output", default=None)
+    c_sources = c_sub.add_parser("sources", parents=[cfg_parent])
+    c_sources.add_argument("--adapter", default=None)
+    c_sources.add_argument("--room", default=None)
+    c_sources.add_argument("--watch", action="store_true")
+    c_sources.add_argument("--cards", action="store_true")
+    c_sources.add_argument("--paths", dest="paths_only", action="store_true")
+    c_set = c_sub.add_parser("setting", parents=[cfg_parent])
+    c_set.add_argument("key")
+    c_set.add_argument("--default", default=None)
+
+    args = ap.parse_args(argv)
+    if args.command == "config":
+        return _cmd_config(args)
+    if args.command == "history":
+        return _cmd_history(args)
+
+    cfg = config.load()
+    if args.command == "ingest":
+        inputs = args.inputs or default_inputs(cfg)
+        if args.dump_json:
+            return _dump_json(inputs, args.dump_json, args.max_messages, cfg)
+        conn = connect(args.db)
+        try:
+            _run_ingest(
+                conn,
+                cfg,
+                inputs,
+                scan_mode=not bool(args.inputs),
+                ingest_claude_tree=args.claude_tree,
+                db_path=args.db,
+                reconcile_deleted=args.reconcile_deleted,
+            )
+            print(f"wrote {args.db}")
+            return 0
+        finally:
+            conn.close()
+
+    conn = connect(args.db)
+    try:
+        if args.command == "index":
+            return _exec_rebuild_index(conn)
+        if args.command == "last24":
+            return _exec_last24(
+                conn,
+                args,
+                cfg,
+                rebuild_only=args.rebuild_cards and not (args.export_workbench or args.summarize),
+                export_workbench=args.export_workbench,
+            )
+        if args.command == "curate":
+            any_sub = args.snapshot or args.dry_run or args.export_workbench
+            return _run_curate_stage(
+                conn,
+                args,
+                cfg,
+                full=not any_sub,
+                snapshot=args.snapshot,
+                dry_run=args.dry_run,
+                export_workbench=args.export_workbench,
+            )
+        if args.command == "cards":
+            if args.rebuild:
+                return _exec_rebuild_cards(conn, cfg, args.context_room)
+            if args.rebuild_forks:
+                return _exec_rebuild_forks(conn)
+            if args.reroom:
+                return _exec_reroom_cards(conn, cfg, args.context_room)
+            if args.list_forks:
+                return _list_forks(conn)
+            if args.auto:
+                return _run_auto_cards(conn, args, cfg, dry_run=args.dry_run)
+            return _exec_ingest_and_cards(
+                conn,
+                args,
+                cfg,
+                process_existing=args.process_existing,
+                skip_processed=args.skip_processed,
+                process_yesterday=args.process_yesterday,
+                ingest_claude_tree=args.claude_tree,
+                reconcile_deleted=False,
+                ingest_only=False,
+                dry_run=args.dry_run,
+            )
+    finally:
+        conn.close()
+    return 0
+
+
+# ── Legacy flat-flag parser (Porch, launchd & scripts compatibility) ─────────
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Neroli: ingest transcripts, build factual memory.")
+    parser.add_argument("inputs", nargs="*", type=Path, help="Claude JSONL, tree JSON, or test txt files.")
+    _add_model_args(parser)
+    parser.add_argument("--db", type=Path, default=DB)
+    parser.add_argument("--max-messages", type=int, default=80, help="Tail limit for --dump-json convenience only; use 0 for all.")
+    parser.add_argument("--rebuild-cards", "--rebuild-context", dest="rebuild_context", action="store_true", help="Only rewrite <room>/cards-last-24.md.")
+    parser.add_argument("--rebuild-index", action="store_true", help="Only rebuild the card index.")
+    parser.add_argument("--rebuild-forks", action="store_true", help="Rebuild session fork relationships.")
+    parser.add_argument("--reroom-cards", action="store_true", help="Re-derive each card's room and rebuild context.")
+    parser.add_argument("--list-forks", action="store_true", help="List session fork relationships.")
+    parser.add_argument("--render-history", action="store_true")
+    parser.add_argument("--list-history-contexts", action="store_true")
+    parser.add_argument("--search-history", action="store_true")
+    parser.add_argument("--history-query", default=None)
+    parser.add_argument("--history-room", default=None)
+    parser.add_argument("--history-source", default=None)
+    parser.add_argument("--history-context", default=None)
+    parser.add_argument("--history-limit", type=int, default=30)
+    parser.add_argument("--history-offset", type=int, default=0)
+    parser.add_argument("--dump-json", type=Path)
+    parser.add_argument("--ingest-only", action="store_true")
+    parser.add_argument("--ingest-claude-tree", action="store_true")
+    parser.add_argument("--reconcile-deleted", action="store_true")
+    parser.add_argument("--process-existing", action="store_true")
+    parser.add_argument("--session-id", action="append")
+    parser.add_argument("--session-file", type=Path)
+    parser.add_argument("--skip-processed", action="store_true")
+    parser.add_argument("--process-yesterday", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--viewer", dest="context_room", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--context-room", dest="context_room", default=None)
+    parser.add_argument("--room", default=None)
+    parser.add_argument("--auto-cards", action="store_true")
+    parser.add_argument("--summarize-last24", action="store_true")
+    parser.add_argument("--last24-export-workbench", action="store_true")
+    parser.add_argument("--curate", action="store_true")
+    parser.add_argument("--curate-snapshot", action="store_true")
+    parser.add_argument("--curate-dry-run", action="store_true")
+    parser.add_argument("--curate-export-workbench", action="store_true")
+    parser.add_argument("--night", default=None)
+    return parser
+
+
+def _run_legacy(argv: list[str] | None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = config.load()
+    if args.dump_json:
+        inputs = [] if (args.process_existing or args.process_yesterday) else (args.inputs or default_inputs(cfg))
+        return _dump_json(inputs, args.dump_json, args.max_messages, cfg)
+
+    conn = connect(args.db)
+    try:
+        view = parse_view(args.context_room) if args.context_room else View.ALL
+        rooms = [args.history_room] if args.history_room else None
+        if args.list_history_contexts:
+            return _exec_history(
+                conn, view, "list",
+                rooms=rooms, source=args.history_source,
+                limit=args.history_limit, offset=args.history_offset,
+            )
+        if args.search_history:
+            if not args.history_query:
+                raise ValueError("--search-history requires --history-query")
+            return _exec_history(
+                conn, view, "search",
+                rooms=rooms, source=args.history_source, query=args.history_query,
+                limit=args.history_limit, offset=args.history_offset,
+            )
+        if args.render_history:
+            return _exec_history(
+                conn, view, "render",
+                room=args.history_room, source=args.history_source,
+                native_context_id=args.history_context,
+            )
+        if args.rebuild_context:
+            return _exec_rebuild_cards(conn, cfg, args.context_room)
+        if args.rebuild_index:
+            return _exec_rebuild_index(conn)
+        if args.rebuild_forks:
+            return _exec_rebuild_forks(conn)
+        if args.reroom_cards:
+            return _exec_reroom_cards(conn, cfg, args.context_room)
+        if args.list_forks:
+            return _list_forks(conn)
+        if args.auto_cards:
+            return _run_auto_cards(conn, args, cfg, dry_run=args.dry_run)
+        if args.summarize_last24 or args.last24_export_workbench:
+            return _exec_last24(
+                conn, args, cfg, export_workbench=args.last24_export_workbench
+            )
+        if args.curate or args.curate_snapshot or args.curate_dry_run or args.curate_export_workbench:
+            return _run_curate_stage(
+                conn, args, cfg,
+                full=args.curate, snapshot=args.curate_snapshot,
+                dry_run=args.curate_dry_run, export_workbench=args.curate_export_workbench,
+            )
+        return _exec_ingest_and_cards(
+            conn,
+            args,
+            cfg,
+            process_existing=args.process_existing,
+            skip_processed=args.skip_processed,
+            process_yesterday=args.process_yesterday,
+            ingest_claude_tree=args.ingest_claude_tree,
+            reconcile_deleted=args.reconcile_deleted,
+            ingest_only=args.ingest_only,
+            dry_run=args.dry_run,
+        )
+    finally:
+        conn.close()
+
+
+def run(argv: list[str] | None = None) -> int:
+    load_env_file(MEMORY / ".env")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in SUBCOMMANDS and not Path(raw_argv[0]).is_file():
+        return _run_subcommand(raw_argv)
+    return _run_legacy(raw_argv)
 
 
 if __name__ == "__main__":

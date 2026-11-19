@@ -10,6 +10,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+import config  # noqa: E402
 import db  # noqa: E402
 import gen_cards  # noqa: E402
 import pipeline  # noqa: E402
@@ -24,6 +25,7 @@ def messages(
     rounds: range,
     *,
     shared_prefix: int = 0,
+    source_file: str = "",
 ) -> list[Message]:
     rows = []
     for round_no in rounds:
@@ -43,6 +45,7 @@ def messages(
                 round=round_no,
                 label=str(round_no),
                 source_uuid=source_uuid,
+                source_file=source_file,
                 message_seq=1,
                 line_no=round_no,
             )
@@ -65,15 +68,57 @@ class FakeModel:
 class CardBehaviorCompatibilityTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.conn = db.connect(Path(self.tmp.name) / "compat.db")
+        self.root = Path(self.tmp.name)
+        self.conn = db.connect(self.root / "compat.db")
+        self.proj_dir = self.root / "proj"
+        self.proj_dir.mkdir()
+        persona = self.root / "den.md"
+        persona.write_text("den persona\n", encoding="utf-8")
+        self.cfg = config.from_dicts(
+            {
+                "rooms": [{"name": "den", "persona": str(persona)}],
+                "sources": [
+                    {
+                        "adapter": "claude-code",
+                        "room": "den",
+                        "path": str(self.proj_dir),
+                        "watch": False,
+                        "cards": True,
+                    }
+                ],
+            },
+            base_dir=self.root,
+        )
 
     def tearDown(self) -> None:
         self.conn.close()
         self.tmp.cleanup()
 
+    def _ingest_with_nodes(self, msgs: list[Message], *, room: str = "den") -> None:
+        db.ingest_turns(self.conn, msgs)
+        for msg in msgs:
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO conversation_nodes
+                (node_id, source, room, native_node_id, parent_node_id,
+                 occurred_at, kind, source_type, role, text, message_json)
+                VALUES (?, 'claude-code', ?, ?, ?, ?, 'message', 'message', ?, ?, '{}')
+                """,
+                (
+                    msg.source_uuid,
+                    room,
+                    msg.source_uuid,
+                    msg.parent_uuid or None,
+                    msg.timestamp,
+                    msg.role,
+                    msg.text,
+                ),
+            )
+        self.conn.commit()
+
     def test_card_creation_preserves_raw_turns_and_stores_card_layers(self) -> None:
         session_id = "compat00-session"
-        db.ingest_turns(self.conn, messages(session_id, range(1, 4)))
+        self._ingest_with_nodes(messages(session_id, range(1, 4)))
         before = (
             self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
             self.conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0],
@@ -116,15 +161,16 @@ class CardBehaviorCompatibilityTest(unittest.TestCase):
     def test_global_round_and_attempt_cooldown_gates_stay_separate(self) -> None:
         session_id = "global00-session"
         settings = {"card_gen": {"min_new_turns": 5, "min_interval_minutes": 60}}
-        db.ingest_turns(self.conn, messages(session_id, range(1, 5)))
+        sf = str(self.proj_dir / f"{session_id}.jsonl")
+        db.ingest_turns(self.conn, messages(session_id, range(1, 5), source_file=sf))
         with patch.object(pipeline, "load_settings", return_value=settings):
-            allowed, reason = pipeline.check_card_gen_threshold(self.conn)
+            allowed, reason = pipeline.check_card_gen_threshold(self.conn, cfg=self.cfg)
         self.assertFalse(allowed)
         self.assertIn("only 4 new rounds", reason)
 
-        db.ingest_turns(self.conn, messages(session_id, range(5, 6)))
+        db.ingest_turns(self.conn, messages(session_id, range(5, 6), source_file=sf))
         with patch.object(pipeline, "load_settings", return_value=settings):
-            allowed, reason = pipeline.check_card_gen_threshold(self.conn)
+            allowed, reason = pipeline.check_card_gen_threshold(self.conn, cfg=self.cfg)
         self.assertTrue(allowed, reason)
 
         run_id = db.create_pipeline_run(self.conn, "fake:compat", None, [])
@@ -134,13 +180,15 @@ class CardBehaviorCompatibilityTest(unittest.TestCase):
         )
         self.conn.commit()
         with patch.object(pipeline, "load_settings", return_value=settings):
-            allowed, reason = pipeline.check_card_gen_threshold(self.conn)
+            allowed, reason = pipeline.check_card_gen_threshold(self.conn, cfg=self.cfg)
         self.assertFalse(allowed)
         self.assertIn("too soon", reason)
 
     def test_fork_first_card_eligibility_counts_only_delta_rounds(self) -> None:
         parent = "parent00-session"
         child = "child000-session"
+        parent_sf = str(self.proj_dir / f"{parent}.jsonl")
+        child_sf = str(self.proj_dir / f"{child}.jsonl")
 
         def force_fork(child_turns: int) -> None:
             self.conn.execute(
@@ -155,19 +203,19 @@ class CardBehaviorCompatibilityTest(unittest.TestCase):
             )
             self.conn.commit()
 
-        db.ingest_turns(self.conn, messages(parent, range(1, 6), shared_prefix=5))
-        db.ingest_turns(self.conn, messages(child, range(1, 7), shared_prefix=5))
+        db.ingest_turns(self.conn, messages(parent, range(1, 6), shared_prefix=5, source_file=parent_sf))
+        db.ingest_turns(self.conn, messages(child, range(1, 7), shared_prefix=5, source_file=child_sf))
         force_fork(6)
         settings = {"card_gen": {"min_first_session_turns": 3}}
 
         with patch.object(pipeline, "load_settings", return_value=settings):
-            selected = {sid for sid, _room in pipeline.sessions_needing_update(self.conn)}
+            selected = {sid for sid, _room in pipeline.sessions_needing_update(self.conn, cfg=self.cfg)}
         self.assertNotIn(child, selected)
 
-        db.ingest_turns(self.conn, messages(child, range(7, 9), shared_prefix=5))
+        db.ingest_turns(self.conn, messages(child, range(7, 9), shared_prefix=5, source_file=child_sf))
         force_fork(8)
         with patch.object(pipeline, "load_settings", return_value=settings):
-            selected = {sid for sid, _room in pipeline.sessions_needing_update(self.conn)}
+            selected = {sid for sid, _room in pipeline.sessions_needing_update(self.conn, cfg=self.cfg)}
         self.assertIn(child, selected)
 
     def test_one_card_bootstrap_keeps_the_complete_opening(self) -> None:
@@ -185,6 +233,8 @@ class CardBehaviorCompatibilityTest(unittest.TestCase):
                 model,
                 init_rounds=2,
                 grow=2,
+                room="den",
+                cfg=self.cfg,
             )
 
         self.assertEqual(len(model.prompts), 2)
@@ -209,6 +259,8 @@ class CardBehaviorCompatibilityTest(unittest.TestCase):
                 model,
                 init_rounds=4,
                 grow=2,
+                room="den",
+                cfg=self.cfg,
             )
 
         self.assertEqual(len(model.prompts), 2)

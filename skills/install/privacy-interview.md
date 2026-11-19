@@ -25,6 +25,6 @@
 
 ## Where the answers go
 
-- 2–5 lines in `prompts/agent-persona-<room>.md`, appended after the identity lines.
+- 2–5 lines in `prompts/personas/<room>.md`, appended after the identity lines.
 - Phrase as instructions to the card model, e.g. "Anything about X goes in `private`.
   Y-type facts are fine in `share`." Keep it short — it is spent on every card call.

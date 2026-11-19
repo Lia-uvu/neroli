@@ -1,10 +1,27 @@
 {
-  "_comment": "Single source of truth for rooms. Copy to rooms.json and fill in. A 'room' is one agent's private scope: its cards are invisible to other rooms unless a card carries a 'share' field. Most installs want exactly one room — add more only if you run multiple agents with separate privacy scopes. room_dir: where the engine writes this room's memory files (cards-last-24.md, summary-last-24.md, digest.md, constants.md). project_dir: where this room's conversation logs (JSONL) accumulate — for Claude Code that is ~/.claude/projects/<encoded-cwd>/. After editing, restart the watcher if it is running.",
+  "_comment": "Single source of truth for rooms and source allowlists. Copy to rooms.json and fill in. A 'room' is an identity name plus optional physical directory, persona (defaults to prompts/personas/<name>.md), and per-room output toggles (all default false). Pure reader rooms only need 'name'. Sources declare which (adapter, room) combinations are authorized and where file-based journals live.",
   "rooms": [
     {
       "name": "main",
-      "room_dir": "/ABSOLUTE/PATH/to/agent-home",
-      "project_dir": "/ABSOLUTE/PATH/to/session-logs"
+      "dir": "/ABSOLUTE/PATH/to/agent-home",
+      "persona": "prompts/personas/main.md",
+      "outputs": {
+        "cards_last24": true,
+        "last24_summary": false,
+        "midlayer": true
+      }
+    },
+    {
+      "name": "reader"
+    }
+  ],
+  "sources": [
+    {
+      "adapter": "claude-code",
+      "room": "main",
+      "path": "/ABSOLUTE/PATH/to/session-logs",
+      "watch": true,
+      "cards": true
     }
   ]
 }

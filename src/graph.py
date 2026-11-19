@@ -24,16 +24,13 @@ from pathlib import Path
 
 import numpy as np
 
-from embedding import STOP, card_text, center_embeddings, get_embedding
-from config import load_settings
+from embedding import card_text, center_embeddings, get_embedding
+from config import load_settings, stop_tags
 from db import connect
 
-# 建图参数在 settings.index；这里的字面量只是缺省。
-_idx = load_settings().get("index", {})
-DEFAULT_K = _idx.get("knn_k", 12)              # embedding kNN neighbours per node
-GENERIC_FRAC = _idx.get("generic_frac", 0.25)  # entities on > this fraction of cards are treated as STOP
-W_EMB = _idx.get("w_emb", 1.0)                 # embedding-signal weight in the blend
-W_COOC = _idx.get("w_cooc", 1.0)               # co-occurrence-signal weight in the blend
+
+def _index_settings() -> dict:
+    return load_settings().get("index", {})
 
 
 def load_cards(conn: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -42,11 +39,19 @@ def load_cards(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     ).fetchall()
 
 
-def load_card_entities(conn: sqlite3.Connection, n_cards: int) -> tuple[dict[str, set[str]], dict[str, float]]:
+def load_card_entities(
+    conn: sqlite3.Connection,
+    n_cards: int,
+    *,
+    generic_frac: float | None = None,
+) -> tuple[dict[str, set[str]], dict[str, float]]:
     """card_id -> set of canonical entities (via tag_entity_map), plus entity IDF.
 
-    Drops STOP entities and over-generic ones (df > GENERIC_FRAC * n_cards).
+    Drops STOP entities and over-generic ones (df > generic_frac * n_cards).
     """
+    if generic_frac is None:
+        generic_frac = float(_index_settings().get("generic_frac", 0.25))
+    stop = stop_tags()
     rows = conn.execute(
         """
         SELECT ct.card_id AS card_id, e.canonical_name AS ent
@@ -60,7 +65,7 @@ def load_card_entities(conn: sqlite3.Connection, n_cards: int) -> tuple[dict[str
     seen: set[tuple[str, str]] = set()
     for r in rows:
         ent = r["ent"]
-        if ent in STOP:
+        if ent in stop:
             continue
         key = (r["card_id"], ent)
         if key in seen:
@@ -69,7 +74,7 @@ def load_card_entities(conn: sqlite3.Connection, n_cards: int) -> tuple[dict[str
         card_ents[r["card_id"]].add(ent)
         df[ent] += 1
 
-    df_cap = GENERIC_FRAC * n_cards
+    df_cap = generic_frac * n_cards
     generic = {e for e, d in df.items() if d > df_cap}
     if generic:
         for ents in card_ents.values():
@@ -80,10 +85,19 @@ def load_card_entities(conn: sqlite3.Connection, n_cards: int) -> tuple[dict[str
 
 def build_graph(
     conn: sqlite3.Connection,
-    k: int = DEFAULT_K,
-    w_emb: float = W_EMB,
-    w_cooc: float = W_COOC,
+    k: int | None = None,
+    w_emb: float | None = None,
+    w_cooc: float | None = None,
 ) -> tuple[list[str], list[tuple[int, int, float]]]:
+    idx_cfg = _index_settings()
+    if k is None:
+        k = int(idx_cfg.get("knn_k", 12))
+    if w_emb is None:
+        w_emb = float(idx_cfg.get("w_emb", 1.0))
+    if w_cooc is None:
+        w_cooc = float(idx_cfg.get("w_cooc", 1.0))
+    generic_frac = float(idx_cfg.get("generic_frac", 0.25))
+
     cards = load_cards(conn)
     ids = [c["card_id"] for c in cards]
     idx = {cid: i for i, cid in enumerate(ids)}
@@ -111,7 +125,7 @@ def build_graph(
             cand.add((min(i, int(j)), max(i, int(j))))
 
     # --- entity co-occurrence candidate edges + weights ---
-    card_ents, idf = load_card_entities(conn, n)
+    card_ents, idf = load_card_entities(conn, n, generic_frac=generic_frac)
     ent_cards: dict[str, list[int]] = defaultdict(list)
     for cid, ents in card_ents.items():
         for e in ents:
@@ -176,6 +190,6 @@ def _stats(ids: list[str], edges: list[tuple[int, int, float]]) -> None:
 
 if __name__ == "__main__":
     conn = connect()
-    k = int(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_K
+    k = int(sys.argv[1]) if len(sys.argv) > 1 else None
     ids, edges = build_graph(conn, k=k)
     _stats(ids, edges)

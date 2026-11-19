@@ -1,8 +1,8 @@
 # Source adapter boundary
 
 This document separates source translation from Neroli's two layers. It describes
-the implemented tree boundary and the compatibility behavior retained for the
-older `neroli-normalized-v2` contract.
+the implemented `neroli-conversation-tree-v1` boundary (the older
+`neroli-normalized-v2` envelope format is retired in v1.1).
 
 The short version is:
 
@@ -70,18 +70,19 @@ boundaries and fork context may legitimately map the same canonical node to more
 than one Card through `card_nodes`.
 Observation-only updates write no turns and do not wake Card Gen.
 
-One receiving instance may temporarily persist a tree source without projecting
-it to Card turns only when the same native journal is already feeding Cards
-through one compatibility loader. `ingest.tree_card_projection_sources` records
-that transition boundary. It must not be used to silently make a captured source
-ineligible for memory: the compatibility projection remains the sole Card input
-until identities and historical Cards are explicitly migrated. Current Claude
-Code ingestion uses this dual-write transition; Claude.ai archive history uses the
-same bounded exception while its existing loader remains the sole Card projection;
-Porch projects its tree directly. Claude.ai `archive-root` observations group all
-captured roots of one native conversation without inventing an active cursor.
+An instance configures explicit `(adapter, room)` grants in `config/rooms.json -> sources`
+(with per-source `watch` and `cards` toggles). For example, Porch pushes directly with
+`cards: true`, while archive history (such as `claude-ai`) may be stored with `cards: false`.
+Claude Code history trees can also be exported with `cli.py --ingest-claude-tree`
+(history-only without duplicating legacy turns). Claude.ai `archive-root` observations
+group all captured roots of one native conversation without inventing an active cursor.
 
-## What normalized v2 input means today
+## Historical context: retired `neroli-normalized-v2` notes
+
+`neroli-normalized-v2` was an earlier linear compatibility proposal and is no longer
+accepted by `loaders.py` (which explicitly rejects `format: "neroli-normalized-v2"`). New
+adapters should emit `neroli-conversation-tree-v1` directly. The contrast below
+documents why Neroli stores parent-linked trees rather than flattened linear trajectories:
 
 The current input is a collection of immutable message nodes with optional parent
 edges. It is not a nested JSON tree object. `native_parent_message_id` describes a
@@ -138,22 +139,18 @@ incremental node/parent + observation format is documented separately in the
 - The adapter retains any richer source journal needed for recovery, audit, or a
   future contract extension.
 
-The concrete JSON fields and validation rules are defined by the
-[normalized adapter contract](normalized-adapter-contract.md).
+The canonical JSON fields and validation rules are documented in
+[conversation tree adapter contract](conversation-tree-adapter-contract.md).
 
-## Neroli obligations for v2
+## Neroli ingestion obligations
 
-- Reject malformed envelopes and unknown source routes as a whole.
+- Reject malformed envelopes and unauthorized `(source, room)` pairs per `config/rooms.json -> sources`.
 - Generate canonical IDs independently of spool filenames and delivery paths.
 - Preserve immutable message content and native provenance.
 - Store ordered occurrences separately from deduplicated message content.
-- For current v2, resolve the compatibility route through receiving-instance
-  policy. For the tree contract, validate the adapter-submitted room and
-  apply local privacy policy without changing its origin.
-- Keep identical replay idempotent and wake downstream Card processing only for
-  actual `turns` changes.
-- Treat inferred shared-prefix forks as processing evidence, not authoritative
-  UI intent.
+- Validate the adapter-submitted room and apply local privacy policy via `src/policy.py` without changing its origin.
+- Keep identical replay idempotent and wake downstream Card processing only for actual `turns` changes.
+- Treat inferred shared-prefix forks as processing evidence, not authoritative UI intent.
 
 ## Not implemented by either current contract
 

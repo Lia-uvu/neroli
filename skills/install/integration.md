@@ -4,14 +4,14 @@ Two pieces, both adapted to the harness you identified in preflight.
 
 ## (a) Injection — preference order
 
-1. **`@file` includes** (harness supports them in the instructions file, e.g. Claude Code's `CLAUDE.md`): reference the memory files directly — `@<room_dir>/digest.md`, `@<room_dir>/constants.md`. Simplest and survives harness updates.
+1. **`@file` includes** (harness supports them in the instructions file, e.g. Claude Code's `CLAUDE.md`): reference the memory files directly — `@<dir>/digest.md`, `@<dir>/constants.md`. Simplest and survives harness updates.
 2. **Session-start hook** (no `@file`, but hooks exist): emit only non-empty files — **empty state must not occupy a line:**
 
 ```sh
 #!/usr/bin/env bash
 # neroli session-start hook: emit memory files that have content
 for f in summary-last-24.md digest.md constants.md kept.md todo.md; do
-  p="<room_dir>/$f"
+  p="<dir>/$f"
   [ -s "$p" ] && printf '\n== %s ==\n' "$f" && cat "$p"
 done
 exit 0

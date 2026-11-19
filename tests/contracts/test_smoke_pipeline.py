@@ -17,10 +17,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+import config
 import context
 import db
 import retrieval
 from memory_types import Message
+from policy import parse_view
 
 
 def _now_iso() -> str:
@@ -82,14 +84,23 @@ class SmokePipelineTest(unittest.TestCase):
         self.db_path = tmp / "test.db"
         self.room_dir = tmp / "room"
         self.room_dir.mkdir()
-        # Redirect rooms so context writes into temp, not a real agent directory.
-        self._saved = (context.ROOMS, dict(context.ROOM_DIRS), dict(context.ROOM_SLUGS))
-        context.ROOMS = ("room",)
-        context.ROOM_DIRS = {"room": self.room_dir}
-        context.ROOM_SLUGS = {"room": "room"}
+        persona = tmp / "room.md"
+        persona.write_text("room persona\n", encoding="utf-8")
+        self.cfg = config.from_dicts(
+            {
+                "rooms": [
+                    {
+                        "name": "room",
+                        "dir": str(self.room_dir),
+                        "persona": str(persona),
+                        "outputs": {"cards_last24": True},
+                    }
+                ]
+            },
+            base_dir=tmp,
+        )
 
     def tearDown(self) -> None:
-        context.ROOMS, context.ROOM_DIRS, context.ROOM_SLUGS = self._saved
         self._tmp.cleanup()
 
     def test_end_to_end(self) -> None:
@@ -100,7 +111,26 @@ class SmokePipelineTest(unittest.TestCase):
         conn = db.connect(self.db_path)
 
         # --- ingest ---
-        new_sessions = db.ingest_turns(conn, _sample_messages(session_id, ts))
+        sample_msgs = _sample_messages(session_id, ts)
+        new_sessions = db.ingest_turns(conn, sample_msgs)
+        for msg in sample_msgs:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO conversation_nodes
+                (node_id, source, room, native_node_id, parent_node_id,
+                 occurred_at, kind, source_type, role, text, message_json)
+                VALUES (?, 'claude-code', 'room', ?, ?, ?, 'message', 'message', ?, ?, '{}')
+                """,
+                (
+                    msg.source_uuid,
+                    msg.source_uuid,
+                    msg.parent_uuid or None,
+                    msg.timestamp,
+                    msg.role,
+                    msg.text,
+                ),
+            )
+        conn.commit()
         self.assertEqual(new_sessions, [session_id])
         self.assertEqual(
             conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 4)
@@ -110,7 +140,7 @@ class SmokePipelineTest(unittest.TestCase):
         # --- card gen (fake model) ---
         model = FakeModel(CARD_OUTPUT)
         run_id = db.create_pipeline_run(conn, model.name, None, [])
-        changed = process_session(conn, run_id, session_id, model, room="room")
+        changed = process_session(conn, run_id, session_id, model, room="room", cfg=self.cfg)
         self.assertTrue(changed)
         self.assertEqual(len(model.prompts), 1)  # 2 rounds -> single window call
 
@@ -126,11 +156,11 @@ class SmokePipelineTest(unittest.TestCase):
         self.assertEqual(tags, {"leiden", "聚类", "bge-m3", "embedding"})
 
         # --- FTS search（生产检索路径：retrieval.search，非 db 旧口） ---
-        hits = retrieval.search(conn, "Leiden", viewer="room")
+        hits = retrieval.search(conn, parse_view("room"), "Leiden")
         self.assertTrue(any("Leiden" in h.headline for h in hits))
 
         # --- context rebuild (into temp room dir) ---
-        context.rebuild_context(conn)
+        context.rebuild_context(conn, cfg=self.cfg)
         context_file = self.room_dir / "cards-last-24.md"
         self.assertTrue(context_file.exists())
         body = context_file.read_text(encoding="utf-8")

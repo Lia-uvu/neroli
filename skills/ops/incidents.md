@@ -100,7 +100,7 @@ batch 和保守合并门；在线备份后经共享锁重建索引，24 个待�
 **症状**：`cards-last-24.md` 照常刷新，但不再产出新卡；auto-cards / 实体去重 /
 nightly curator 全部静默失败。极易误判为"一切正常"。
 
-**排查**：`data/watch.log` 里找 `No such file or directory: 'codex'`；
+**排查**：`logs/watch-cards.log` / `logs/watch-ingest.log` 里找 `No such file or directory: 'codex'`；
 或直接跑 `bin/status.sh`（近24h 有消息但 0 卡 = 红灯；codex 可达性单独有一项）。
 
 **根因**：codex 二进制丢失/路径变化。ChatGPT.app 更新**会改内置路径**。

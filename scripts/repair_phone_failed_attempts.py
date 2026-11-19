@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from config import PROJECT_DIRS  # noqa: E402
+import config  # noqa: E402
 from db import DB, connect, refresh_session_forks  # noqa: E402
 
 
@@ -28,7 +28,11 @@ class FailedAttempt:
 
 def failed_attempts() -> list[FailedAttempt]:
     found: set[tuple[str, str]] = set()
-    for project_dir in PROJECT_DIRS:
+    cfg = config.load()
+    for src in cfg.sources(adapter="claude-code"):
+        if src.path is None:
+            continue
+        project_dir = src.path
         for path in project_dir.glob("phone-*.jsonl"):
             if path.name.endswith(".annotations.jsonl"):
                 continue

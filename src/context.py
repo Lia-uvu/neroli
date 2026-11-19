@@ -1,8 +1,6 @@
 """Context module: render the recent-window event-card file per room.
 
-Reads cards from the database and writes each room's `cards-last-24.md`.
-Talks to storage only through the passed-in connection; does not import the
-card-gen, index, or search modules.
+Reads cards from the database and writes each enabled room's `cards-last-24.md`.
 """
 from __future__ import annotations
 
@@ -10,35 +8,59 @@ import datetime as dt
 import sqlite3
 from pathlib import Path
 
-from config import ROOMS, ROOM_DIRS, ROOM_SLUGS, load_settings
-from db import card_visible_clause
+import config
+import policy
+from config import Config, load_settings
+from policy import Field, parse_view
 from timefmt import configured_timezone, format_local_date_time
 
 
-def cards_path_for(viewer: str) -> Path:
-    if viewer not in ROOM_DIRS:
-        raise ValueError(f"unknown room for cards output: {viewer!r}")
-    return ROOM_DIRS[viewer] / "cards-last-24.md"
+def cards_path_for(viewer: str, *, cfg: Config | None = None) -> Path:
+    active_cfg = cfg or config.load()
+    room_cfg = active_cfg.room(viewer)
+    if room_cfg is None or room_cfg.dir is None:
+        raise ValueError(f"unknown room or missing dir for cards output: {viewer!r}")
+    return room_cfg.dir / "cards-last-24.md"
 
 
-# Compatibility aliases for callers written before the output file was renamed.
+# Compatibility alias for callers written before the output file was renamed.
 context_path_for = cards_path_for
 
 
-def rebuild_context(conn: sqlite3.Connection, viewer: str | None = None) -> None:
-    for room in ROOMS if viewer is None else (viewer,):
-        rebuild_context_for(conn, room)
+def rebuild_context(
+    conn: sqlite3.Connection,
+    viewer: str | None = None,
+    *,
+    cfg: Config | None = None,
+) -> None:
+    active_cfg = cfg or config.load()
+    if viewer is None:
+        targets = active_cfg.rooms_with("cards_last24")
+    else:
+        room_cfg = active_cfg.room(viewer)
+        if room_cfg is None or not room_cfg.has_output("cards_last24"):
+            raise ValueError(f"room {viewer!r} is not enabled for cards_last24")
+        targets = (room_cfg,)
+    for room_cfg in targets:
+        rebuild_context_for(conn, room_cfg.name, cfg=active_cfg)
 
 
-def rebuild_context_for(conn: sqlite3.Connection, viewer: str) -> None:
-    s = load_settings().get("context", {})
+def rebuild_context_for(
+    conn: sqlite3.Connection,
+    viewer: str,
+    *,
+    cfg: Config | None = None,
+) -> None:
+    active_cfg = cfg or config.load()
+    settings = active_cfg.settings or load_settings()
+    s = settings.get("context", {})
     display_tz = configured_timezone()
     today = dt.datetime.now(display_tz).strftime("%Y-%m-%d")
     lookback = s.get("lookback_hours", 24)
     max_cards = s.get("max_cards", 80)
     cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=lookback)).isoformat()
-    room = ROOM_SLUGS.get(viewer, viewer)
-    visible_clause, visible_params = card_visible_clause(viewer, "cards")
+    view = parse_view(viewer)
+    visible_clause, visible_params = policy.where(view, Field.CARD_ROW, "cards")
     rows = conn.execute(
         f"""
         SELECT card_id, session_id, turn_start, turn_end, headline, share, private, timestamp, room
@@ -55,7 +77,7 @@ def rebuild_context_for(conn: sqlite3.Connection, viewer: str) -> None:
         "# cards — last 24h",
         "",
         f"最近{lookback}小时的事件卡摘要。过期条目从这里淡出，但仍留在 SQLite 中供 recall 检索；"
-        f"行尾是卡片 id，`search.sh --card ID` 直接展开全文。",
+        "行尾是卡片 id，`--card ID` 直接展开全文。",
     ]
     current_date = None
     for row in rows:
@@ -66,20 +88,15 @@ def rebuild_context_for(conn: sqlite3.Connection, viewer: str) -> None:
             today_tag = "（今天）" if date_str == today else ""
             lines.append(f"--{date_str}{today_tag}--")
         content = row["headline"]
-        room_tag = f" [{row['room']}]" if row["room"] != room else ""
+        room_tag = f" [{row['room']}]" if not view.includes(row["room"]) else ""
         lines.append(f"- {time_str} {content}{room_tag} ·{row['card_id']}")
-    path = cards_path_for(viewer)
+    path = cards_path_for(viewer, cfg=active_cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def dedupe_context_rows(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
-    """Hide exact duplicate card spans caused by copied Claude sessions.
-
-    v4 intentionally keeps one turn occurrence per session. Context is a short
-    working-memory view, though, so repeated sessions with the same underlying
-    source_uuid span should appear once.
-    """
+    """Hide exact duplicate card spans caused by copied Claude sessions."""
     seen: set[tuple[str, ...] | tuple[str, str]] = set()
     kept: list[sqlite3.Row] = []
     for row in rows:

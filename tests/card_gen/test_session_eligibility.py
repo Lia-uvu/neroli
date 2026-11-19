@@ -11,6 +11,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+import config  # noqa: E402
 import db  # noqa: E402
 import pipeline  # noqa: E402
 from memory_types import Message  # noqa: E402
@@ -19,7 +20,28 @@ from memory_types import Message  # noqa: E402
 class SessionEligibilityTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.conn = db.connect(Path(self._tmp.name) / "test.db")
+        self.root = Path(self._tmp.name)
+        self.conn = db.connect(self.root / "test.db")
+        self.proj_dir = self.root / ".claude" / "projects" / "-tmp-room"
+        self.proj_dir.mkdir(parents=True)
+        persona = self.root / "den.md"
+        persona.write_text("den persona\n", encoding="utf-8")
+        self.cfg = config.from_dicts(
+            {
+                "rooms": [{"name": "den", "persona": str(persona)}],
+                "sources": [
+                    {"adapter": "porch", "rooms": ["den"], "cards": True},
+                    {
+                        "adapter": "claude-code",
+                        "room": "den",
+                        "path": str(self.proj_dir),
+                        "watch": False,
+                        "cards": True,
+                    },
+                ],
+            },
+            base_dir=self.root,
+        )
 
     def tearDown(self) -> None:
         self.conn.close()
@@ -38,10 +60,46 @@ class SessionEligibilityTest(unittest.TestCase):
         ]
         db.ingest_turns(self.conn, messages)
 
+    def _ingest_tree_branch(self, session_id: str, source: str, room: str) -> None:
+        node_id = f"node:{session_id}"
+        self.conn.execute(
+            """
+            INSERT INTO conversation_nodes
+            (node_id, source, room, native_node_id, parent_node_id,
+             occurred_at, kind, source_type, role, text, message_json)
+            VALUES (?, ?, ?, ?, NULL, '2026-08-03T12:00:00Z',
+                    'message', 'message', 'user', 'hi', '{}')
+            """,
+            (node_id, source, room, node_id),
+        )
+        self.conn.execute(
+            """
+            INSERT INTO messages (source_uuid, role, speaker, text, timestamp, source)
+            VALUES (?, 'user', 'User', 'hi', '2026-08-03T12:00:00Z', ?)
+            """,
+            (node_id, source),
+        )
+        self.conn.execute(
+            """
+            INSERT INTO turns (session_id, source_uuid, round, message_seq, source_file, line_no, is_context)
+            VALUES (?, ?, 1, 1, NULL, 1, 0)
+            """,
+            (session_id, node_id),
+        )
+        self.conn.execute(
+            """
+            INSERT INTO conversation_card_branches
+            (session_id, source, room, anchor_node_id)
+            VALUES (?, ?, ?, ?)
+            """,
+            (session_id, source, room, node_id),
+        )
+        self.conn.commit()
+
     def test_phone_source_bypasses_first_session_turn_minimum(self) -> None:
-        self._ingest("normal-short", 2, "/tmp/session.jsonl")
-        self._ingest("normal-long", 3, "/tmp/long.jsonl")
-        self._ingest("phone-short", 1, "/tmp/phone-20260719-1722-deadbeef.jsonl")
+        self._ingest("normal-short", 2, str(self.proj_dir / "session.jsonl"))
+        self._ingest("normal-long", 3, str(self.proj_dir / "long.jsonl"))
+        self._ingest("phone-short", 1, str(self.proj_dir / "phone-20260719-1722-deadbeef.jsonl"))
         settings = {
             "card_gen": {
                 "min_first_session_turns": 3,
@@ -50,36 +108,32 @@ class SessionEligibilityTest(unittest.TestCase):
         }
 
         with patch.object(pipeline, "load_settings", return_value=settings):
-            session_ids = {sid for sid, _room in pipeline.sessions_needing_update(self.conn)}
+            session_ids = {
+                sid for sid, _room in pipeline.sessions_needing_update(self.conn, cfg=self.cfg)
+            }
 
         self.assertEqual(session_ids, {"normal-long", "phone-short"})
 
     def test_source_exemption_is_opt_in(self) -> None:
-        self._ingest("phone-short", 1, "/tmp/phone-20260719-1722-deadbeef.jsonl")
+        self._ingest("phone-short", 1, str(self.proj_dir / "phone-20260719-1722-deadbeef.jsonl"))
 
         with patch.object(
             pipeline,
             "load_settings",
             return_value={"card_gen": {"min_first_session_turns": 3}},
         ):
-            session_ids = {sid for sid, _room in pipeline.sessions_needing_update(self.conn)}
+            session_ids = {
+                sid for sid, _room in pipeline.sessions_needing_update(self.conn, cfg=self.cfg)
+            }
 
         self.assertNotIn("phone-short", session_ids)
 
     def test_source_policies_apply_distinct_first_card_thresholds(self) -> None:
-        self._ingest("porch-short", 1, "/tmp/porch.jsonl")
-        self.conn.execute(
-            """
-            INSERT INTO source_sessions
-            (session_id, source, native_session_id, source_route, room)
-            VALUES ('porch-short', 'porch', 'native-porch', 'den', 'den')
-            """
-        )
+        self._ingest_tree_branch("porch-short", "porch", "den")
         self._ingest(
             "claude-short", 2,
             "/Users/test/.claude/projects/-tmp-room/session.jsonl",
         )
-        self.conn.commit()
         settings = {
             "card_gen": {
                 "min_first_session_turns": 3,
@@ -90,24 +144,18 @@ class SessionEligibilityTest(unittest.TestCase):
             }
         }
         with patch.object(pipeline, "load_settings", return_value=settings):
-            selected = {sid for sid, _room in pipeline.sessions_needing_update(self.conn)}
+            selected = {
+                sid for sid, _room in pipeline.sessions_needing_update(self.conn, cfg=self.cfg)
+            }
         self.assertIn("porch-short", selected)
         self.assertNotIn("claude-short", selected)
 
     def test_source_round_gates_are_independent(self) -> None:
-        self._ingest("porch-one", 1, "/tmp/porch.jsonl")
-        self.conn.execute(
-            """
-            INSERT INTO source_sessions
-            (session_id, source, native_session_id, source_route, room)
-            VALUES ('porch-one', 'porch', 'native-one', 'den', 'den')
-            """
-        )
+        self._ingest_tree_branch("porch-one", "porch", "den")
         self._ingest(
             "claude-four", 4,
-            "/Users/test/.claude/projects/-tmp-room/session.jsonl",
+            str(self.proj_dir / "session.jsonl"),
         )
-        self.conn.commit()
         settings = {
             "card_gen": {
                 "source_policies": {
@@ -117,8 +165,12 @@ class SessionEligibilityTest(unittest.TestCase):
             }
         }
         with patch.object(pipeline, "load_settings", return_value=settings):
-            self.assertTrue(pipeline.check_card_gen_threshold(self.conn, "porch")[0])
-            self.assertFalse(pipeline.check_card_gen_threshold(self.conn, "claude-code")[0])
+            self.assertTrue(
+                pipeline.check_card_gen_threshold(self.conn, "porch", cfg=self.cfg)[0]
+            )
+            self.assertFalse(
+                pipeline.check_card_gen_threshold(self.conn, "claude-code", cfg=self.cfg)[0]
+            )
 
     def test_phone_journal_is_distinct_from_claude_code_source(self) -> None:
         self._ingest(
@@ -136,7 +188,7 @@ class SessionEligibilityTest(unittest.TestCase):
 
     def test_uncovered_rounds_before_last_success_and_idle_tail_flush(self) -> None:
         # Round 1-2 arrive before another session's gen_cards success; round 3-5 arrive after.
-        self._ingest("session-b", 2, "/tmp/b.jsonl")
+        self._ingest("session-b", 2, str(self.proj_dir / "b.jsonl"))
         run_id = db.create_pipeline_run(self.conn, "fake:test", None, [])
         db.record_model_call(
             self.conn, run_id, "gen_cards", "prompt", "1 cards", [],
@@ -149,7 +201,7 @@ class SessionEligibilityTest(unittest.TestCase):
             "UPDATE turns SET created_at = '2026-07-01 00:00:00' WHERE session_id = 'session-b'"
         )
         self.conn.commit()
-        self._ingest("session-b", 5, "/tmp/b.jsonl")
+        self._ingest("session-b", 5, str(self.proj_dir / "b.jsonl"))
         settings = {
             "card_gen": {
                 "min_new_turns": 5,
@@ -158,7 +210,7 @@ class SessionEligibilityTest(unittest.TestCase):
             }
         }
         with patch.object(pipeline, "load_settings", return_value=settings):
-            ok, reason = pipeline.check_card_gen_threshold(self.conn)
+            ok, reason = pipeline.check_card_gen_threshold(self.conn, cfg=self.cfg)
         self.assertTrue(ok, reason)
         self.assertIn("5 new rounds", reason)
 
@@ -167,9 +219,18 @@ class SessionEligibilityTest(unittest.TestCase):
         self.conn.execute("UPDATE turns SET created_at = '2026-07-01 00:05:00'")
         self.conn.commit()
         with patch.object(pipeline, "load_settings", return_value=settings):
-            ok, reason = pipeline.check_card_gen_threshold(self.conn)
+            ok, reason = pipeline.check_card_gen_threshold(self.conn, cfg=self.cfg)
         self.assertTrue(ok, reason)
         self.assertIn("flushed after", reason)
+
+    def test_missing_room_raises_without_default_fallback(self) -> None:
+        self._ingest("orphan-session", 3, "/outside/unconfigured/session.jsonl")
+        with patch.object(
+            pipeline,
+            "load_settings",
+            return_value={"card_gen": {"min_first_session_turns": 3}},
+        ), self.assertRaisesRegex(ValueError, "cannot resolve room"):
+            pipeline.sessions_needing_update(self.conn, cfg=self.cfg)
 
 
 if __name__ == "__main__":

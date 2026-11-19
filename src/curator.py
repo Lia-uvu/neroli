@@ -1,281 +1,61 @@
 """Midlayer 模块（三）：夜间 curator 编排。
 
-工作台导出 + 夜间 curator 调用：每房间导出过滤后的工作台，再让该房间 agent
-根据当前记忆树重写 digest，并维护 constants。
-
-工作台（每晚每房间导出到 data/curator/<night>/<room>/）：
-  view.db        viewer 过滤的库拷贝：不可见的卡整行不进来，他房 shared 卡 private 置空
-  tree-report.md 该 viewer 的《树变化报告》（treesnap 产物）
-  tree-full-picture.md 「各主线的来路」：子簇首末卡弧线图，digest 的骨架（{tree-full-picture}）
-  constants.json 现有篮子（shared 全部 + 本房 private active）
-  recall         检索 wrapper，指向本目录 view.db，复用 retrieval
-  submit         提交门 wrapper：审 token 预算/字段/constant_id，过了才落 submission.json
-                 （校验逻辑在 submitcheck.py，run_curation 读结果时用同一份复验）
-
-隔离靠「工作台里只有过滤后的数据」——不依赖模型自觉（proposal §未决3）。
-
-边界：只依赖 db / config / timefmt / treesnap（同模块）；不 import 其他五模块。
-recall wrapper 是导出到工作台的独立脚本，在工作台内 import Search 门面（retrieval），
-属工具面而非本模块的跨模块 import。
+工作台导出 + 夜间 curator 调用：每房间导出材料与只读 recall/submit 包装脚本，
+让该房间 agent 根据当前记忆树重写 digest，并维护 constants。
 """
 from __future__ import annotations
 
 import datetime as dt
-import functools
 import json
 import re
 import shutil
 import sqlite3
-import stat
 import uuid
 from pathlib import Path
 from typing import Callable
 
+import config
+import policy
 import submitcheck
 import treesnap
-from config import MEMORY, ROOM_DIRS, ROOM_SLUGS, ROOMS, fill_username, load_settings
-from db import DB, card_visible_clause, create_pipeline_run, record_model_call
+import workbench
+from config import MEMORY, Config, fill_username, load_settings
+from db import DB, create_pipeline_run, record_model_call
 from model import ModelRunner, model_attempts
+from policy import Field, View, parse_view
 
 CURATOR_DIR = MEMORY / "data" / "curator"
-SRC_DIR = MEMORY / "src"
-# agent 本人维护自己的记忆（早期方案是第三方馆员代管，已弃用）
 PROMPT_FILE = MEMORY / "prompts" / "night-curator.md"
 
-# view.db 需要的表（检索用），照抄 schema.sql 的定义，不含中期层/审计/原始层。
-_VIEW_SCHEMA = """
-CREATE TABLE cards (
-  card_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_start INTEGER, turn_end INTEGER,
-  headline TEXT NOT NULL DEFAULT '', share TEXT NOT NULL DEFAULT '', private TEXT NOT NULL DEFAULT '',
-  timestamp TEXT, room TEXT NOT NULL, model TEXT
-);
-CREATE INDEX cards_time_idx ON cards(timestamp);
-CREATE TABLE card_tags (card_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (card_id, tag));
-CREATE INDEX card_tags_tag_idx ON card_tags(tag);
-CREATE TABLE entities (entity_id INTEGER PRIMARY KEY, canonical_name TEXT NOT NULL UNIQUE, name_embedding BLOB, created_at TEXT);
-CREATE TABLE tag_entity_map (tag TEXT PRIMARY KEY, entity_id INTEGER NOT NULL);
-CREATE INDEX tag_entity_map_entity_idx ON tag_entity_map(entity_id);
-CREATE TABLE clusters (cluster_id TEXT PRIMARY KEY, summary TEXT NOT NULL DEFAULT '', parent_cluster_id TEXT, level INTEGER NOT NULL DEFAULT 0);
-CREATE INDEX clusters_parent_idx ON clusters(parent_cluster_id);
-CREATE TABLE cluster_members (card_id TEXT NOT NULL, cluster_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'primary', PRIMARY KEY (card_id, cluster_id));
-CREATE INDEX cluster_members_cluster_idx ON cluster_members(cluster_id);
-CREATE VIRTUAL TABLE cards_fts USING fts5(card_id UNINDEXED, headline, share, private);
-"""
 
-_RECALL_TEMPLATE = '''#!/usr/bin/env python3
-"""工作台检索 wrapper：指向本目录 view.db，复用仓库 retrieval。
-
-view.db 已按房间过滤过（不可见卡不在库里、他房 private 已置空），所以 viewer=None——
-无需再过滤。子命令：search（默认，--expand N 直接展开前 N 条命中）/ --top /
---cluster ID / --card ID [--around 列同 session 卡] [--before N|all] / --time START [END]。
-"""
-import sqlite3
-import sys
-import types
-from pathlib import Path
-
-sys.path.insert(0, {src!r})
-_VENDOR = str(Path({src!r}).resolve().parent / "vendor")
-if Path(_VENDOR).exists() and _VENDOR not in sys.path:
-    sys.path.insert(0, _VENDOR)
-# 工作台常被 agentic CLI 放进干净 Python 环境；先借仓库 vendor 的 jieba，
-# 真没有时仍应允许 --cluster/--card/--time 这类下钻运行，关键词搜索退化成粗分词。
-try:
-    import jieba  # noqa: F401
-except ModuleNotFoundError:
-    import re
-
-    jieba = types.ModuleType("jieba")
-    _cut = lambda text, **_kw: re.findall(r"[A-Za-z0-9_.-]+|[\\u4e00-\\u9fff]", text)
-    jieba.cut = _cut
-    jieba.lcut = lambda text, **kw: list(_cut(text, **kw))
-    jieba.cut_for_search = _cut
-    sys.modules["jieba"] = jieba
-
-import retrieval  # noqa: E402
-
-DB = Path(__file__).resolve().parent / "view.db"
+def _midlayer_settings(cfg: Config | None = None) -> dict:
+    settings = (cfg.settings if cfg and cfg.settings else load_settings())
+    return settings.get("midlayer", {})
 
 
-def _conn():
-    c = sqlite3.connect(DB)
-    c.row_factory = sqlite3.Row
-    return c
-
-
-def _detail(d):
-    print(f"== {{d.card_id}} ==  {{d.local_time}}  [{{d.room}}]")
-    print(f"headline: {{d.headline}}")
-    if d.share:
-        print(f"\\nshare: {{d.share}}")
-    if d.private:
-        print(f"\\nprivate: {{d.private}}")
-    print(f"\\ntags: {{' / '.join(d.tags) or '—'}}")
-
-
-def main():
-    import argparse
-    ap = argparse.ArgumentParser(description="工作台检索（view.db，已按房间过滤）")
-    ap.add_argument("query", nargs="?", help="关键词搜索（FTS）")
-    ap.add_argument("--limit", type=int, default=15)
-    ap.add_argument("--top", action="store_true", help="列顶层社区")
-    ap.add_argument("--cluster", metavar="ID", help="展开一个社区的时间线")
-    ap.add_argument("--card", metavar="ID", help="展开一张卡的全文")
-    ap.add_argument("--around", action="store_true", help="配合 --card：列同 session 的前后卡片")
-    ap.add_argument("--before", nargs="?", const="all", metavar="N|all",
-                    help="配合 --card：列同 session 此前 N 张卡；省略 N 或写 all 列全部")
-    ap.add_argument("--expand", type=int, metavar="N", help="搜索或 --before 后自动展开前 N 张全文")
-    ap.add_argument("--time", nargs="+", metavar="DATE", help="时间范围 START [END]")
-    ap.add_argument("--since")
-    ap.add_argument("--until")
-    args = ap.parse_args()
-    before_limit = None
-    if args.before is not None and args.before != "all":
-        try:
-            before_limit = int(args.before)
-        except ValueError:
-            ap.error("--before 需要正整数或 all")
-        if before_limit < 1:
-            ap.error("--before 需要正整数或 all")
-    if args.before is not None and not args.card:
-        ap.error("--before 需要配合 --card ID")
-    conn = _conn()
-    if args.top:
-        retrieval._print_communities(retrieval.top_communities(conn))
-    elif args.cluster:
-        subs = retrieval.children(conn, args.cluster)
-        if subs:
-            print("── 子社区 ──")
-            retrieval._print_communities(subs)
-            print("\\n── 全部卡片（时间倒序）──")
-        retrieval._print_cards(retrieval.timeline(conn, args.cluster, limit=args.limit,
-                               since=args.since, until=args.until))
-    elif args.card:
-        d = retrieval.card_detail(conn, args.card)
-        if not d:
-            print(f"not found: {{args.card}}")
-            return
-        _detail(d)
-        if args.around:
-            sibs = retrieval.session_siblings(conn, args.card) or []
-            print(f"\\n── 同 session（{{len(sibs)}} 张）──")
-            for s in sibs:
-                mark = "→" if s.card_id == d.card_id else " "
-                rng = f"R{{s.turn_start}}–R{{s.turn_end}}" if s.turn_start is not None else "R?"
-                print(f"{{mark}} 📄 {{s.card_id}}  {{s.local_time}}  {{rng}}  {{s.headline}}")
-        if args.before is not None:
-            previous = retrieval.session_before(conn, args.card, limit=before_limit) or []
-            scope = "全部" if before_limit is None else f"最近 {{before_limit}} 张"
-            print(f"\\n── 同 session 此前卡片（{{scope}}，找到 {{len(previous)}} 张；远→近）──")
-            for s in previous:
-                rng = f"R{{s.turn_start}}–R{{s.turn_end}}" if s.turn_start is not None else "R?"
-                print(f"📄 {{s.card_id}}  {{s.local_time}}  {{rng}}  {{s.headline}}")
-            expand_count = args.expand or 0
-            for s in previous[-expand_count:] if expand_count else []:
-                print()
-                _detail(s)
-    elif args.time:
-        since = args.time[0]
-        until = args.time[1] if len(args.time) > 1 else None
-        retrieval._print_cards(retrieval.recent(conn, since=since, until=until,
-                               limit=max(args.limit, 40)))
-    elif args.query:
-        hits = retrieval.search(conn, args.query, limit=args.limit,
-                                since=args.since, until=args.until)
-        if not hits:
-            print("（无命中）")
-        retrieval._print_cards(hits)
-        for ref in hits[: args.expand or 0]:
-            d = retrieval.card_detail(conn, ref.card_id)
-            if d:
-                print()
-                _detail(d)
-    else:
-        ap.print_help()
-
-
-if __name__ == "__main__":
-    main()
-'''
-
-
-_SUBMIT_TEMPLATE = '''#!/usr/bin/env python3
-"""工作台提交口：夜间维护的结果从这里交，不要自己写文件。
-
-用法：./submit result.json   或   cat result.json | ./submit
-校验通过打印 PASS 并落 submission.json（重复提交覆盖）；不过打印 REJECTED
-和逐条原因，改完重交。token 预算、字段、constant_id 都在这里审，交到 PASS 为止。
-"""
-import json
-import sys
-from pathlib import Path
-
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, {src!r})
-import submitcheck  # noqa: E402
-
-
-def main():
-    if len(sys.argv) > 1 and sys.argv[1] != "-":
-        text = Path(sys.argv[1]).read_text(encoding="utf-8")
-    else:
-        text = sys.stdin.read()
-    try:
-        data = json.loads(text)
-    except ValueError as e:
-        print(f"REJECTED: 不是合法 JSON（{{e}}）")
-        return 1
-    try:
-        basket = json.loads((HERE / "constants.json").read_text(encoding="utf-8"))
-        known_ids = {{c.get("constant_id") for c in basket}}
-    except (OSError, ValueError):
-        known_ids = None
-    errors = submitcheck.check(data, known_ids, max_tokens={digest_max})
-    if errors:
-        print("REJECTED:")
-        for e in errors:
-            print(f"- {{e}}")
-        return 1
-    (HERE / "submission.json").write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
-    print(f"PASS: {{submitcheck.summary(data)}}。已提交。")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-'''
-
-
-def digest_max_tokens() -> int:
-    """digest 的注入预算（token 估算值）。提交门、落盘裁剪、prompt 告知共用一处。
-    2026-07-19 起从字符数改为 token：字数对模型没意义，校验端配 TOKEN_SLACK 留分词余地。"""
-    mid = load_settings().get("midlayer", {})
+def digest_max_tokens(*, cfg: Config | None = None) -> int:
+    """digest 的注入预算（token 估算值）。提交门、落盘裁剪、prompt 告知共用一处。"""
+    mid = _midlayer_settings(cfg)
     return int(mid.get("digest_max_tokens", mid.get("digest_max_chars", 1000)))
 
 
-def curate_rooms() -> list[str]:
-    """启用夜间 curator 的房间列表（**每房间开关**的落点）。
+def constants_limits(*, cfg: Config | None = None) -> tuple[int, int]:
+    """(max_items, max_chars) budget caps for rendering constants.md."""
+    mid = _midlayer_settings(cfg)
+    return int(mid.get("constants_max_items", 40)), int(mid.get("constants_max_chars", 4000))
 
-    settings.midlayer.enabled=false → 整体熄火返回 []。否则逐房看
-    settings.midlayer.rooms[room]（bool），未列出的房间默认参与（True），
-    这样新加房间自动跑、不用改 settings。
-    """
-    s = load_settings().get("midlayer", {})
-    if not s.get("enabled", True):
+
+def curate_rooms(*, cfg: Config | None = None) -> list[str]:
+    """启用夜间 curator 的房间列表（由 rooms.json -> outputs.midlayer 与 settings.midlayer.enabled 控制）。"""
+    active_cfg = cfg or config.load()
+    if not _midlayer_settings(active_cfg).get("enabled", True):
         return []
-    rooms_cfg = s.get("rooms", {})
-    return [r for r in ROOMS if rooms_cfg.get(r, True)]
+    return [room.name for room in active_cfg.rooms_with("midlayer")]
 
 
 def fresh_card_count(conn: sqlite3.Connection, room: str, night: str) -> int:
-    """保险拴：该 viewer 自上次成功 digest 以来的可见新卡数（无成功史则数全部）。
-
-    为 0 的房间当晚整个跳过——不导出工作台、不调模型。fresh 分界与树报告同一条
-    （treesnap._fresh_cutoff：成功夜的次日本地零点），保证「报告里没有新卡的线」
-    和「跳过」永远一致。
-    """
-    visible, params = card_visible_clause(room, "c")
+    """保险拴：该 viewer 自上次成功 digest 以来的可见新卡数（无成功史则数全部）。"""
+    visible, params = policy.where(parse_view(room), Field.CARD_ROW, "c")
     sql = f"SELECT COUNT(*) FROM cards c WHERE {visible}"
     last_success = _last_digest_night(conn, room, night)
     if last_success:
@@ -293,179 +73,139 @@ def _last_digest_night(conn: sqlite3.Connection, room: str, night: str) -> str |
     return row["n"] if row and row["n"] else None
 
 
-def export_workbench(conn: sqlite3.Connection, room: str, night: str,
-                     db_path: Path = DB) -> Path:
+def export_workbench(
+    conn: sqlite3.Connection,
+    room: str,
+    night: str,
+    db_path: Path = DB,
+    *,
+    cfg: Config | None = None,
+) -> Path:
     """导出一个房间的工作台到 data/curator/<night>/<room>/，返回目录。"""
+    active_cfg = cfg or config.load()
     dest = CURATOR_DIR / night / room
     dest.mkdir(parents=True, exist_ok=True)
+    (dest / "view.db").unlink(missing_ok=True)
 
-    _export_view_db(conn, room, dest / "view.db", db_path)
+    view = parse_view(room)
     report = treesnap.render_report(
-        conn, night=night, viewer=room,
+        conn,
+        night=night,
+        viewer=view,
         fresh_after_night=_last_digest_night(conn, room, night),
         fresh_from_success=True,
     )
     (dest / "tree-report.md").write_text(report, encoding="utf-8")
-    # 来路图：digest 是树的每夜投影（2026-07-19 十炉＋K 炉），主线来龙去脉的骨架就是
-    # 这张表——每个子簇给首末卡 headline 弧线，材料形状即目标形状。从本房 view.db
-    # 现算，编号保证可被工作台 ./recall 下钻。单独落盘，注入 {tree-full-picture}。
     (dest / "tree-full-picture.md").write_text(
-        _render_mainline_paths(dest / "view.db", night), encoding="utf-8")
+        _render_mainline_paths(conn, view, night),
+        encoding="utf-8",
+    )
     (dest / "constants.json").write_text(
         json.dumps(_room_constants(conn, room), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    # 不再回喂昨晚 digest：树＋constants 是唯一真身，digest 每夜白纸重写（防措辞在
-    # 滚动改写里硬化变形）。digests 表照写，只存档供翻阅。
     (dest / "prev-digest.md").unlink(missing_ok=True)
-    for name, template in (("recall", _RECALL_TEMPLATE), ("submit", _SUBMIT_TEMPLATE)):
-        tool = dest / name
-        tool.write_text(
-            template.format(src=str(SRC_DIR.resolve()), digest_max=digest_max_tokens()),
-            encoding="utf-8",
-        )
-        tool.chmod(tool.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    # 同夜重跑时不让上一轮的提交冒充这一轮的结果
+    workbench.write_recall_wrapper(dest, db_path, room)
+    workbench.write_curator_submit(dest, digest_max_tokens(cfg=active_cfg))
     (dest / "submission.json").unlink(missing_ok=True)
     return dest
 
 
-def _export_view_db(conn: sqlite3.Connection, room: str, dest: Path, db_path: Path) -> None:
-    """viewer 过滤的库拷贝：不可见卡不进来，他房 shared 卡 private 置空。纯 SQL 导出。"""
-    slug = ROOM_SLUGS.get(room, room)
-    visible, vparams = card_visible_clause(room, "c")
-    if dest.exists():
-        dest.unlink()
-    v = sqlite3.connect(dest)
-    try:
-        v.executescript(_VIEW_SCHEMA)
-        v.execute("ATTACH DATABASE ? AS src", (str(db_path),))
-        # 可见卡；本房卡留 private，他房（shared）卡 private 置空。
-        v.execute(
-            f"""
-            INSERT INTO cards (card_id, session_id, turn_start, turn_end, headline, share,
-                               private, timestamp, room, model)
-            SELECT c.card_id, c.session_id, c.turn_start, c.turn_end, c.headline, c.share,
-                   CASE WHEN c.room = ? THEN c.private ELSE '' END,
-                   c.timestamp, c.room, c.model
-            FROM src.cards c
-            WHERE {visible}
-            """,
-            (slug, *vparams),
-        )
-        # card_tags / cluster_members 只带入已进库的卡；clusters/entities/tag_entity_map 照拷。
-        v.execute("INSERT INTO card_tags SELECT ct.card_id, ct.tag FROM src.card_tags ct WHERE ct.card_id IN (SELECT card_id FROM cards)")
-        v.execute("INSERT INTO clusters SELECT cluster_id, summary, parent_cluster_id, level FROM src.clusters")
-        v.execute("INSERT INTO cluster_members SELECT cm.card_id, cm.cluster_id, cm.role FROM src.cluster_members cm WHERE cm.card_id IN (SELECT card_id FROM cards)")
-        v.execute("INSERT INTO entities SELECT entity_id, canonical_name, name_embedding, created_at FROM src.entities")
-        v.execute("INSERT INTO tag_entity_map SELECT tag, entity_id FROM src.tag_entity_map")
-        # FTS 按 card_id 拷行（分词现成不重算）；他房 private 同样置空。
-        v.execute(
-            """
-            INSERT INTO cards_fts (card_id, headline, share, private)
-            SELECT f.card_id, f.headline, f.share,
-                   CASE WHEN c.room = ? THEN f.private ELSE '' END
-            FROM src.cards_fts f JOIN cards c ON c.card_id = f.card_id
-            """,
-            (slug,),
-        )
-        v.commit()               # 提交 src 读事务后才能 DETACH
-        v.execute("DETACH DATABASE src")
-    finally:
-        v.close()
-
-
-def _render_mainline_paths(view_db: Path, night: str) -> str:
-    """「各主线的来路」：每条顶层主线按出生时间列子簇，每个子簇给"首卡 ⇢ 末卡"的
-    headline 弧线（亮着的多带一条近况）——材料形状即目标形状，远处压缩近处详细
-    （2026-07-19 K 炉定型）。末活距 night 六天内算亮。全部编号取自 view.db 自身，
-    保证工作台 ./recall --cluster 能钻（快照层编号错位问题不波及本层）。"""
-    import datetime
-    import re as _re
-
+def _render_mainline_paths(conn: sqlite3.Connection, view: View, night: str) -> str:
+    """「各主线的来路」：直查主库 + policy.where，消除与 view.db / 快照层的 ID 错位。"""
     bright_since = (
-        datetime.date.fromisoformat(night) - datetime.timedelta(days=6)
+        dt.date.fromisoformat(night) - dt.timedelta(days=6)
     ).isoformat()
-    v = sqlite3.connect(view_db)
-    try:
-        def sub_cards(cid: str) -> list:
-            return v.execute(
-                """
-                WITH RECURSIVE sub(id) AS (
-                  SELECT ? UNION SELECT cluster_id FROM clusters, sub
-                  WHERE parent_cluster_id = sub.id)
-                SELECT c.headline, date(c.timestamp) d
-                FROM cards c JOIN cluster_members m ON c.card_id = m.card_id
-                WHERE m.cluster_id IN (SELECT id FROM sub) AND c.timestamp IS NOT NULL
-                ORDER BY c.timestamp
-                """,
-                (cid,),
-            ).fetchall()
+    visible_sql, visible_params = policy.where(view, Field.CARD_ROW, "c")
 
-        def kw(summary: str, n: int = 4) -> str:
-            return "/".join(_re.sub(r"\(\d+\)", "", w) for w in summary.split()[:n])
+    def sub_cards(cid: str) -> list:
+        return conn.execute(
+            f"""
+            WITH RECURSIVE sub(id) AS (
+              SELECT ?
+              UNION
+              SELECT cluster_id FROM clusters, sub WHERE parent_cluster_id = sub.id
+            )
+            SELECT c.headline, date(c.timestamp) AS d
+            FROM cards c
+            JOIN cluster_members m ON c.card_id = m.card_id
+            WHERE m.cluster_id IN (SELECT id FROM sub)
+              AND c.timestamp IS NOT NULL
+              AND {visible_sql}
+            ORDER BY c.timestamp
+            """,
+            (cid, *visible_params),
+        ).fetchall()
 
-        lines = ["各主线的来路（子簇按时间排；⇢连着的是该段首末两张卡；编号可 ./recall --cluster 下钻）："]
-        for rid, rsum in v.execute(
-            "SELECT cluster_id, summary FROM clusters WHERE parent_cluster_id IS NULL"
-        ):
-            cards = sub_cards(rid)
-            if not cards:
-                continue
-            lines.append(f"  {rid} {kw(rsum)}  {len(cards)}卡 {cards[0][1]}起")
-            kids = []
-            for kid, ksum in v.execute(
-                "SELECT cluster_id, summary FROM clusters WHERE parent_cluster_id = ?",
-                (rid,),
-            ):
-                kc = sub_cards(kid)
-                if len(kc) >= 4:
-                    kids.append((kid, ksum, kc))
-            seen_heads: set[str] = set()
-            for kid, ksum, kc in sorted(kids, key=lambda k: k[2][0][1]):
-                lo, hi = kc[0][1], kc[-1][1]
-                bright = hi >= bright_since
-                state = f"活到{hi[5:]}" if bright else f"{hi[5:]}熄"
-                # 兄弟子簇撞首卡（聚类重叠）：换下一张没用过的当起点
-                head = next((h for h, _ in kc if h not in seen_heads), kc[0][0])
-                seen_heads.add(head)
-                lines.append(f"    {kid}（{lo[5:]}生·{state}，{len(kc)}卡）{head} ⇢ {kc[-1][0]}")
-                # 近况和末卡一字不差（重复卡）就不重复打
-                if bright and len(kc) >= 3 and kc[-2][0] != kc[-1][0]:
-                    lines.append(f"        近况：{kc[-2][0]}")
-        return "\n".join(lines) + "\n"
-    finally:
-        v.close()
+    def kw(summary: str, n: int = 4) -> str:
+        return "/".join(re.sub(r"\(\d+\)", "", w) for w in summary.split()[:n])
+
+    lines = ["各主线的来路（子簇按时间排；⇢连着的是该段首末两张卡；编号可 ./recall --cluster 下钻）："]
+    for rid, rsum in conn.execute(
+        "SELECT cluster_id, summary FROM clusters WHERE parent_cluster_id IS NULL"
+    ).fetchall():
+        cards = sub_cards(rid)
+        if not cards:
+            continue
+        lines.append(f"  {rid} {kw(rsum)}  {len(cards)}卡 {cards[0][1]}起")
+        kids = []
+        for kid, ksum in conn.execute(
+            "SELECT cluster_id, summary FROM clusters WHERE parent_cluster_id = ?",
+            (rid,),
+        ).fetchall():
+            kc = sub_cards(kid)
+            if len(kc) >= 4:
+                kids.append((kid, ksum, kc))
+        seen_heads: set[str] = set()
+        for kid, ksum, kc in sorted(kids, key=lambda k: k[2][0][1]):
+            lo, hi = kc[0][1], kc[-1][1]
+            bright = hi >= bright_since
+            state = f"活到{hi[5:]}" if bright else f"{hi[5:]}熄"
+            head = next((h for h, _ in kc if h not in seen_heads), kc[0][0])
+            seen_heads.add(head)
+            lines.append(f"    {kid}（{lo[5:]}生·{state}，{len(kc)}卡）{head} ⇢ {kc[-1][0]}")
+            if bright and len(kc) >= 3 and kc[-2][0] != kc[-1][0]:
+                lines.append(f"        近况：{kc[-2][0]}")
+    return "\n".join(lines) + "\n"
 
 
 def _room_constants(conn: sqlite3.Connection, room: str) -> list[dict]:
-    """现有篮子：shared 全部 + 本房 private 的 active 条目（本次 constants 表为空，返回空）。"""
+    """现有篮子：shared 全部 + 本房 private 的 active 条目。"""
+    where_sql, params = policy.where(parse_view(room), Field.CONSTANT_ROW)
     rows = conn.execute(
-        """
+        f"""
         SELECT constant_id, room, shared, content, source_card_id
         FROM constants
-        WHERE status = 'active' AND (shared = 1 OR room = ?)
+        WHERE status = 'active' AND {where_sql}
         ORDER BY first_seen
         """,
-        (room,),
+        params,
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def export_all_workbenches(conn: sqlite3.Connection, night: str | None = None,
-                           db_path: Path = DB) -> list[Path]:
+def export_all_workbenches(
+    conn: sqlite3.Connection,
+    night: str | None = None,
+    db_path: Path = DB,
+    *,
+    cfg: Config | None = None,
+) -> list[Path]:
     """对所有启用的房间导出工作台，并清理过期夜。返回导出的目录列表。"""
+    active_cfg = cfg or config.load()
     night = night or treesnap.tonight_night()
-    rooms = curate_rooms()
-    dests = [export_workbench(conn, room, night, db_path) for room in rooms]
-    cleanup_old_workbenches()
+    rooms = curate_rooms(cfg=active_cfg)
+    dests = [export_workbench(conn, room, night, db_path, cfg=active_cfg) for room in rooms]
+    cleanup_old_workbenches(cfg=active_cfg)
     return dests
 
 
-def cleanup_old_workbenches(keep_nights: int | None = None) -> list[str]:
+def cleanup_old_workbenches(
+    keep_nights: int | None = None, *, cfg: Config | None = None
+) -> list[str]:
     """删 data/curator/ 下超出 keep_nights 的夜目录（与快照保留同一参数）。"""
     if keep_nights is None:
-        keep_nights = load_settings().get("midlayer", {}).get("snapshot_keep_nights", 14)
+        keep_nights = _midlayer_settings(cfg).get("snapshot_keep_nights", 14)
     if not CURATOR_DIR.exists() or not keep_nights or keep_nights <= 0:
         return []
     nights = sorted((p.name for p in CURATOR_DIR.iterdir() if p.is_dir()), reverse=True)
@@ -477,9 +217,8 @@ def cleanup_old_workbenches(keep_nights: int | None = None) -> list[str]:
 
 # ---- 阶段 3：curator agent 编排 ----
 
-@functools.lru_cache(maxsize=1)
 def _prompt_template() -> str:
-    """读取 curator prompt 的当前运行模板（优先取 markdown 代码框）。"""
+    """读取 curator prompt 的当前运行模板（不缓存，改完即生效）。"""
     if not PROMPT_FILE.exists():
         return ""
     text = PROMPT_FILE.read_text(encoding="utf-8")
@@ -504,31 +243,33 @@ def _split_tree_report(text: str) -> tuple[str, str]:
     return text[pos:].strip() or "（无）", text[:pos].strip() or "（无）"
 
 
-def _fill_prompt(room: str, night: str, dest: Path) -> str:
-    persona = _agent_persona_file(room).read_text(encoding="utf-8").strip()
+def _fill_prompt(
+    room: str, night: str, dest: Path, *, cfg: Config | None = None
+) -> str:
+    active_cfg = cfg or config.load()
+    persona = _agent_persona_file(room, cfg=active_cfg).read_text(encoding="utf-8").strip()
     constants = _workbench_text(dest, "constants.json")
     digest = _workbench_text(dest, "prev-digest.md")
     tree_diff, tree_heat = _split_tree_report(_workbench_text(dest, "tree-report.md"))
-    # 来路图取代 heat 段进 prompt（heat 的顶层社区表冗余且编号来自快照层，来路图
-    # 编号全部来自 view.db）；{tree-heat} 留着只为兼容旧模板。
     full_picture = _workbench_text(dest, "tree-full-picture.md")
-    # {username}/{digest-max} 只在模板层替换，先于注入的工作台内容。
-    template = fill_username(_prompt_template())
-    template = template.replace("{digest-max}", str(digest_max_tokens())) \
-                       .replace("{digest_max}", str(digest_max_tokens()))
-    body = (template
-            .replace("{agent-persona}", persona)
-            .replace("{agent_persona}", persona)
-            .replace("{pre-constant}", constants)
-            .replace("{pre_constant}", constants)
-            .replace("{pre-digest}", digest)
-            .replace("{pre_digest}", digest)
-            .replace("{tree-diff}", tree_diff)
-            .replace("{tree_diff}", tree_diff)
-            .replace("{tree-heat}", tree_heat)
-            .replace("{tree_heat}", tree_heat)
-            .replace("{tree-full-picture}", full_picture)
-            .replace("{tree_full_picture}", full_picture))
+    settings = active_cfg.settings or load_settings()
+    template = fill_username(_prompt_template(), settings=settings)
+    max_tok = str(digest_max_tokens(cfg=active_cfg))
+    template = template.replace("{digest-max}", max_tok).replace("{digest_max}", max_tok)
+    body = (
+        template.replace("{agent-persona}", persona)
+        .replace("{agent_persona}", persona)
+        .replace("{pre-constant}", constants)
+        .replace("{pre_constant}", constants)
+        .replace("{pre-digest}", digest)
+        .replace("{pre_digest}", digest)
+        .replace("{tree-diff}", tree_diff)
+        .replace("{tree_diff}", tree_diff)
+        .replace("{tree-heat}", tree_heat)
+        .replace("{tree_heat}", tree_heat)
+        .replace("{tree-full-picture}", full_picture)
+        .replace("{tree_full_picture}", full_picture)
+    )
     return f"# 今晚 {night}，房间：{room}\n\n{body}"
 
 
@@ -537,38 +278,39 @@ def run_curation(
     model_factory: Callable[[str], ModelRunner],
     night: str | None = None,
     db_path: Path = DB,
+    *,
+    cfg: Config | None = None,
 ) -> list[dict]:
-    """每房间一次 agent 调用：看树 → 下钻 → 写近况小结 + constants 操作，一次返回。
-
-    按配置顺序逐房间跑；每个房间**先导出工作台再调用**——这样后跑的房间能看到先跑房间
-    刚写入的 shared constant（共用篮子天然去重）。模型自己不写任何文件，
-    所有落盘由本函数解析 stdout 后执行。model_factory(cwd) 按工作台目录构造模型。
-    """
+    """每房间一次 agent 调用：看树 → 下钻 → 写近况小结 + constants 操作。"""
+    active_cfg = cfg or config.load()
     night = night or treesnap.tonight_night()
-    rooms = curate_rooms()
-    persona_files = [_agent_persona_file(room) for room in rooms]
+    rooms = curate_rooms(cfg=active_cfg)
+    persona_files = [_agent_persona_file(room, cfg=active_cfg) for room in rooms]
     run_id = create_pipeline_run(conn, "curate", PROMPT_FILE, persona_files)
     results = []
+    limit_tokens = digest_max_tokens(cfg=active_cfg)
     for room in rooms:
         n_fresh = fresh_card_count(conn, room, night)
         if not n_fresh:
             results.append({"room": room, "skipped": "no-fresh-cards"})
             continue
-        dest = export_workbench(conn, room, night, db_path)  # 含先前房间的 shared constant
+        dest = export_workbench(conn, room, night, db_path, cfg=active_cfg)
         model = model_factory(str(dest))
-        prompt = _fill_prompt(room, night, dest)
+        prompt = _fill_prompt(room, night, dest, cfg=active_cfg)
         try:
             raw = model.run(prompt)
         except Exception as error:
             _record_model_attempts(conn, run_id, room, prompt, model)
-            # 非标准/旧 model_factory 仍可能在 ./submit 已落盘后因空 stdout 抛错；
-            # 提交在且过复验就不算失败——submission 才是门。标准 CLIModel 已通过
-            # success_artifact 在首次 rc=0 后直接返回，不再走四次退避重试。
-            parsed = _read_submission(conn, room, dest)
+            parsed = _read_submission(conn, room, dest, max_tokens=limit_tokens)
             if parsed is None:
                 record_model_call(
-                    conn, run_id, f"curate:{room}:error", prompt,
-                    f"(error: {error})", {"error": str(error)}, session_id=room,
+                    conn,
+                    run_id,
+                    f"curate:{room}:error",
+                    prompt,
+                    f"(error: {error})",
+                    {"error": str(error)},
+                    session_id=room,
                 )
                 conn.commit()
                 raise
@@ -576,66 +318,108 @@ def run_curation(
             submitted = True
         else:
             _record_model_attempts(conn, run_id, room, prompt, model)
-            # 结果优先走 ./submit 落的 submission.json——wrapper 只是给模型的即时反馈，
-            # 这里的复验才是门（沙盒里绕过 submit 直接写的文件同样要过 check）。
-            parsed = _read_submission(conn, room, dest)
+            parsed = _read_submission(conn, room, dest, max_tokens=limit_tokens)
             submitted = parsed is not None
             if not submitted:
-                parsed = _parse_output(raw)  # 没提交/复验不过：退回 stdout 解析的旧路径
+                parsed = _parse_output(raw)
                 known_ids = {c["constant_id"] for c in _room_constants(conn, room)}
-                errors = submitcheck.check(parsed, known_ids, max_tokens=digest_max_tokens())
+                errors = submitcheck.check(parsed, known_ids, max_tokens=limit_tokens)
                 if errors:
                     record_model_call(
-                        conn, run_id, f"curate:{room}:error", prompt, raw,
-                        {"errors": errors, "parsed": parsed}, session_id=room,
+                        conn,
+                        run_id,
+                        f"curate:{room}:error",
+                        prompt,
+                        raw,
+                        {"errors": errors, "parsed": parsed},
+                        session_id=room,
                     )
                     conn.commit()
-                    raise RuntimeError("curator produced no valid submission: " + "; ".join(errors))
+                    raise RuntimeError(
+                        "curator produced no valid submission: " + "; ".join(errors)
+                    )
         record_model_call(conn, run_id, f"curate:{room}", prompt, raw, parsed, session_id=room)
-        digest = _limit_digest(parsed.get("digest") or "")
+        digest = _limit_digest(parsed.get("digest") or "", max_tokens=limit_tokens)
         ops = parsed.get("constants") or []
         if digest:
-            _write_digest(conn, room, night, digest, model.name)
+            _write_digest(conn, room, night, digest, model.name, cfg=active_cfg)
         applied = _apply_constants_ops(conn, room, ops)
-        # constants.md 渲染：优先用模型组织的 constants_md（省 token），没有则机械 fallback；
-        # 篮子当晚无变动且模型没给组织版 → 不重写（多数晚上零成本）。
+
         constants_md = parsed.get("constants_md")
         changed = any(applied[k] for k in ("add", "update", "retire"))
-        if isinstance(constants_md, str) and constants_md.strip():
-            _write_constants_md(room, constants_md)
+        custom_md_used = isinstance(constants_md, str) and bool(constants_md.strip())
+        excess = 0
+        if custom_md_used:
+            _write_constants_md(room, constants_md, cfg=active_cfg)
         elif changed:
-            render_constants_md(conn, room)
+            excess = render_constants_md(conn, room, cfg=active_cfg)
+
+        if applied.get("shared_changed"):
+            for target_room in rooms:
+                if target_room == room and (custom_md_used or changed):
+                    continue
+                render_constants_md(conn, target_room, cfg=active_cfg)
+
         conn.commit()
-        results.append({"room": room, "digest_chars": len(digest), "submitted": submitted,
-                        "constants": applied, "constants_md": bool(constants_md)})
-    cleanup_old_workbenches()
+        results.append(
+            {
+                "room": room,
+                "digest_chars": len(digest),
+                "submitted": submitted,
+                "constants": {k: v for k, v in applied.items() if k != "shared_changed"},
+                "constants_md": custom_md_used,
+                "constants_excess": excess,
+            }
+        )
+    cleanup_old_workbenches(cfg=active_cfg)
     return results
 
 
-def _record_model_attempts(conn: sqlite3.Connection, run_id: str, room: str,
-                           prompt: str, model: ModelRunner) -> None:
-    """把 CLIModel 内部每次物理 subprocess 尝试单独留档，避免四次重试看成一次。"""
+def _record_model_attempts(
+    conn: sqlite3.Connection,
+    run_id: str,
+    room: str,
+    prompt: str,
+    model: ModelRunner,
+) -> None:
     attempts = model_attempts(model)
     for attempt in attempts:
         stdout = str(attempt.get("stdout") or "")
         stderr = str(attempt.get("stderr") or "")
         meta = {k: v for k, v in attempt.items() if k not in ("stdout", "stderr")}
         record_model_call(
-            conn, run_id, f"curate:{room}:attempt", prompt,
-            stdout or (f"(error: {stderr})" if stderr else ""), meta,
+            conn,
+            run_id,
+            f"curate:{room}:attempt",
+            prompt,
+            stdout or (f"(error: {stderr})" if stderr else ""),
+            meta,
             session_id=room,
         )
     if attempts:
         conn.commit()
 
 
-def _agent_persona_file(room: str) -> Path:
-    """该房间出卡用的 persona；curator 用它判断什么值得留下。"""
-    return MEMORY / "prompts" / f"agent-persona-{room}.md"
+def _agent_persona_file(room: str, *, cfg: Config | None = None) -> Path:
+    """该房间出卡与 curator 共用的 persona；找不到即报错，绝不冒用他房身份。"""
+    active_cfg = cfg or config.load()
+    room_cfg = active_cfg.room(room)
+    if room_cfg is None:
+        raise ValueError(f"unknown room for persona: {room!r}")
+    if not room_cfg.persona.is_file():
+        raise FileNotFoundError(
+            f"missing persona file for room {room!r}: {room_cfg.persona}"
+        )
+    return room_cfg.persona
 
 
-def _read_submission(conn: sqlite3.Connection, room: str, dest: Path) -> dict | None:
-    """读工作台的 submission.json 并复验；没有或不过关返回 None（走 stdout 旧路径）。"""
+def _read_submission(
+    conn: sqlite3.Connection,
+    room: str,
+    dest: Path,
+    *,
+    max_tokens: int | None = None,
+) -> dict | None:
     path = dest / "submission.json"
     if not path.exists():
         return None
@@ -644,12 +428,12 @@ def _read_submission(conn: sqlite3.Connection, room: str, dest: Path) -> dict | 
     except (OSError, ValueError):
         return None
     known_ids = {c["constant_id"] for c in _room_constants(conn, room)}
-    ok = isinstance(data, dict) and not submitcheck.check(data, known_ids, max_tokens=digest_max_tokens())
+    limit = max_tokens if max_tokens is not None else digest_max_tokens()
+    ok = isinstance(data, dict) and not submitcheck.check(data, known_ids, max_tokens=limit)
     return data if ok else None
 
 
 def _parse_output(text: str) -> dict:
-    """从模型输出里抽出 JSON（优先 ```json 代码块，退化到首尾花括号）。"""
     m = re.search(r"```json\s*(\{.*?\})\s*```", text, re.DOTALL)
     blob = m.group(1) if m else None
     if blob is None:
@@ -663,7 +447,6 @@ def _parse_output(text: str) -> dict:
 
 
 def _limit_digest(text: str, max_tokens: int | None = None) -> str:
-    """保证 digest 不超过注入预算（token 估算，含校验同款宽限）；优先按段落裁掉尾部。"""
     if max_tokens is None:
         max_tokens = digest_max_tokens()
     allowed = int(max_tokens * submitcheck.TOKEN_SLACK)
@@ -684,22 +467,47 @@ def _limit_digest(text: str, max_tokens: int | None = None) -> str:
     return digest[:allowed].rstrip()
 
 
-def _write_digest(conn: sqlite3.Connection, room: str, night: str, body: str, model: str) -> None:
-    """近况小结：覆盖式写 room_dir/digest.md + digests 表存历史。"""
+def _room_dir(room: str, *, cfg: Config | None = None) -> Path:
+    active_cfg = cfg or config.load()
+    room_cfg = active_cfg.room(room)
+    if room_cfg is None or room_cfg.dir is None:
+        raise ValueError(f"unknown room or missing dir for curator output: {room!r}")
+    return room_cfg.dir
+
+
+def _write_digest(
+    conn: sqlite3.Connection,
+    room: str,
+    night: str,
+    body: str,
+    model: str,
+    *,
+    cfg: Config | None = None,
+) -> None:
     conn.execute(
         "INSERT OR REPLACE INTO digests (night, room, body, model) VALUES (?, ?, ?, ?)",
         (night, room, body, model),
     )
-    path = ROOM_DIRS[room] / "digest.md"
+    path = _room_dir(room, cfg=cfg) / "digest.md"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"# 近况（更新至 {night}）\n\n> 夜间 curator 根据当前记忆树重写\n\n{body}\n",
-                    encoding="utf-8")
+    path.write_text(
+        f"# 近况（更新至 {night}）\n\n> 夜间 curator 根据当前记忆树重写\n\n{body}\n",
+        encoding="utf-8",
+    )
 
 
 def _apply_constants_ops(conn: sqlite3.Connection, room: str, ops: list) -> dict:
-    """把 add / update / retire 增量指令落到 constants 表。返回各类计数。"""
+    """把 add / update / retire 增量指令落到 constants 表。shared=1 允许任意房间改删。"""
     now = dt.datetime.now(dt.UTC).isoformat()
-    counts = {"add": 0, "update": 0, "retire": 0, "skipped": 0}
+    view = parse_view(room)
+    where_sql, where_params = policy.where(view, Field.CONSTANT_ROW)
+    counts: dict = {
+        "add": 0,
+        "update": 0,
+        "retire": 0,
+        "skipped": 0,
+        "shared_changed": False,
+    }
     for op in ops:
         if not isinstance(op, dict):
             counts["skipped"] += 1
@@ -710,17 +518,31 @@ def _apply_constants_ops(conn: sqlite3.Connection, room: str, ops: list) -> dict
             if not content:
                 counts["skipped"] += 1
                 continue
+            is_shared = 1 if op.get("shared") else 0
             conn.execute(
                 """
                 INSERT INTO constants
                 (constant_id, room, shared, content, source_card_id, status, first_seen, updated_at)
                 VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
                 """,
-                ("k_" + uuid.uuid4().hex[:8], room, 1 if op.get("shared") else 0,
-                 content, op.get("source_card_id"), now, now),
+                (
+                    "k_" + uuid.uuid4().hex[:8],
+                    room,
+                    is_shared,
+                    content,
+                    op.get("source_card_id"),
+                    now,
+                    now,
+                ),
             )
             counts["add"] += 1
+            if is_shared:
+                counts["shared_changed"] = True
         elif kind == "update" and op.get("constant_id"):
+            existing = conn.execute(
+                "SELECT room, shared FROM constants WHERE constant_id = ?",
+                (op["constant_id"],),
+            ).fetchone()
             sets, params = [], []
             if "content" in op:
                 sets.append("content = ?")
@@ -732,50 +554,123 @@ def _apply_constants_ops(conn: sqlite3.Connection, room: str, ops: list) -> dict
                 counts["skipped"] += 1
                 continue
             sets.append("updated_at = ?")
-            params.extend([now, op["constant_id"], room])
+            params.extend([now, op["constant_id"], *where_params])
             cur = conn.execute(
-                f"UPDATE constants SET {', '.join(sets)} WHERE constant_id = ? AND room = ?",
+                f"UPDATE constants SET {', '.join(sets)} WHERE constant_id = ? AND {where_sql}",
                 params,
             )
-            counts["update" if cur.rowcount else "skipped"] += 1
+            if cur.rowcount:
+                counts["update"] += 1
+                if (existing and existing["shared"]) or op.get("shared") is not None:
+                    counts["shared_changed"] = True
+            else:
+                counts["skipped"] += 1
         elif kind == "retire" and op.get("constant_id"):
+            existing = conn.execute(
+                "SELECT room, shared FROM constants WHERE constant_id = ?",
+                (op["constant_id"],),
+            ).fetchone()
             cur = conn.execute(
-                "UPDATE constants SET status='retired', updated_at=? WHERE constant_id=? AND room=?",
-                (now, op["constant_id"], room),
+                f"UPDATE constants SET status='retired', updated_at=? WHERE constant_id=? AND {where_sql}",
+                (now, op["constant_id"], *where_params),
             )
-            counts["retire" if cur.rowcount else "skipped"] += 1
+            if cur.rowcount:
+                counts["retire"] += 1
+                if existing and existing["shared"]:
+                    counts["shared_changed"] = True
+            else:
+                counts["skipped"] += 1
         else:
             counts["skipped"] += 1
     return counts
 
 
-def render_constants_md(conn: sqlite3.Connection, room: str) -> None:
-    """重渲染 room_dir/constants.md：全院 shared + 本房 private 的 active 条目。"""
-    shared = conn.execute(
+def render_constants_md(
+    conn: sqlite3.Connection, room: str, *, cfg: Config | None = None
+) -> int:
+    """重渲染 room_dir/constants.md：全院 shared + 本房 private；带硬预算上限。
+
+    Returns the number of truncated items (0 if within budget).
+    """
+    view = parse_view(room)
+    private_where, private_params = policy.where(view, Field.PRIVATE_CONSTANT)
+    shared_rows = conn.execute(
         "SELECT content FROM constants WHERE status='active' AND shared=1 ORDER BY first_seen"
     ).fetchall()
-    private = conn.execute(
-        "SELECT content FROM constants WHERE status='active' AND shared=0 AND room=? ORDER BY first_seen",
-        (room,),
+    private_rows = conn.execute(
+        f"""
+        SELECT content FROM constants
+        WHERE status='active' AND shared=0 AND {private_where}
+        ORDER BY first_seen
+        """,
+        private_params,
     ).fetchall()
-    lines = [f"# constants — {room}", "",
-             "> 永久有效的事实篮子，夜间 curator 维护。shared 段全院可见。", ""]
-    lines.append("## 全院共享")
-    lines += [f"- {r['content']}" for r in shared] or ["- （空）"]
-    lines.append("")
-    lines.append(f"## 本房（{room}）")
-    lines += [f"- {r['content']}" for r in private] or ["- （空）"]
-    path = ROOM_DIRS[room] / "constants.md"
+
+    max_items, max_chars = constants_limits(cfg=cfg)
+    shared_items = [f"- {r['content']}" for r in shared_rows]
+    private_items = [f"- {r['content']}" for r in private_rows]
+    total_items = len(shared_items) + len(private_items)
+
+    header = [
+        f"# constants — {room}",
+        "",
+        "> 永久有效的事实篮子，夜间 curator 维护。shared 段全院可见。",
+        "",
+    ]
+
+    def build_lines(s_list: list[str], p_list: list[str], excess_n: int) -> list[str]:
+        out = [*header, "## 全院共享"]
+        out += s_list or ["- （空）"]
+        out.append("")
+        out.append(f"## 本房（{room}）")
+        out += p_list or ["- （空）"]
+        if excess_n > 0:
+            out.append("")
+            out.append(f"> 超额 {excess_n} 条（已按预算上限截断）")
+        return out
+
+    kept_shared: list[str] = []
+    kept_private: list[str] = []
+    for item in shared_items:
+        if len(kept_shared) + len(kept_private) >= max_items:
+            break
+        candidate_text = "\n".join(build_lines([*kept_shared, item], kept_private, 1)) + "\n"
+        if len(candidate_text) > max_chars:
+            break
+        kept_shared.append(item)
+
+    for item in private_items:
+        if len(kept_shared) + len(kept_private) >= max_items:
+            break
+        candidate_text = "\n".join(build_lines(kept_shared, [*kept_private, item], 1)) + "\n"
+        if len(candidate_text) > max_chars:
+            break
+        kept_private.append(item)
+
+    excess = max(0, total_items - (len(kept_shared) + len(kept_private)))
+    # If nothing was truncated, verify full render fits within max_chars too.
+    text = "\n".join(build_lines(kept_shared, kept_private, excess)) + "\n"
+    if excess == 0 and len(text) > max_chars:
+        # Trim from private then shared until within max_chars with notice.
+        while len(kept_private) or len(kept_shared):
+            if kept_private:
+                kept_private.pop()
+            else:
+                kept_shared.pop()
+            excess = total_items - (len(kept_shared) + len(kept_private))
+            text = "\n".join(build_lines(kept_shared, kept_private, excess)) + "\n"
+            if len(text) <= max_chars:
+                break
+
+    path = _room_dir(room, cfg=cfg) / "constants.md"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.write_text(text, encoding="utf-8")
+    return excess
 
 
-def _write_constants_md(room: str, text: str) -> None:
-    """写模型组织好的 constants.md（常驻注入版，token 已由模型压到最省）。
-
-    这是渲染层，供住户 `@` 进 CLAUDE.md；机械 render_constants_md 是其 fallback，
-    保证文件永远和 constants 表一致可重建。
-    """
-    path = ROOM_DIRS[room] / "constants.md"
+def _write_constants_md(
+    room: str, text: str, *, cfg: Config | None = None
+) -> None:
+    path = _room_dir(room, cfg=cfg) / "constants.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text.rstrip("\n") + "\n", encoding="utf-8")

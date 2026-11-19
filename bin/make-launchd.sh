@@ -43,24 +43,24 @@ m_of() { v="${1##*:}"; echo "$((10#$v))"; }
 case "$NIGHTLY" in [0-9][0-9]:[0-9][0-9]|[0-9]:[0-9][0-9]) ;; *) echo "bad --nightly '$NIGHTLY' (want HH:MM)" >&2; exit 2 ;; esac
 case "$BACKUP"  in [0-9][0-9]:[0-9][0-9]|[0-9]:[0-9][0-9]) ;; *) echo "bad --backup '$BACKUP' (want HH:MM)" >&2; exit 2 ;; esac
 
-mkdir -p "$DIR" "$PIPELINE/data"
+mkdir -p "$DIR" "$PIPELINE/data" "$PIPELINE/logs"
 written=""
 
-plist_head() { # label
+plist_head() { # label log_file
   cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>$1</string>
-  <key>StandardOutPath</key><string>$PIPELINE/data/launchd-${1##*.}.log</string>
-  <key>StandardErrorPath</key><string>$PIPELINE/data/launchd-${1##*.}.log</string>
+  <key>StandardOutPath</key><string>$PIPELINE/logs/$2</string>
+  <key>StandardErrorPath</key><string>$PIPELINE/logs/$2</string>
 EOF
 }
 
-emit_calendar() { # label command time
-  local label="$1" cmd="$2" t="$3" f="$DIR/$1.plist"
-  { plist_head "$label"
+emit_calendar() { # label command time log_file
+  local label="$1" cmd="$2" t="$3" log_file="$4" f="$DIR/$1.plist"
+  { plist_head "$label" "$log_file"
     cat <<EOF
   <key>ProgramArguments</key>
   <array><string>/bin/bash</string><string>-c</string><string>$cmd</string></array>
@@ -77,12 +77,12 @@ case "$INGEST_MODE" in
   fswatch)
     command -v fswatch >/dev/null || echo "warning: fswatch not on PATH — the watcher job will crash-loop until it is (or rerun with --ingest-interval N)" >&2
     f="$DIR/$PREFIX.watch.plist"
-    { plist_head "$PREFIX.watch"
+    { plist_head "$PREFIX.watch" "watch-ingest.log"
       cat <<EOF
   <key>ProgramArguments</key>
   <array><string>$PIPELINE/bin/watch.sh</string><string>--mode</string><string>ingest</string></array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 </dict>
 </plist>
 EOF
@@ -91,7 +91,7 @@ EOF
     ;;
   interval)
     f="$DIR/$PREFIX.ingest.plist"
-    { plist_head "$PREFIX.ingest"
+    { plist_head "$PREFIX.ingest" "watch-ingest.log"
       cat <<EOF
   <key>ProgramArguments</key>
   <array><string>/bin/bash</string><string>-c</string><string>cd '$PIPELINE' &amp;&amp; python3 bin/cli.py --ingest-only --max-messages 0 &amp;&amp; python3 bin/cli.py --rebuild-cards</string></array>
@@ -107,7 +107,7 @@ esac
 
 if (( CARD_WATCH )); then
   f="$DIR/$PREFIX.cards.plist"
-  { plist_head "$PREFIX.cards"
+  { plist_head "$PREFIX.cards" "watch-cards.log"
     cat <<EOF
   <key>ProgramArguments</key>
   <array><string>$PIPELINE/bin/watch-cards.sh</string></array>
@@ -120,8 +120,8 @@ EOF
   written="$written$f"$'\n'
 fi
 
-emit_calendar "$PREFIX.nightly" "'$PIPELINE/bin/nightly.sh'" "$NIGHTLY"
-emit_calendar "$PREFIX.backup"  "'$PIPELINE/bin/backup-db.sh'" "$BACKUP"
+emit_calendar "$PREFIX.nightly" "'$PIPELINE/bin/nightly.sh'" "$NIGHTLY" "nightly.log"
+emit_calendar "$PREFIX.backup"  "'$PIPELINE/bin/backup-db.sh'" "$BACKUP" "backup.log"
 
 echo "wrote:"
 printf '%s' "$written" | sed 's/^/  /'

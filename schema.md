@@ -2,7 +2,7 @@
 
 > 改 db.py 或 schema.sql 时查这个。
 >
-> **版本机制**：`PRAGMA user_version = 13`。connect() 只校验版本不做迁移；
+> **版本机制**：`PRAGMA user_version = 15`。connect() 只校验版本不做迁移；
 > 升级写 `migrations/NNN-*.sql`（手动 `sqlite3 db < 迁移文件`），并同步 schema.sql 和本文档。
 
 ## 原始层（v4：内容与发生分离）
@@ -20,34 +20,31 @@ v3 的单表 `turns` 有数据完整性 bug：`UNIQUE(session_id, round, role)` 
 
 | 家族 | 文件 | source_uuid | session_id | 排序 | 生命周期 |
 |------|------|-------------|------------|------|----------|
-| Claude Code JSONL | `~/.claude/projects/<room>/*.jsonl` | 顶层 `uuid` | 顶层 `sessionId` | 文件追加序（多文件→最早ts再 line_no） | **live**，watcher 实时 tail 已配置的 room |
+| Claude Code JSONL | `~/.claude/projects/<room>/*.jsonl`（以及 `phone-*.jsonl`） | 顶层 `uuid` | 顶层 `sessionId` | 文件追加序（多文件→最早ts再 line_no） | **live** / 按 `rooms.json -> sources` 控制 `watch` |
 | Claude.ai 导出 | `backups/origin-data/**/conversations.json` | `chat_messages[].uuid`（原生） | 会话 `uuid` | 消息 `created_at` + 数组下标 | **archive**，一次性手动 backfill，不 watch |
-| normalized adapter v2 | `*.json` envelope | `sha256(source + native_message_id)` | `sha256(source + native_session_id)` | 按 `source_sequence` 排序，再由 Neroli 推导 round | adapter snapshot / live spool |
 | conversation tree v1 | `*.json` envelope | `conversation_nodes.node_id` 的 message 投影 | Card-only branch session | 每条树路径临时推导；不是 source fact | incremental node batch |
-| legacy normalized / test | `*.json` array / `*.txt` | 旧 source+session+native id 或 path/content 哈希 | 显式 / `path.stem` | adapter 显式 round | compatibility / dev |
+| legacy normalized / test | `*.json` array / `*.txt` | 旧 path/content 哈希 | 显式 / `path.stem` | adapter 显式 round | compatibility / dev |
 
 加载分两阶段：candidate 加载器抽字段带 sort_key（不定 round）→ `assign_rounds` 对全量先按
-`(session_id, source_uuid)` 去重再分会话编号。入口 `load_messages_for_ingest(paths)` 按家族路由。
+`(session_id, source_uuid)` 去重再分会话编号。入口 `load_sources_for_ingest(paths)` 按格式路由。
 ingest 必须读完整文件（round 跨文件一次算），`--max-messages` 仅供 `--dump-json` 查看。
-v2 完整字段、ID 公式、不可变与路由规则见
-[`docs/normalized-adapter-contract.md`](docs/normalized-adapter-contract.md)。
 adapter / Neroli 职责分界、当前 tree 表达能力和未实现的 deletion 语义见
 [`docs/source-adapter-boundary.md`](docs/source-adapter-boundary.md)。
-基于 Pi / Claude Code 原生节点、parent edge 与可选 observation 的 contract
-见 [`docs/conversation-tree-adapter-contract.md`](docs/conversation-tree-adapter-contract.md)；
-schema v12 已实现。
+基于原生节点、parent edge 与可选 observation 的唯一结构化输入 contract
+见 [`docs/conversation-tree-adapter-contract.md`](docs/conversation-tree-adapter-contract.md)
+（已退役的 `neroli-normalized-v2` 契约不再受支持）。
 
-## source_sessions（adapter session provenance，v11）
+## source_sessions（历史兼容占位表，v11，已退役）
 
-仅 `neroli-normalized-v2` session 写此表；旧来源继续从 `turns.source_file` 派生 room。
+原用于已退役的 `neroli-normalized-v2`；v1.1 起不再读写，表结构保留至 Phase 2（v16）随迁移清理。
 
 | 字段 | 说明 |
 |------|------|
 | session_id | Neroli canonical session ID，PK |
 | source / native_session_id | adapter namespace 与原生 session identity；组合唯一 |
 | native_parent_session_id / parent_session_id | 原生与 canonical 父 session，可为空 |
-| source_route | adapter 的稳定入口标签，不是 room |
-| room | 本机私有 `ingest.source_routes` policy 的解析结果 |
+| source_route | 原兼容性路由标签 |
+| room | 原解析结果 |
 | created_at / updated_at | 首次与最近一次接收时间 |
 
 ## conversation_nodes（来源中立原文树，v12）
@@ -151,9 +148,14 @@ Card Gen 唤醒入口。
 
 ## card_nodes（tree Card node membership，v13）
 
-`card_id -> node_id` 是 Card 与其实际覆盖的 tree message nodes 的多对多映射。
+`card_id -> node_id` 是 Card 与其实际覆盖的 tree message nodes 的多对多映射，并附 `position` 保序。
+Phase 1 起通过 `migrations/data/backfill_card_nodes.py` 对历史卡（`claude-code` / `phone` / `legacy`）
+完成一次性幂等回填（仅极少数本身无 `turns` 的早期老卡留空、照常可搜索），同时在 `db.attach_card_nodes`
+强制**写卡必写 `card_nodes`**（匹配 `node_id = source_uuid` 或 `(room, native_node_id = source_uuid)`，
+映射不上直接报错），从而让 `retrieval.trajectory`、`card_siblings` 与 `card(include_raw=True)`
+在所有来源上统一走 `card_nodes` + `conversation_nodes`。
 Card 的 `turn_start / turn_end` 是 inclusive；相邻滚动边界、fork child 重喂 parent tail
-以及共享 ancestor context 都可能让同一个 canonical node 同时出现在多张 Card 中。
+以及共享 ancestor context 都可能让同一个 canonical node 同时出现在多张 Card 中，
 因此唯一键只有 `(card_id, node_id)`，没有全局 `UNIQUE(node_id)`。删除可塑尾卡时该卡的
 membership 随 FK cascade 删除，成功新尾再按实际范围重建。
 
@@ -277,7 +279,7 @@ jieba。Last24 热层只展示 `headline`。
 
 ### constants（constant 篮子）
 
-只说过一次但永久有效的事实（生日等）。由 curator agent（`cli.py --curate`）增量维护（add/update/retire），重渲染到 `room_dir/constants.md`。`shared` 与卡层 share/private 同构：`shared=1` 全院可见，否则仅 `room` 可见。
+只说过一次但永久有效的事实（生日等）。由 curator agent（`cli.py curate` / `cli.py --curate`）增量维护（add/update/retire），重渲染到 `<room.dir>/constants.md`。`shared` 与卡层 share/private 同构：`shared=1` 全院可读可改且任一 `shared` 变动会同步重渲染所有开启 `midlayer` 房间的 `constants.md`；`shared=0` 仅归属 `room` 可读可改。渲染受 `settings.midlayer.constants_max_items` 与 `constants_max_chars` 硬上限保护，超额截断并提示。
 
 | 字段 | 说明 |
 |------|------|
@@ -313,7 +315,7 @@ Claude Code 撤回/重发或手动 fork 时会新建 session JSONL，但把旧 t
 
 ## card_access（卡片取用日志，v8）
 
-重量不在写入时标，用「被重新拿起」度量。`retrieval.py` CLI 的 `--card` 展开时记一笔（列表扫过不算）；`RECALL_NO_LOG=1` 跳过写入，批量脚本防污染用。curator 工作台的 recall 指向自己的 view.db 快照，天然进不了主库。读端在 `treesnap.render_report`：聚合成顶层社区 `↻取用` 计数和「本期被重新取用的卡」清单，随树报告喂 curator——写入冷但取用热的线也算有动静。
+重量不在写入时标，用「被重新拿起」度量。`retrieval.py` CLI 非只读模式的 `--card` 展开时记一笔（列表扫过不算）；`--readonly` 或 `RECALL_NO_LOG=1` 跳过写入，工作台的 3 行 `./recall` wrapper 直接以 `--readonly` 连接主库而不产生取用噪音。读端在 `treesnap.render_report`：聚合成顶层社区 `↻取用` 计数和「本期被重新取用的卡」清单，随树报告喂 curator——写入冷但取用热的线也算有动静。
 
 | 字段 | 说明 |
 |------|------|

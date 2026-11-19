@@ -33,22 +33,22 @@ canonical store 是一个 SQLite 数据库。模块之间通过持久化 schema 
 
 ### 接收不同来源，也允许自行扩展 adapter
 
-Neroli 可以直接摄入已经支持来源的原始 JSON/JSONL 文件，不要求先把历史整理成统一格式。要接入新的聊天平台或 agent runtime，可以实现自己的 source adapter，将原始记录翻译成 Neroli 的公开 conversation-tree 或 normalized contract；后续出卡、索引、检索和上下文生成不需要跟着改写。
+Neroli 可以直接摄入已经支持来源的原始 JSON/JSONL 文件，不要求先把历史整理成统一格式。要接入新的聊天平台或 agent runtime，可以实现自己的 source adapter，将原始记录翻译成 Neroli 的公开 conversation-tree contract（`neroli-conversation-tree-v1`）；后续出卡、索引、检索和上下文生成不需要跟着改写。
 
 ### 图的深度由局部结构决定
 
 每张事件卡是一个图节点。边同时使用 mean-centered embedding 近邻和稀有实体共现。Leiden 在每个社区内部递归运行，只有当局部 modularity 超过 degree-preserving null model 的基线时才接受继续分裂。连贯区域可以保持宽泛，混杂区域则自然长出更深层级。
 
-### Agent 默认拿不到主数据库
+### 唯一策略层与只读工作台封装
 
-每张卡属于一个 agent workspace，并区分 shared 与 private 文本。Agent 默认拿到的是已经按 viewer 过滤的上下文或有界只读检索接口，而不是主数据库。Nightly Curator 也只在过滤后的工作台副本里运行：不可见卡整行缺席，他房可见卡的 private 字段为空。Search、近期上下文、树快照和 Curator 共用同一条存储层可见性规则。
+每张卡属于明确配置的房间，并区分 `share` 与 `private` 文本。所有房间与共享可见性规则收口在唯一策略层（`src/policy.py`），统一覆盖关键词/语义检索、原文历史、对话轨迹、近期上下文、树快照、只读 MCP 工具，以及直接只读连接主库的 3 行工作台 `./recall` 封装。
 
 ## 工程亮点
 
-- **持久的多来源记忆。** Source adapter 将不同 runtime 的日志归一成不可变对话树和有序 turns；滚动生成管线进一步将它们转化为带时间、来源、标签和 viewer 级 shared/private 内容的叙事事件卡。事件卡再按自然事件线组织，检索时可以从一个主题一路展开它随时间发展的完整脉络。
-- **双轴检索。** 全文搜索与时间上下文组成一条轴；由 embedding、实体共现和递归 Leiden 社区发现生成的层次事件图组成另一条轴。Agent 可以按关键词或时间横向寻找，也可以从顶层社区进入具体事件线，沿时间线逐张展开。
+- **持久的多来源记忆。** Source adapter 将不同 runtime 的日志归一成不可变对话树和有序 turns；滚动生成管线进一步将它们转化为带时间、来源、标签和 viewer 级 shared/private 内容的叙事事件卡，并通过 `card_nodes` 连回原文节点池，按自然事件线组织完整脉络。
+- **双轴检索。** 全文搜索与时间上下文组成一条轴；由 embedding、实体共现和递归 Leiden 社区发现生成的层次事件图组成另一条轴。Agent 可以按关键词、语义或时间横向寻找，也可以从顶层社区与树轨迹一路下钻到原始节点。
 - **容错的 LLM 管线。** 模型输出先暂存并通过结构校验，再原子替换既有记忆；每次物理调用都单独留审计记录。格式错误或空响应不会覆盖上一份有效结果。
-- **解耦、可验证的架构。** 七个模块通过带版本的 SQLite contract 交换数据，后台处理与来源解耦；可见性过滤集中在存储层，MCP 只提供有界只读接口，并由 **147 项自动化测试**覆盖关键行为。
+- **解耦、可验证的架构。** 七个模块通过带版本的 SQLite contract 交换数据，后台处理与来源解耦；可见性过滤集中在 `src/policy.py`，MCP 只做无业务 SQL 的薄只读壳，并由完整的自动化单元与契约测试覆盖关键行为。
 
 ## 模块与测试
 
@@ -83,7 +83,6 @@ Neroli 并非一开始就采用现在的图架构。早期版本依次探索过 
 - [SQLite schema](schema.md) — 持久化结构和 migrations
 - [Source adapter boundary](docs/source-adapter-boundary.md) — 来源事实与 Neroli policy 的分界
 - [Conversation-tree contract](docs/conversation-tree-adapter-contract.md) — canonical node、parent 与 observation 模型
-- [Normalized adapter contract](docs/normalized-adapter-contract.md) — 线性来源兼容 contract
 - [运维入口](skills/ops/SKILL.md) — 按所属模块组织的 runbook
 
 ## 运行

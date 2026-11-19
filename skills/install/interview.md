@@ -8,8 +8,8 @@
 | `settings.agent.name` / `.aliases` | What the user calls you. Same rule. |
 | `settings.timezone` | The machine's local timezone (`readlink /etc/localtime` or equivalent). Mismatch between local time and true timezone is the rare case — don't ask. |
 | `config/rooms.json` | **One room, yours** (default). Tell the user: "memory is set up for me only; if you later want other agents with separate privacy scopes, that's a config addition." |
-| `rooms[].project_dir` | Your own session logs. Claude Code: `~/.claude/projects/<encoded-cwd>/` (`<encoded-cwd>` = working directory with `/` → `-`). Verify it exists and contains `.jsonl` files. |
-| `rooms[].room_dir` | Propose a sensible default (e.g. `<repo>/rooms/<room>/`); `mkdir -p` it. |
+| `sources[].path` | Your own session logs for `claude-code` sources: `~/.claude/projects/<encoded-cwd>/` (`<encoded-cwd>` = working directory with `/` → `-`). Verify it exists and contains `.jsonl` files. |
+| `rooms[].dir` | Propose a sensible default (e.g. `<repo>/rooms/<room>/`); `mkdir -p` it. |
 | `settings.backup.dir` / `.keep` | Default `<repo>/data/backups`, keep 14. |
 | Schedule times | Nightly job 04:00, backup right after, ingest realtime (fswatch) or every 15 min. Tell the user the times; change only if they object. |
 | Prompt set | Use the repository's shipped prompts as-is — no language question. The prompts instruct the model to write cards in the conversation's own language. |

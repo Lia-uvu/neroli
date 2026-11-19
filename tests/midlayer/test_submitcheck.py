@@ -14,6 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+import config  # noqa: E402
 import db  # noqa: E402
 import curator  # noqa: E402
 import submitcheck  # noqa: E402
@@ -113,10 +114,25 @@ class RunCurationSubmissionTest(unittest.TestCase):
             "VALUES ('t#1', 's1', '有新动静。', '2026-07-06T12:00:00+00:00', 'room')")
         rooms = Path(tempfile.mkdtemp())
         wb = Path(tempfile.mkdtemp())
-        persona = wb / "agent-persona-room.md"
+        persona = wb / "room.md"
         persona.write_text("I am Claude, Amy's long-term coding collaborator.\n", encoding="utf-8")
         (wb / "constants.json").write_text("[]\n", encoding="utf-8")
         (wb / "tree-report.md").write_text("今晚有新卡的线：\n（无）\n", encoding="utf-8")
+
+        cfg = config.from_dicts(
+            {
+                "rooms": [
+                    {
+                        "name": "room",
+                        "dir": str(rooms / "room"),
+                        "persona": str(persona),
+                        "outputs": {"midlayer": True},
+                    }
+                ]
+            },
+            settings_data={"midlayer": {"enabled": True, "digest_max_tokens": 800}},
+            base_dir=wb,
+        )
 
         class FakeModel:
             name = "fake"
@@ -128,15 +144,10 @@ class RunCurationSubmissionTest(unittest.TestCase):
                     (wb / "submission.json").write_text(text, encoding="utf-8")
                 return raw
 
-        with mock.patch.dict(curator.ROOM_DIRS,
-                             {"room": rooms / "room", "other-room": rooms / "other-room"}, clear=False), \
-             mock.patch("curator.curate_rooms", return_value=["room"]), \
-             mock.patch("curator._agent_persona_file", return_value=persona), \
-             mock.patch("curator.export_workbench", return_value=wb), \
-             mock.patch("curator.digest_max_tokens", return_value=800), \
+        with mock.patch("curator.export_workbench", return_value=wb), \
              mock.patch("curator.cleanup_old_workbenches", return_value=[]):
             try:
-                res = curator.run_curation(conn, lambda cwd: FakeModel(), night="2026-07-06")
+                res = curator.run_curation(conn, lambda cwd: FakeModel(), night="2026-07-06", cfg=cfg)
                 digest_row = conn.execute("SELECT body FROM digests WHERE room='room'").fetchone()
                 return res[0], digest_row["body"] if digest_row else None
             finally:

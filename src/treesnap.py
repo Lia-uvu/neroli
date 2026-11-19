@@ -20,22 +20,20 @@ from __future__ import annotations
 import datetime as dt
 import sqlite3
 
+import policy
 from config import load_settings, stop_tags
-from db import card_visible_clause
-from timefmt import LOCAL_TZ, format_local_timestamp
+from policy import Field, View, parse_view
+from timefmt import configured_timezone, format_local_timestamp
 
-# containment 阈值（proposal §未决1 拍脑袋初值，靠 dry-run 调；settings.midlayer 可调）。
-_ml = load_settings().get("midlayer", {})
-HOME_MIN = _ml.get("home_min", 0.5)    # O 的 argmax 归宿 < 此值视为「打散」，无归宿
-SPLIT_MIN = _ml.get("split_min", 0.3)  # 一个 O 的成员分到 ≥2 个 N、各占 O 的 ≥此比例 = split
 
-# 标签聚合前过滤的背景词。词表统一住 config（含称呼别名），不用跨模块 import embedding。
-_STOP = stop_tags()
+def _midlayer_thresholds() -> tuple[float, float]:
+    ml = load_settings().get("midlayer", {})
+    return float(ml.get("home_min", 0.5)), float(ml.get("split_min", 0.3))
 
 
 def tonight_night() -> str:
     """今夜的本地日期字符串（如 2026-07-03）。night 一律用本地时区。"""
-    return dt.datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+    return dt.datetime.now(configured_timezone()).strftime("%Y-%m-%d")
 
 
 # ---- 快照 ----
@@ -137,6 +135,7 @@ def diff(conn: sqlite3.Connection, night: str, prev: str) -> dict:
     - merged    : ≥2 个昨夜叶 O 主要落入同一今夜叶 N
     - split     : 一个昨夜叶 O 的成员分到 ≥2 个今夜叶 N（各占 O 的 ≥SPLIT_MIN）
     """
+    home_min, split_min = _midlayer_thresholds()
     old = _leaf_members(conn, prev)
     new = _leaf_members(conn, night)
 
@@ -152,9 +151,9 @@ def diff(conn: sqlite3.Connection, night: str, prev: str) -> dict:
             ov = inter / len(o_members)
             if ov > best_ov:
                 best_n, best_ov = n, ov
-            if ov >= SPLIT_MIN:
+            if ov >= split_min:
                 targets.append(n)
-        home[o] = best_n if best_ov >= HOME_MIN else None
+        home[o] = best_n if best_ov >= home_min else None
         if len(targets) >= 2:
             split_targets[o] = sorted(targets)
 
@@ -204,20 +203,24 @@ def _fresh_cutoff(prev: str) -> str:
 
     晚于此的卡 = 「上次快照以来的新卡」。用夜界而非硬 24h，跳夜补跑时不漏新卡。
     """
-    boundary = dt.datetime.strptime(prev, "%Y-%m-%d").replace(tzinfo=LOCAL_TZ) + dt.timedelta(days=1)
+    boundary = dt.datetime.strptime(prev, "%Y-%m-%d").replace(tzinfo=configured_timezone()) + dt.timedelta(days=1)
     return boundary.astimezone(dt.UTC).isoformat()
 
 
 # ---- heat + 标签 ----
 
-def _subtree_card_stats(conn: sqlite3.Connection, night: str, cluster_id: str,
-                        viewer: str | None) -> tuple[list[str], int, str]:
+def _subtree_card_stats(
+    conn: sqlite3.Connection,
+    night: str,
+    cluster_id: str,
+    viewer: View,
+) -> tuple[list[str], int, str]:
     """cluster_id 子树里 viewer 可见的 primary 卡：(card_ids, n_24h, 最后活跃本地日期)。
 
     卡时间取主库 cards.timestamp（快照只存归属，不存时间）。
     最后活跃给绝对日期而非 7d 窗口计数：冷要有深浅，curator 才知道 digest 里哪段该衰减。
     """
-    visible, vparams = card_visible_clause(viewer, "c")
+    visible, vparams = policy.where(viewer, Field.CARD_ROW, "c")
     rows = conn.execute(
         f"""
         WITH RECURSIVE sub(cluster_id) AS (
@@ -254,7 +257,7 @@ def _local_date(ts: str | None) -> str:
         return ts[:10]
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.UTC)
-    return parsed.astimezone(LOCAL_TZ).strftime("%Y-%m-%d")
+    return parsed.astimezone(configured_timezone()).strftime("%Y-%m-%d")
 
 
 def _access_by_card(conn: sqlite3.Connection, since: str) -> dict[str, tuple[int, dict[str, int]]]:
@@ -283,7 +286,7 @@ def _visible_label(conn: sqlite3.Connection, card_ids: list[str], topn: int = 4)
     if not card_ids:
         return "(空)"
     ph = ",".join("?" for _ in card_ids)
-    stop = sorted(_STOP)
+    stop = sorted(stop_tags())
     stop_ph = ",".join("?" for _ in stop)
     rows = conn.execute(
         f"""
@@ -315,10 +318,13 @@ def _card_headlines(conn: sqlite3.Connection, card_ids: list[str], limit: int = 
 
 # ---- 报告 ----
 
-def render_report(conn: sqlite3.Connection, night: str | None = None,
-                  viewer: str | None = None,
-                  fresh_after_night: str | None = None,
-                  fresh_from_success: bool = False) -> str:
+def render_report(
+    conn: sqlite3.Connection,
+    night: str | None = None,
+    viewer: View = View.ALL,
+    fresh_after_night: str | None = None,
+    fresh_from_success: bool = False,
+) -> str:
     """《树变化报告》：顶层社区 heat + 昨夜/今夜叶子事件。条目式，喂模型用。
 
     viewer 过滤：只统计/展示可见卡，标签从可见卡重聚合，整卡不可见的社区整行不出现。
@@ -415,13 +421,14 @@ def render_report(conn: sqlite3.Connection, night: str | None = None,
     return "\n".join(lines) + "\n"
 
 
-def _visible_cards(conn: sqlite3.Connection, card_ids: list[str],
-                   viewer: str | None) -> list[str]:
+def _visible_cards(
+    conn: sqlite3.Connection, card_ids: list[str], viewer: View
+) -> list[str]:
     """从 card_ids 里筛出 viewer 可见的，保序。"""
-    if not card_ids or viewer is None:
+    if not card_ids or viewer.all_rooms:
         return list(card_ids)
     ph = ",".join("?" for _ in card_ids)
-    visible, vparams = card_visible_clause(viewer, "c")
+    visible, vparams = policy.where(viewer, Field.CARD_ROW, "c")
     rows = conn.execute(
         f"SELECT card_id FROM cards c WHERE c.card_id IN ({ph}) AND {visible}",
         (*card_ids, *vparams),
@@ -430,13 +437,14 @@ def _visible_cards(conn: sqlite3.Connection, card_ids: list[str],
     return [cid for cid in card_ids if cid in keep]
 
 
-def _fresh_visible_cards(conn: sqlite3.Connection, card_ids: list[str],
-                         viewer: str | None, cutoff: str) -> list[tuple[str, str]]:
+def _fresh_visible_cards(
+    conn: sqlite3.Connection, card_ids: list[str], viewer: View, cutoff: str
+) -> list[tuple[str, str]]:
     """card_ids 里 viewer 可见且 timestamp >= cutoff 的卡，时间倒序返回 [(card_id, ts)]。"""
     if not card_ids:
         return []
     ph = ",".join("?" for _ in card_ids)
-    visible, vparams = card_visible_clause(viewer, "c")
+    visible, vparams = policy.where(viewer, Field.CARD_ROW, "c")
     rows = conn.execute(
         f"""
         SELECT card_id, timestamp FROM cards c
@@ -456,7 +464,8 @@ def _lineage_note(sources: list[tuple[str, float]]) -> str:
     """
     if not sources:
         return "←新线"
-    sig = [(o, p) for o, p in sources if p >= SPLIT_MIN] or sources[:1]
+    _, split_min = _midlayer_thresholds()
+    sig = [(o, p) for o, p in sources if p >= split_min] or sources[:1]
     parts = [f"{o}({p:.0%})" for o, p in sig[:2]]
     if len(sig) == 1:
         return f"←延续昨夜{parts[0]}"
@@ -471,15 +480,16 @@ def _reshuffle_count(lin: dict[str, list[tuple[str, float]]],
     （一个昨夜叶散到 ≥2 个今夜叶、各占 ≥SPLIT_MIN 且去向全无新卡）。占比零头的尾巴
     不算合并，免得把本质是延续的线也计进去。粗计即可，只为「树动过但没新东西」的提示。
     """
+    _, split_min = _midlayer_thresholds()
     stale = {n for n, fresh in fresh_by_n.items() if not fresh}
     count = sum(
         1 for n in stale
-        if not lin.get(n) or sum(1 for _, p in lin[n] if p >= SPLIT_MIN) >= 2
+        if not lin.get(n) or sum(1 for _, p in lin[n] if p >= split_min) >= 2
     )
     fanned: dict[str, set[str]] = {}
     for n, sources in lin.items():
         for o, p in sources:
-            if p >= SPLIT_MIN:
+            if p >= split_min:
                 fanned.setdefault(o, set()).add(n)
     count += sum(1 for ns in fanned.values() if len(ns) >= 2 and ns <= stale)
     return count
@@ -493,13 +503,13 @@ def _main() -> None:
     ap.add_argument("--snapshot", action="store_true", help="拷今夜快照并清理过期夜")
     ap.add_argument("--report", action="store_true", help="打印《树变化报告》")
     ap.add_argument("--night", default=None, help="指定夜（默认今夜本地日期）")
-    ap.add_argument("--viewer", default=None, help="房间视角（rooms.json 中的房间名，默认全量）")
+    ap.add_argument("--viewer", default="*", help="房间视角（房间名、逗号分隔或 *）")
     args = ap.parse_args()
     conn = connect()
     if args.snapshot:
         print(snapshot(conn, night=args.night))
     if args.report or not args.snapshot:
-        print(render_report(conn, night=args.night, viewer=args.viewer))
+        print(render_report(conn, night=args.night, viewer=parse_view(args.viewer)))
 
 
 if __name__ == "__main__":

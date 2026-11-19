@@ -18,6 +18,7 @@ import db  # noqa: E402
 import loaders  # noqa: E402
 from claude_ai_adapter import build_claude_ai_tree  # noqa: E402
 from history import list_history_contexts, render_history  # noqa: E402
+from policy import View, parse_view  # noqa: E402
 
 
 def conversation(
@@ -188,12 +189,13 @@ class ClaudeAiTreeAdapterTest(unittest.TestCase):
             ).fetchone()[0],
         )
 
-        catalog = list_history_contexts(conn, source="claude-ai")
+        catalog = list_history_contexts(conn, View.ALL, source="claude-ai")
         self.assertEqual(1, len(catalog["contexts"]))
         self.assertEqual("archive-root", catalog["contexts"][0]["kind"])
         self.assertEqual(4, catalog["contexts"][0]["path_nodes"])
         rendered = render_history(
             conn,
+            parse_view("den"),
             room="den",
             source="claude-ai",
             native_context_id="conversation-1",

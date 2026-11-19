@@ -32,12 +32,35 @@ def _messages(session_id: str, lo: int, hi: int) -> list[Message]:
     ]
 
 
+def _ingest_with_nodes(conn, msgs: list[Message], *, room: str = "main") -> None:
+    db.ingest_turns(conn, msgs)
+    for msg in msgs:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO conversation_nodes
+            (node_id, source, room, native_node_id, parent_node_id,
+             occurred_at, kind, source_type, role, text, message_json)
+            VALUES (?, 'claude-code', ?, ?, ?, ?, 'message', 'message', ?, ?, '{}')
+            """,
+            (
+                msg.source_uuid,
+                room,
+                msg.source_uuid,
+                msg.parent_uuid or None,
+                msg.timestamp,
+                msg.role,
+                msg.text,
+            ),
+        )
+    conn.commit()
+
+
 class CardPlannerCharacterizationTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.conn = db.connect(Path(self._tmp.name) / "test.db")
         self.session_id = "abcdefgh-session"
-        db.ingest_turns(self.conn, _messages(self.session_id, 1, 7))
+        _ingest_with_nodes(self.conn, _messages(self.session_id, 1, 7))
         for index, (lo, hi, label) in enumerate(
             [(1, 2, "a"), (2, 4, "b"), (4, 6, "c")], start=1
         ):
@@ -110,8 +133,8 @@ class CardPlannerCharacterizationTest(unittest.TestCase):
     def test_fork_child_refeeds_parent_tail_without_replacing_parent_cards(self) -> None:
         parent_id = "parent00-session"
         child_id = "child000-session"
-        db.ingest_turns(self.conn, _messages(parent_id, 1, 10))
-        db.ingest_turns(self.conn, _messages(child_id, 1, 15))
+        _ingest_with_nodes(self.conn, _messages(parent_id, 1, 10))
+        _ingest_with_nodes(self.conn, _messages(child_id, 1, 15))
         self.conn.execute(
             """
             INSERT INTO session_forks

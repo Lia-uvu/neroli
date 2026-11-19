@@ -20,6 +20,7 @@ from history import (  # noqa: E402
     render_history,
     search_history_contexts,
 )
+from policy import View, parse_view  # noqa: E402
 
 
 class StubModel:
@@ -138,7 +139,7 @@ class ConversationTreeContractTest(unittest.TestCase):
         )
 
         rendered = render_history(
-            self.conn, room="den", source="fake-tree",
+            self.conn, View.ALL, room="den", source="fake-tree",
             native_context_id="runtime-session",
         )
         self.assertEqual(len(rendered["nodes"]), 3)
@@ -181,6 +182,7 @@ class ConversationTreeContractTest(unittest.TestCase):
         )
         rendered = render_history(
             self.conn,
+            View.ALL,
             room="den",
             source="fake-tree",
             native_context_id="runtime-session",
@@ -452,6 +454,7 @@ class ConversationTreeContractTest(unittest.TestCase):
 
         rendered = render_history(
             self.conn,
+            View.ALL,
             room="den",
             source="fake-tree",
             native_context_id="runtime-session",
@@ -494,7 +497,7 @@ class ConversationTreeContractTest(unittest.TestCase):
         )
 
         first_page = list_history_contexts(
-            self.conn, room="den", source="fake-tree", limit=1
+            self.conn, parse_view("den"), rooms=["den"], source="fake-tree", limit=1
         )
         self.assertEqual(first_page["format"], "neroli-history-context-list-v1")
         self.assertTrue(first_page["has_more"])
@@ -503,16 +506,16 @@ class ConversationTreeContractTest(unittest.TestCase):
         )
         self.assertEqual(first_page["contexts"][0]["preview"], "other question")
         second_page = list_history_contexts(
-            self.conn, room="den", source="fake-tree", limit=1, offset=1
+            self.conn, parse_view("den"), rooms=["den"], source="fake-tree", limit=1, offset=1
         )
         self.assertEqual(
             second_page["contexts"][0]["native_context_id"], "runtime-session"
         )
 
         unified_page = list_history_contexts(
-            self.conn, source="fake-tree", limit=30
+            self.conn, View.ALL, source="fake-tree", limit=30
         )
-        self.assertIsNone(unified_page["room"])
+        self.assertIsNone(unified_page["rooms"])
         self.assertEqual(
             [
                 (item["room"], item["native_context_id"])
@@ -527,6 +530,7 @@ class ConversationTreeContractTest(unittest.TestCase):
 
         selected = render_history(
             self.conn,
+            parse_view("den"),
             room="den",
             source="fake-tree",
             native_context_id="runtime-session",
@@ -536,12 +540,23 @@ class ConversationTreeContractTest(unittest.TestCase):
             {node["native_node_id"] for node in selected["nodes"]},
             {"root", "left", "right"},
         )
+        # Out-of-view room returns empty nodes and observations safely.
+        blocked_render = render_history(
+            self.conn,
+            parse_view("loft"),
+            room="den",
+            source="fake-tree",
+            native_context_id="runtime-session",
+        )
+        self.assertEqual(blocked_render["nodes"], [])
+        self.assertEqual(blocked_render["observations"], [])
 
         before_search = self.conn.total_changes
         first_search_page = search_history_contexts(
             self.conn,
+            parse_view("den"),
             query="question",
-            room="den",
+            rooms=["den"],
             source="fake-tree",
             limit=1,
         )
@@ -553,8 +568,9 @@ class ConversationTreeContractTest(unittest.TestCase):
         )
         second_search_page = search_history_contexts(
             self.conn,
+            parse_view("den"),
             query="question",
-            room="den",
+            rooms=["den"],
             source="fake-tree",
             limit=1,
             offset=1,
@@ -565,8 +581,9 @@ class ConversationTreeContractTest(unittest.TestCase):
         )
         cross_message_terms = search_history_contexts(
             self.conn,
+            parse_view("den"),
             query="question right",
-            room="den",
+            rooms=["den"],
             source="fake-tree",
         )
         self.assertEqual(
@@ -574,10 +591,21 @@ class ConversationTreeContractTest(unittest.TestCase):
             ["runtime-session"],
         )
         self.assertIn("right", cross_message_terms["contexts"][0]["snippet"])
+        # Even requesting rooms=["den"] under a loft-only view yields no den hits.
+        cross_room_blocked = search_history_contexts(
+            self.conn,
+            parse_view("loft"),
+            query="other question",
+            rooms=["den"],
+            source="fake-tree",
+        )
+        self.assertEqual(cross_room_blocked["contexts"], [])
         self.assertEqual(self.conn.total_changes, before_search)
 
         with self.assertRaisesRegex(ValueError, "must not be empty"):
-            search_history_contexts(self.conn, query="   ")
+            search_history_contexts(self.conn, View.ALL, query="   ")
+        with self.assertRaises(TypeError):
+            search_history_contexts(self.conn, "den", query="question")  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 > 本文件是夜间 curator 的唯一 prompt 源（不设第三方馆员，agent 本人维护自己的记忆）。
 > 脚本从下面「## 当前运行prompt版本」的代码框里读模板，
-> `agent-persona-<room>.md` 单独注入。占位符：`{agent-persona}`、`{pre-constant}`、`{tree-diff}`、`{tree-full-picture}`、`{username}`（settings.user.name）、`{digest-max}`（settings.midlayer.digest_max_tokens）。
+> `prompts/personas/<room>.md` 单独注入。占位符：`{agent-persona}`、`{pre-constant}`、`{tree-diff}`、`{tree-full-picture}`、`{username}`（settings.user.name）、`{digest-max}`（settings.midlayer.digest_max_tokens）。
 > 2026-07-19 起 digest 不回喂旧版（十炉实验：旧范本引力压过一切指令，滚动改写会让措辞硬化变形）——每夜由树的形状白纸重写。材料是「各主线的来路」：子簇首末卡 headline 弧线，远处压缩近处详细，材料形状即目标形状（K 炉定型，骨架结构出自 Lia 07-19）。历版 digest 仍写 digests 表存档。
 
 ## 当前运行prompt版本
@@ -42,7 +42,7 @@ digest建议使用第三人称，这是只给你自己看的东西，不用紧�
 
 <tools>
 **探索预算：`./recall` 调用不超过 10 次。** 挑最值得看的下钻，不要地毯式翻。
-- `./recall`：检索工具，指向本工作台的 `view.db`。下钻用：
+- `./recall`：只读检索工具（直连主库并固定本房间 `--viewer`）。下钻用：
   - `./recall --top` / `./recall --cluster <ID>` / `./recall <关键词>` / `./recall --card <ID>` / `./recall --time <起> [止]`
   - 省调用次数的用法：`./recall <关键词> --expand 3`（搜完直接展开前 3 张全文，只算一次调用）；`./recall --card <ID> --around`（列同 session 前后卡片）；`./recall --card <ID> --before 5 --expand 3`（向前列 5 张并展开最近 3 张，`5` 可换成 `all`）
   - 工作台 wrapper 只支持上面列出的参数；部署方房间入口若另有扩展参数，不要在这里调用

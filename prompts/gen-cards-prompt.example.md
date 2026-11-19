@@ -3,11 +3,11 @@
 > 这是随仓库维护和测试的默认 prompt。安装时复制为 `gen-cards-prompt.md` 生效
 > （真文件 gitignore——这样各家部署可以有自己的边界措辞，但默认版开箱能用，不需要改）。
 > bedrock `gen_cards.py` 从下面「## 当前运行prompt版本」的代码框里读模板，
-> `agent-persona-<room>.md` 单独注入。占位符：`{agent-persona}`、`{existing_summary}`、`{conversation}`、`{username}`（settings.user.name）。
+> `prompts/personas/<room>.md` 单独注入。占位符：`{agent-persona}`、`{existing_summary}`、`{conversation}`、`{username}`（settings.user.name）。
 
 ## 当前运行prompt版本
-GPT（codex exec gpt-5.5）跑事件卡生成。prompt 里需要：
-- agent 在场方式（`{agent-persona}` → agent-persona-<room>.md）
+模型跑事件卡生成。prompt 里需要：
+- agent 在场方式（`{agent-persona}` → `prompts/personas/<room>.md`）
 - 已冻结的卡（`{existing_summary}`）
 - 当前窗口对话（`{conversation}`）
 - share/private 划分标准、分段判据、输出格式

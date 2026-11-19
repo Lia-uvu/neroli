@@ -12,8 +12,6 @@ from zoneinfo import ZoneInfo
 
 from config import load_settings
 
-LOCAL_TZ = ZoneInfo(load_settings().get("timezone", "Asia/Shanghai"))
-
 
 def configured_timezone() -> ZoneInfo:
     """Return the timezone currently configured in settings.json."""

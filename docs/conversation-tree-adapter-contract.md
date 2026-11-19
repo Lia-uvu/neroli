@@ -16,9 +16,8 @@ abandoned. The Card layer applies the same policy to every captured branch. Shar
 ancestors are context and are not carded again merely because another branch
 reuses them.
 
-[`neroli-normalized-v2`](normalized-adapter-contract.md) remains a compatibility
-format for adapters that still submit complete linear session trajectories. New
-tree-aware adapters use this incremental contract.
+New and migrated tree-aware adapters use this canonical incremental contract
+(`neroli-normalized-v2` is retired).
 
 ## Source format comparison
 
@@ -254,7 +253,7 @@ requires an explicit identity migration.
   every captured component root gets an `archive-root` observation under the
   conversation UUID. This is catalog/render membership, not cursor state.
 - The receiving room is an explicit backfill argument and must pass local
-  `ingest.source_rooms` authorization.
+  `config/rooms.json -> sources` authorization (`claude-ai` -> `<room>`).
 
 `src/claude_ai_adapter.py` implements this mapping. During the legacy transition,
 `scripts/backfill_claude_ai_history.py` always ingests with Card projection off:

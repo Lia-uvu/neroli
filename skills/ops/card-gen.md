@@ -90,12 +90,12 @@ bin/cli.py --process-existing --skip-processed --provider cli --model gpt-5.5
 
 ## prompt
 
-出卡 prompt 模板在 `prompts/gen-cards-prompt.md` 的 `## 当前运行prompt版本` 下第一个 code block；`agent-persona-<room>.md` 单独注入。**只改 code block 内容，不改 Python。** 实验 prompt 请放在仓库外或 ignored 草稿里，正式版只保留 `prompts/` 下的运行模板与 example。
+出卡 prompt 模板在 `prompts/gen-cards-prompt.md` 的 `## 当前运行prompt版本` 下第一个 code block；各房 `prompts/personas/<room>.md`（或 `rooms.json` 中该房 `persona` 指定路径）单独注入，缺档直接报错、绝不跨房回退。**只改 code block 内容，不改 Python。** 实验 prompt 请放在仓库外或 ignored 草稿里，正式版只保留 `prompts/` 下的运行模板与 example。
 
 变量替换（`gen_cards.py` 负责）：
 
 | 变量 | 含义 |
 |------|------|
-| `{agent-persona}` | agent-persona-<room>.md 全文 |
+| `{agent-persona}` | `prompts/personas/<room>.md` 全文 |
 | `{existing_summary}` | 已冻结卡的 share + private 正文（去掉字段标签，多轮累积），或 `（无）` |
 | `{conversation}` | 当前窗口的对话 turns，格式 `R{n}\nUser: ...\nAssistant: ...`（实际标签来自 settings） |

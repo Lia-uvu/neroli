@@ -30,37 +30,47 @@ sys.path.insert(0, str(ROOT / "vendor"))
 import igraph  # noqa: E402  (vendored)
 import leidenalg  # noqa: E402
 
-from config import load_settings  # noqa: E402
+from config import load_settings, stop_tags  # noqa: E402
 from db import connect  # noqa: E402
-from embedding import STOP  # noqa: E402
 from graph import build_graph  # noqa: E402
 
-# 递归 Leiden 参数在 settings.index；这里的字面量只是缺省。
-_idx = load_settings().get("index", {})
-MIN_SPLIT_SIZE = _idx.get("split_min_size", 8)  # don't attempt to split a community smaller than this
-R_NULL = _idx.get("null_rewires", 20)           # rewired null graphs per significance test
-Z = _idx.get("split_z", 2.0)                    # split iff Q_obs > mean(Q_null) + Z*std(Q_null)
-SEED = _idx.get("leiden_seed", 15)              # pins the validated 117-cluster / 82-leaf hierarchy
 
-
-def _leiden(g: igraph.Graph) -> leidenalg.VertexPartition:
-    return leidenalg.find_partition(
-        g, leidenalg.ModularityVertexPartition, weights="weight", seed=SEED
+def _index_params() -> tuple[int, int, float, int]:
+    idx = load_settings().get("index", {})
+    return (
+        int(idx.get("split_min_size", 8)),
+        int(idx.get("null_rewires", 20)),
+        float(idx.get("split_z", 2.0)),
+        int(idx.get("leiden_seed", 15)),
     )
 
 
-def _significant(sub: igraph.Graph, q_obs: float) -> bool:
+def _leiden(g: igraph.Graph, seed: int) -> leidenalg.VertexPartition:
+    return leidenalg.find_partition(
+        g, leidenalg.ModularityVertexPartition, weights="weight", seed=seed
+    )
+
+
+def _significant(
+    sub: igraph.Graph,
+    q_obs: float,
+    *,
+    min_split_size: int,
+    r_null: int,
+    z: float,
+    seed: int,
+) -> bool:
     """True iff q_obs clears the rewired-null bar (mean + Z*std)."""
-    if sub.ecount() < MIN_SPLIT_SIZE:
+    if sub.ecount() < min_split_size:
         return False
     weights = sub.es["weight"]  # rewire() drops edge attrs; reassign the multiset
     nulls = []
-    for r in range(R_NULL):
+    for _r in range(r_null):
         h = sub.copy()
         h.rewire(n=10 * h.ecount())  # degree-preserving edge swaps (topology only)
         h.es["weight"] = weights
-        nulls.append(_leiden(h).modularity)
-    return q_obs > mean(nulls) + Z * pstdev(nulls)
+        nulls.append(_leiden(h, seed).modularity)
+    return q_obs > mean(nulls) + z * pstdev(nulls)
 
 
 def _build_igraph(n: int, edges: list[tuple[int, int, float]]) -> igraph.Graph:
@@ -70,31 +80,69 @@ def _build_igraph(n: int, edges: list[tuple[int, int, float]]) -> igraph.Graph:
     return g
 
 
-def _recurse(full: igraph.Graph, node_idxs: list[int], level: int) -> dict:
+def _recurse(
+    full: igraph.Graph,
+    node_idxs: list[int],
+    level: int,
+    *,
+    min_split_size: int,
+    r_null: int,
+    z: float,
+    seed: int,
+) -> dict:
     leaf = {"members": node_idxs, "level": level, "children": []}
-    if len(node_idxs) < MIN_SPLIT_SIZE:
+    if len(node_idxs) < min_split_size:
         return leaf
     sub = full.induced_subgraph(node_idxs)
-    part = _leiden(sub)
-    if len(part) < 2 or not _significant(sub, part.modularity):
+    part = _leiden(sub, seed)
+    if len(part) < 2 or not _significant(
+        sub,
+        part.modularity,
+        min_split_size=min_split_size,
+        r_null=r_null,
+        z=z,
+        seed=seed,
+    ):
         return leaf
     children = []
     for comm in part:
         child_global = [node_idxs[i] for i in comm]
-        children.append(_recurse(full, child_global, level + 1))
+        children.append(
+            _recurse(
+                full,
+                child_global,
+                level + 1,
+                min_split_size=min_split_size,
+                r_null=r_null,
+                z=z,
+                seed=seed,
+            )
+        )
     return {"members": node_idxs, "level": level, "children": children}
 
 
 def build_hierarchy(ids: list[str], edges: list[tuple[int, int, float]]) -> list[dict]:
     """Top-level Leiden split (always taken), then adaptive recursion into each."""
+    min_split_size, r_null, z, seed = _index_params()
     if not ids:
         return []
-    if len(ids) < MIN_SPLIT_SIZE:
+    if len(ids) < min_split_size:
         return [{"members": list(range(len(ids))), "level": 1, "children": []}]
-    igraph.set_random_number_generator(random.Random(SEED))
+    igraph.set_random_number_generator(random.Random(seed))
     full = _build_igraph(len(ids), edges)
-    top = _leiden(full)
-    return [_recurse(full, list(comm), level=1) for comm in top]
+    top = _leiden(full, seed)
+    return [
+        _recurse(
+            full,
+            list(comm),
+            level=1,
+            min_split_size=min_split_size,
+            r_null=r_null,
+            z=z,
+            seed=seed,
+        )
+        for comm in top
+    ]
 
 
 # ---- Stage 5: persist hierarchy + membership ----
@@ -209,7 +257,7 @@ def _leaves(tree: dict) -> list[dict]:
 def _label(conn, ids: list[str], member_idxs: list[int], topn: int = 5) -> str:
     card_ids = [ids[i] for i in member_idxs]
     ph = ",".join("?" for _ in card_ids)
-    stop = sorted(STOP)
+    stop = sorted(stop_tags())
     stop_ph = ",".join("?" for _ in stop)
     rows = conn.execute(
         f"""

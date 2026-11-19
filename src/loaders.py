@@ -8,12 +8,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import config
 from config import (
     agent_name,
-    room_for_source_route,
     user_name,
     user_source_label,
-    validate_source_room,
 )
 from memory_types import (
     ConversationNode,
@@ -53,8 +52,16 @@ def load_messages_for_ingest(paths: list[Path]) -> list[Message]:
     return list(loaded.messages)
 
 
-def load_sources_for_ingest(paths: list[Path]) -> IngestLoad:
-    """Load legacy/v2 messages and v1 conversation-tree batches without mixing layers."""
+def validate_source_room(
+    source: str, room: str, cfg: config.Config | None = None
+) -> config.SourceConfig:
+    return (cfg or config.load()).validate_source_room(source, room)
+
+
+def load_sources_for_ingest(
+    paths: list[Path], *, cfg: config.Config | None = None
+) -> IngestLoad:
+    """Load legacy messages and v1 conversation-tree batches without mixing layers."""
     candidates: list[dict[str, Any]] = []
     explicit: list[Message] = []
     trees: list[ConversationTreeBatch] = []
@@ -67,7 +74,7 @@ def load_sources_for_ingest(paths: list[Path]) -> IngestLoad:
         elif family == "normalized":
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("format") == "neroli-conversation-tree-v1":
-                trees.append(load_conversation_tree(data, path))
+                trees.append(load_conversation_tree(data, path, cfg=cfg))
             else:
                 explicit.extend(load_normalized_items(data, path))
         elif family == "test":
@@ -144,7 +151,7 @@ def load_claude_jsonl_candidates(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for idx, obj in parsed_rows:
         # phone writes the attempted user text before making the request so a
-        # network failure cannot lose Lia's words. Its explicit phone-error row
+        # network failure cannot lose the user's words. Its explicit phone-error row
         # makes that parent a delivery attempt, not a completed turn.
         if obj.get("uuid") in failed_phone_users:
             continue
@@ -340,7 +347,9 @@ def load_normalized_json(path: Path) -> list[Message]:
 
 def load_normalized_items(data: Any, path: Path) -> list[Message]:
     if isinstance(data, dict) and data.get("format") == "neroli-normalized-v2":
-        return load_normalized_v2(data, path)
+        raise ValueError(
+            "neroli-normalized-v2 is no longer supported; use neroli-conversation-tree-v1"
+        )
     if isinstance(data, dict) and data.get("format") == "neroli-conversation-tree-v1":
         raise ValueError(
             "conversation-tree input must be loaded as a tree batch, not flattened to messages"
@@ -403,109 +412,8 @@ def load_normalized_items(data: Any, path: Path) -> list[Message]:
     return messages
 
 
-def load_normalized_v2(data: dict[str, Any], path: Path) -> list[Message]:
-    """Strict source-neutral adapter contract.
-
-    Adapters submit native immutable identity and stable source order. Neroli
-    namespaces IDs, derives conversational rounds, and applies the local room
-    routing policy. The adapter cannot choose a room directly.
-    """
-    source = _required_string(data, "source", path)
-    source_route = _required_string(data, "source_route", path)
-    room = room_for_source_route(source, source_route)
-    items = data.get("messages")
-    if not isinstance(items, list):
-        raise ValueError(f"neroli-normalized-v2 messages must be an array in {path}")
-
-    candidates: list[dict[str, Any]] = []
-    positions: set[tuple[str, int]] = set()
-    identities: dict[str, tuple[str, str, str, str]] = {}
-    for index, item in enumerate(items):
-        if not isinstance(item, dict):
-            raise ValueError(f"message {index} must be an object in {path}")
-        role = item.get("role")
-        if role not in {"user", "assistant"}:
-            raise ValueError(f"message {index} has invalid role {role!r} in {path}")
-        text = _required_string(item, "text", path, index=index)
-        native_session_id = _required_string(
-            item, "native_session_id", path, index=index
-        )
-        native_message_id = _required_string(
-            item, "native_message_id", path, index=index
-        )
-        occurred_at = _utc_timestamp(
-            _required_string(item, "occurred_at", path, index=index), path, index
-        )
-        source_sequence = item.get("source_sequence")
-        if (
-            isinstance(source_sequence, bool)
-            or not isinstance(source_sequence, int)
-            or source_sequence < 0
-        ):
-            raise ValueError(
-                f"message {index} source_sequence must be a non-negative integer in {path}"
-            )
-
-        session_id = _canonical_native_id("session", source, native_session_id)
-        position_key = (session_id, source_sequence)
-        if position_key in positions:
-            raise ValueError(
-                f"duplicate source_sequence {source_sequence} in native session "
-                f"{native_session_id!r} in {path}"
-            )
-        positions.add(position_key)
-
-        source_uuid = _canonical_native_id("message", source, native_message_id)
-        native_parent_message_id = _optional_string(item, "native_parent_message_id")
-        parent_uuid = (
-            _canonical_native_id("message", source, native_parent_message_id)
-            if native_parent_message_id
-            else ""
-        )
-        identity = (role, text, occurred_at, parent_uuid)
-        previous = identities.get(source_uuid)
-        if previous is not None and previous != identity:
-            raise ValueError(
-                f"immutable native_message_id {native_message_id!r} has conflicting content in {path}"
-            )
-        identities[source_uuid] = identity
-
-        native_parent_session_id = _optional_string(
-            item, "native_parent_session_id"
-        )
-        parent_session_id = (
-            _canonical_native_id("session", source, native_parent_session_id)
-            if native_parent_session_id
-            else ""
-        )
-        candidates.append(
-            {
-                "role": role,
-                "text": text,
-                "timestamp": occurred_at,
-                "session_id": session_id,
-                "source_file": str(path),
-                "source": source,
-                "source_uuid": source_uuid,
-                "parent_uuid": parent_uuid,
-                "line_no": source_sequence,
-                "provider": _optional_string(item, "provider"),
-                "model": _optional_string(item, "model"),
-                "native_message_id": native_message_id,
-                "native_parent_message_id": native_parent_message_id,
-                "native_session_id": native_session_id,
-                "native_parent_session_id": native_parent_session_id,
-                "parent_session_id": parent_session_id,
-                "source_route": source_route,
-                "room": room,
-                "sort_key": (source_sequence, native_message_id),
-            }
-        )
-    return assign_rounds(candidates)
-
-
 def load_conversation_tree(
-    data: dict[str, Any], path: Path
+    data: dict[str, Any], path: Path, *, cfg: config.Config | None = None
 ) -> ConversationTreeBatch:
     """Validate the additive node/parent contract without projecting a runtime head.
 
@@ -514,7 +422,10 @@ def load_conversation_tree(
     """
     source = _required_string(data, "source", path)
     room = _required_string(data, "room", path)
-    validate_source_room(source, room)
+    if cfg is None:
+        validate_source_room(source, room)
+    else:
+        validate_source_room(source, room, cfg)
     raw_nodes = data.get("nodes")
     if not isinstance(raw_nodes, list):
         raise ValueError(f"neroli-conversation-tree-v1 nodes must be an array in {path}")

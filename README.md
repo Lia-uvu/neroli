@@ -33,22 +33,22 @@ Long conversations often shift between topics, and a fixed turn window can cut a
 
 ### Accept multiple sources and support custom adapters
 
-Neroli can ingest raw JSON/JSONL files from supported sources without requiring users to reshape their history first. To connect another chat platform or agent runtime, developers can implement a source adapter that translates native records into Neroli's public conversation-tree or normalized contract; Card generation, indexing, retrieval, and context generation remain unchanged.
+Neroli can ingest raw JSON/JSONL files from supported sources without requiring users to reshape their history first. To connect another chat platform or agent runtime, developers can implement a source adapter that translates native records into Neroli's public conversation-tree contract (`neroli-conversation-tree-v1`); Card generation, indexing, retrieval, and context generation remain unchanged.
 
 ### Let local structure determine graph depth
 
 Each event Card becomes a graph node. Edges combine mean-centered embedding neighbors with rare-entity co-occurrence. Leiden recurses inside each community only when local modularity exceeds a degree-preserving null-model baseline. Coherent regions can remain broad while heterogeneous regions naturally grow deeper levels.
 
-### Agents do not receive the primary database by default
+### Single policy layer and read-only workbench wrappers
 
-Each Card belongs to an agent workspace and separates shared from private text. By default, an agent receives viewer-filtered context or a bounded read-only retrieval interface—not the primary database. The nightly Curator also runs only inside a filtered workbench copy: invisible Cards are absent, and private fields on visible foreign Cards are blank. Search, recent context, tree snapshots, and Curator exports share the same storage-level visibility rule.
+Each Card belongs to an explicitly configured room and separates shared from private text. All room and share rules live in one policy layer (`src/policy.py`), applied consistently across keyword/semantic retrieval, conversation history, trajectory traversal, recent context, tree snapshots, read-only MCP tools, and the 3-line read-only workbench `./recall` wrapper against the canonical database.
 
 ## Engineering highlights
 
-- **Durable multi-source memory.** Source adapters normalize logs from different runtimes into immutable conversation trees and ordered turns. A rolling generation pipeline turns them into narrative event Cards with time, provenance, tags, and viewer-scoped shared/private content. Cards are then organized into natural event lines, so recall can expand one topic into its complete development over time.
-- **Dual-axis retrieval.** Full-text search and chronological context form one axis; a hierarchical event graph built from embeddings, entity co-occurrence, and recursive Leiden community detection forms the other. An agent can search horizontally by keyword or time, or drill from a top-level community into one event line and walk its Card timeline.
+- **Durable multi-source memory.** Source adapters normalize logs from different runtimes into immutable conversation trees and ordered turns. A rolling generation pipeline turns them into narrative event Cards with time, provenance, tags, and viewer-scoped shared/private content. Cards are then linked via `card_nodes` and organized into natural event lines, so recall can expand one topic into its complete development over time.
+- **Dual-axis retrieval.** Full-text search and chronological context form one axis; a hierarchical event graph built from embeddings, entity co-occurrence, and recursive Leiden community detection forms the other. An agent can search horizontally by keyword, semantics, or time, or drill from a top-level community and conversation trajectory down to raw nodes.
 - **Fault-tolerant LLM pipelines.** Model output is staged and structurally validated before atomically replacing existing memory. Every physical attempt is audited independently, and malformed or empty responses preserve the last valid result.
-- **Decoupled, testable architecture.** Seven modules exchange data through a versioned SQLite contract. Background processing is source-independent, visibility filtering is centralized in storage, MCP exposes only bounded read-only operations, and **147 automated tests** protect key behavior.
+- **Decoupled, testable architecture.** Seven modules exchange data through a versioned SQLite contract. Background processing is source-independent, visibility filtering is centralized in `src/policy.py`, MCP exposes only thin read-only operations, and automated unit and contract tests protect key behavior.
 
 ## Modules and tests
 
@@ -83,7 +83,6 @@ They explain how the system arrived here; they are not specifications for curren
 - [SQLite schema](schema.md) — persisted structure and migrations
 - [Source adapter boundary](docs/source-adapter-boundary.md) — source facts versus Neroli policy
 - [Conversation-tree contract](docs/conversation-tree-adapter-contract.md) — canonical nodes, parents, and observations
-- [Normalized adapter contract](docs/normalized-adapter-contract.md) — compatibility contract for linear sources
 - [Operations index](skills/ops/SKILL.md) — module-owned runbooks
 
 ## Running it

@@ -10,7 +10,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from config import DEFAULT_ROOM, MEMORY, ROOMS, ROOM_SLUGS, load_settings, room_for_source_file
+import config
+from config import MEMORY, load_settings
 from memory_types import ConversationNode, ConversationTreeBatch, Message
 
 VENDOR = Path(__file__).resolve().parents[1] / "vendor"
@@ -96,9 +97,6 @@ def ingest_turns(conn: sqlite3.Connection, messages: list[Message]) -> list[str]
             continue  # 没有去重键的消息不入库（理论上不会发生）
         source = getattr(message, "source", "opus-legacy") or "opus-legacy"
         native_message_id = getattr(message, "native_message_id", "") or ""
-        if native_message_id:
-            _upsert_source_session(conn, message, source)
-            _assert_immutable_native_message(conn, message, source)
         conn.execute(
             """
             INSERT INTO messages
@@ -566,71 +564,6 @@ def _rebuild_tree_branch_turns(conn: sqlite3.Connection, session_id: str) -> Non
         )
 
 
-def _upsert_source_session(
-    conn: sqlite3.Connection, message: Message, source: str
-) -> None:
-    if not message.native_session_id or not message.source_route or not message.room:
-        raise ValueError(
-            "canonical adapter messages require native_session_id, source_route, and resolved room"
-        )
-    conn.execute(
-        """
-        INSERT INTO source_sessions
-        (session_id, source, native_session_id, native_parent_session_id,
-         parent_session_id, source_route, room)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(session_id) DO UPDATE SET
-          native_parent_session_id = excluded.native_parent_session_id,
-          parent_session_id = excluded.parent_session_id,
-          source_route = excluded.source_route,
-          room = excluded.room,
-          updated_at = CURRENT_TIMESTAMP
-        """,
-        (
-            message.session_id,
-            source,
-            message.native_session_id,
-            message.native_parent_session_id or None,
-            message.parent_session_id or None,
-            message.source_route,
-            message.room,
-        ),
-    )
-
-
-def _assert_immutable_native_message(
-    conn: sqlite3.Connection, message: Message, source: str
-) -> None:
-    existing = conn.execute(
-        """
-        SELECT role, text, timestamp, parent_uuid, source,
-               native_message_id, native_parent_message_id
-        FROM messages WHERE source_uuid = ?
-        """,
-        (message.source_uuid,),
-    ).fetchone()
-    if existing is None:
-        return
-    expected = {
-        "role": message.role,
-        "text": message.text,
-        "timestamp": message.timestamp or None,
-        "parent_uuid": message.parent_uuid,
-        "source": source,
-        "native_message_id": message.native_message_id,
-        "native_parent_message_id": message.native_parent_message_id or None,
-    }
-    conflicts = [
-        key for key, value in expected.items()
-        if existing[key] != value
-    ]
-    if conflicts:
-        raise ValueError(
-            f"immutable native message conflict for {message.native_message_id!r}: "
-            + ", ".join(conflicts)
-        )
-
-
 def refresh_session_forks(conn: sqlite3.Connection, *, min_shared_turns: int | None = None) -> int:
     """Infer Claude transcript forks from source_uuid overlap across sessions.
 
@@ -790,7 +723,9 @@ def get_session_fork(conn: sqlite3.Connection, session_id: str) -> sqlite3.Row |
     ).fetchone()
 
 
-def reconcile_deleted_files(conn: sqlite3.Connection, project_dirs: tuple[Path, ...]) -> int:
+def reconcile_deleted_files(
+    conn: sqlite3.Connection, project_dirs: tuple[Path, ...] | list[Path]
+) -> int:
     """Delete turns whose source JSONL file no longer exists on disk.
 
     Only checks files under project_dirs (room JSONL); export and other
@@ -813,9 +748,6 @@ def reconcile_deleted_files(conn: sqlite3.Connection, project_dirs: tuple[Path, 
     conn.execute(
         "DELETE FROM messages WHERE source_uuid NOT IN (SELECT source_uuid FROM turns)"
     )
-    conn.execute(
-        "DELETE FROM source_sessions WHERE session_id NOT IN (SELECT session_id FROM turns)"
-    )
     conn.commit()
     return removed
 
@@ -824,31 +756,31 @@ def get_session_ids(conn: sqlite3.Connection) -> list[str]:
     return [row["session_id"] for row in conn.execute("SELECT DISTINCT session_id FROM turns ORDER BY session_id").fetchall()]
 
 
-def room_for_session(conn: sqlite3.Connection, session_id: str) -> str | None:
-    """先读 adapter 的显式本机 policy 结果，再从 legacy source_file 推断房间。
+def room_for_session(
+    conn: sqlite3.Connection,
+    session_id: str,
+    *,
+    cfg: config.Config | None = None,
+) -> str | None:
+    """Resolve room from tree branch ownership or source file path under configured sources.
 
-    一个 session 的 turns 可能散落在同一房间的多个文件（fork/撤回会拆分），但都在同一
-    房间下，所以按 turn 数取多数的房间即可。全落在房间外（导出等）时返回 None。
+    Returns None when a session falls outside configured source paths (e.g.
+    exports or fixtures). Never falls back to a default room.
     """
+    active_cfg = cfg or config.load()
     tree_room = conn.execute(
         "SELECT room FROM conversation_card_branches WHERE session_id = ?",
         (session_id,),
     ).fetchone()
-    if tree_room and tree_room["room"] in ROOMS:
+    if tree_room and active_cfg.room(tree_room["room"]) is not None:
         return tree_room["room"]
-    routed = conn.execute(
-        "SELECT room FROM source_sessions WHERE session_id = ?",
-        (session_id,),
-    ).fetchone()
-    if routed and routed["room"] in ROOMS:
-        return routed["room"]
     rows = conn.execute(
         "SELECT source_file, COUNT(*) AS n FROM turns WHERE session_id = ? GROUP BY source_file",
         (session_id,),
     ).fetchall()
     tally: dict[str, int] = {}
     for r in rows:
-        room = room_for_source_file(r["source_file"])
+        room = active_cfg.room_for_source_path(r["source_file"])
         if room:
             tally[room] = tally.get(room, 0) + r["n"]
     if not tally:
@@ -857,24 +789,13 @@ def room_for_session(conn: sqlite3.Connection, session_id: str) -> str | None:
 
 
 def source_for_session(conn: sqlite3.Connection, session_id: str) -> str:
-    """Return stable adapter provenance for Card policy and persistence.
-
-    Tree/v2 adapters register their namespace explicitly. The remaining live
-    compatibility path is an enrolled Claude Code project; unknown legacy
-    material stays `legacy` instead of borrowing message speaker/model labels.
-    """
+    """Return stable adapter provenance for Card policy and persistence."""
     tree = conn.execute(
         "SELECT source FROM conversation_card_branches WHERE session_id = ?",
         (session_id,),
     ).fetchone()
     if tree:
         return tree["source"]
-    routed = conn.execute(
-        "SELECT source FROM source_sessions WHERE session_id = ?",
-        (session_id,),
-    ).fetchone()
-    if routed:
-        return routed["source"]
     rows = conn.execute(
         "SELECT source_file FROM turns WHERE session_id = ? AND source_file IS NOT NULL",
         (session_id,),
@@ -921,27 +842,49 @@ def attach_card_nodes(
 ) -> None:
     """Record every tree message included in a Card's inclusive turn range.
 
-    This is Card membership, not global node ownership: rolling boundaries and
-    fork context intentionally allow the same canonical node in multiple Cards.
+    Resolves both canonical ``node_id = source_uuid`` (tree inputs) and
+    ``(room, native_node_id) = (card.room, source_uuid)`` (Phase 1 transitional
+    turns inputs). Enforces the write-card invariant by raising ``ValueError``
+    whenever an explicit round range resolves zero ``conversation_nodes`` rows.
     """
     if start_round is None:
         return
     hi = end_round if end_round is not None else start_round
     rows = conn.execute(
         """
-        SELECT t.source_uuid AS node_id
+        SELECT DISTINCT
+               t.round,
+               t.message_seq,
+               t.line_no,
+               COALESCE(nd.node_id, nr.node_id) AS node_id
         FROM turns t
-        JOIN conversation_nodes n ON n.node_id = t.source_uuid
+        JOIN cards c ON c.card_id = ?
+        LEFT JOIN conversation_nodes nd ON nd.node_id = t.source_uuid
+        LEFT JOIN conversation_nodes nr
+          ON nr.room = c.room AND nr.native_node_id = t.source_uuid
         WHERE t.session_id = ?
           AND t.round BETWEEN ? AND ?
         ORDER BY t.round, t.message_seq, t.line_no
         """,
-        (session_id, start_round, hi),
+        (card_id, session_id, start_round, hi),
     ).fetchall()
-    for position, row in enumerate(rows, start=1):
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        nid = row["node_id"]
+        if nid and nid not in seen:
+            seen.add(nid)
+            resolved.append(nid)
+    if not resolved:
+        raise ValueError(
+            f"write-card invariant violated: card {card_id!r} "
+            f"(session={session_id!r}, rounds={start_round}..{hi}) "
+            "resolved 0 conversation_nodes"
+        )
+    for position, node_id in enumerate(resolved, start=1):
         conn.execute(
             "INSERT OR IGNORE INTO card_nodes (card_id, node_id, position) VALUES (?, ?, ?)",
-            (card_id, row["node_id"], position),
+            (card_id, node_id, position),
         )
 
 
@@ -1007,23 +950,6 @@ def _jieba_query_exprs(text: str) -> tuple[list[str], list[str]]:
     return exprs, flat
 
 
-def _has_share_expr(alias: str = "c") -> str:
-    return f"NULLIF(TRIM(COALESCE({alias}.share, '')), '') IS NOT NULL"
-
-
-def card_visible_clause(viewer: str | None, alias: str = "c") -> tuple[str, list[str]]:
-    """卡可见性谓词（room viewer 隐私模型）：本房卡全可见，他房卡仅在有 share 时可见。
-
-    存储层的公共谓词——retrieval / context / treesnap / 工作台导出共用同一条规则，
-    隐私规则今后只改这一处。返回 (SQL 片段, 参数列表)，viewer=None 表示不过滤。
-    alias 是 cards 表在查询里的别名（或表名，如内联查询用 "cards"）。
-    """
-    room = ROOM_SLUGS.get(viewer, viewer) if viewer else None
-    if room is None:
-        return "1=1", []
-    return f"({alias}.room = ? OR {_has_share_expr(alias)})", [room]
-
-
 def insert_card(
     conn: sqlite3.Connection,
     card: dict,
@@ -1031,6 +957,11 @@ def insert_card(
     label: str = "",
     source_file: str = "",
 ) -> None:
+    room = str(card.get("room") or "").strip()
+    if not room:
+        raise ValueError(
+            f"insert_card requires explicit non-empty 'room' for card {card.get('card_id')!r}"
+        )
     conn.execute(
         """
         INSERT OR REPLACE INTO cards
@@ -1046,7 +977,7 @@ def insert_card(
             card.get("share", ""),
             card.get("private", ""),
             card.get("timestamp"),
-            card.get("room", DEFAULT_ROOM),
+            room,
             card.get("model"),
             card.get("source", "legacy"),
         ),

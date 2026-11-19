@@ -9,13 +9,13 @@
 """
 from __future__ import annotations
 
-import functools
 import re
 import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from config import DEFAULT_ROOM, MEMORY, agent_name, fill_username, load_settings, user_name
+import config
+from config import MEMORY, Config, agent_name, default_persona_path, fill_username, load_settings, user_name
 from db import (
     attach_card_nodes,
     delete_card,
@@ -32,7 +32,6 @@ from memory_types import Message
 from model import ModelRunner, model_attempts
 
 PROMPTS_DIR = MEMORY / "prompts"
-AGENT_PERSONA_PATTERN = "agent-persona-{room}.md"
 PROMPT_FILE = PROMPTS_DIR / "gen-cards-prompt.md"
 
 CARD_RE = re.compile(r"turns?\s*[:：]\s*R?([0-9]+)\s*[-–]?\s*R?([0-9]*)", re.I)
@@ -55,7 +54,6 @@ def _settings_card_gen() -> dict:
     return load_settings().get("card_gen", {})
 
 
-@functools.lru_cache(maxsize=1)
 def _prompt_template() -> str:
     if not PROMPT_FILE.exists():
         return ""
@@ -64,14 +62,20 @@ def _prompt_template() -> str:
     return block.group(1).strip() if block else ""
 
 
-@functools.lru_cache(maxsize=None)
-def _agent_persona(room: str) -> str:
-    path = PROMPTS_DIR / AGENT_PERSONA_PATTERN.format(room=room)
-    if not path.exists() and room != DEFAULT_ROOM:
-        path = PROMPTS_DIR / AGENT_PERSONA_PATTERN.format(room=DEFAULT_ROOM)
-    if path.exists():
-        return path.read_text(encoding="utf-8").strip()
-    return ""
+def _agent_persona(room: str, *, cfg: Config | None = None) -> str:
+    room = (room or "").strip()
+    if not room:
+        raise ValueError("room is required to load persona for card generation")
+    active_cfg = cfg or config.load()
+    room_cfg = active_cfg.room(room)
+    path = (
+        room_cfg.persona
+        if room_cfg is not None
+        else default_persona_path(room, base_dir=active_cfg.base_dir)
+    )
+    if not path.is_file():
+        raise FileNotFoundError(f"missing persona file for room {room!r}: {path}")
+    return path.read_text(encoding="utf-8").strip()
 
 
 def _render_window(messages: list[Message], lo: int, hi: int, turn_cap: int = 1600) -> str:
@@ -148,13 +152,19 @@ def _cards_to_summary(cards: list[dict]) -> str:
     return "\n\n".join(chunk for chunk in chunks if chunk) or "（无）"
 
 
-def _fill_prompt(existing: str, conversation: str, room: str) -> str:
+def _fill_prompt(
+    existing: str, conversation: str, room: str, *, cfg: Config | None = None
+) -> str:
     # {username} 只在模板层替换，先于注入——对话正文/persona 里的字面文本不受波及。
-    return (fill_username(_prompt_template())
-            .replace("{agent-persona}", _agent_persona(room))
-            .replace("{agent_persona}", _agent_persona(room))
-            .replace("{existing_summary}", existing or "（无）")
-            .replace("{conversation}", conversation))
+    template = fill_username(_prompt_template())
+    if "{agent-persona}" in template or "{agent_persona}" in template:
+        persona = _agent_persona(room, cfg=cfg)
+        template = template.replace("{agent-persona}", persona).replace(
+            "{agent_persona}", persona
+        )
+    return template.replace("{existing_summary}", existing or "（无）").replace(
+        "{conversation}", conversation
+    )
 
 
 def generate(
@@ -163,8 +173,10 @@ def generate(
     init_rounds: int | None = None,
     grow: int | None = None,
     prior_summary: str = "",
-    room: str = DEFAULT_ROOM,
+    room: str = "",
     call_observer: ModelCallObserver | None = None,
+    *,
+    cfg: Config | None = None,
 ) -> list[dict]:
     s = _settings_card_gen()
     if init_rounds is None:
@@ -179,7 +191,7 @@ def generate(
     n = len(rounds)
 
     def call(existing: str, conversation: str) -> list[dict]:
-        prompt = _fill_prompt(existing, conversation, room)
+        prompt = _fill_prompt(existing, conversation, room, cfg=cfg)
         raw = ""
         cards: list[dict] = []
         error: Exception | None = None
@@ -228,9 +240,13 @@ def process_session_cards(
     run_id: str,
     session_id: str,
     model: ModelRunner,
-    room: str = DEFAULT_ROOM,
+    room: str,
+    *,
+    cfg: Config | None = None,
 ) -> list[dict]:
-    return _rewrite_session_tail(conn, run_id, session_id, model, room, allow_noop=False)
+    return _rewrite_session_tail(
+        conn, run_id, session_id, model, room, allow_noop=False, cfg=cfg
+    )
 
 
 def update_session_cards(
@@ -238,10 +254,14 @@ def update_session_cards(
     run_id: str,
     session_id: str,
     model: ModelRunner,
-    room: str = DEFAULT_ROOM,
+    room: str,
+    *,
+    cfg: Config | None = None,
 ) -> list[dict]:
     """增量更新：重写最后一张卡，保留已冻结的卡。"""
-    return _rewrite_session_tail(conn, run_id, session_id, model, room, allow_noop=True)
+    return _rewrite_session_tail(
+        conn, run_id, session_id, model, room, allow_noop=True, cfg=cfg
+    )
 
 
 def _rewrite_session_tail(
@@ -252,7 +272,10 @@ def _rewrite_session_tail(
     room: str,
     *,
     allow_noop: bool,
+    cfg: Config | None = None,
 ) -> list[dict]:
+    if not room or not room.strip():
+        raise ValueError(f"room is required for session {session_id!r}")
     own_cards = get_session_cards(conn, session_id)
     effective_cards = _effective_existing_cards(conn, session_id, own_cards)
     all_messages = load_turns_from_round(conn, session_id, 1)
@@ -318,7 +341,7 @@ def _rewrite_session_tail(
 
     new_cards = generate(
         messages, model, prior_summary=prior_summary, room=room,
-        call_observer=audit_call,
+        call_observer=audit_call, cfg=cfg,
     )
 
     if plan.owned_tail_card_id is not None:

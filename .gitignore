@@ -1,9 +1,11 @@
 # ── personal deployment data — never committed; the *.example.* files are the templates ──
 .env
+.env.*
 !.env.example
 config/settings.json
 config/rooms.json
-prompts/agent-persona-*.md
+prompts/personas/*.md
+!prompts/personas/*.example.md
 prompts/gen-cards-prompt.md
 prompts/archive/
 docs/design-leiden.html
@@ -11,17 +13,18 @@ docs/archive/
 docs/proposal-*.md
 skills/design/
 scripts/archive/
+*.local.md
 GIT-MAINTENANCE.local.md
 OPS-JOURNAL.local.md
 bin/alert-local.sh
 
 # ── runtime output ──
-data/
-logs/
-reports/
+/data/
+/logs/
+/reports/
 
 # ── local convenience; rebuild with: pip install -r requirements.txt ──
-vendor/
+/vendor/
 
 # ── noise ──
 __pycache__/

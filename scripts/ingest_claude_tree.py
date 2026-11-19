@@ -10,10 +10,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+import config  # noqa: E402
 import db  # noqa: E402
 import loaders  # noqa: E402
 from claude_code_adapter import export_claude_code_tree  # noqa: E402
-from config import PROJECT_DIRS, ROOMS  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -48,13 +48,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.project_cards and repair_requested:
         parser.error("history repair is only valid for history-only ingest")
 
+    cfg = config.load()
     batches = []
     report: dict[str, object] = {"rooms": {}, "project_cards": args.project_cards}
-    for room, project_dir in zip(ROOMS, PROJECT_DIRS):
+    for src in cfg.sources(adapter="claude-code"):
+        if src.path is None or len(src.rooms) != 1:
+            continue
+        room, project_dir = src.rooms[0], src.path
         paths = sorted(project_dir.glob("*.jsonl"), key=str)
         envelope = export_claude_code_tree(paths, room=room)
         batch = loaders.load_conversation_tree(
-            envelope, Path(f"claude-code-{room}-tree.json")
+            envelope, Path(f"claude-code-{room}-tree.json"), cfg=cfg
         )
         batches.append(batch)
         report["rooms"][room] = {

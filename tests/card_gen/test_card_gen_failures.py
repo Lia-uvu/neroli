@@ -12,19 +12,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+import config  # noqa: E402
 import db  # noqa: E402
 from gen_cards import process_session_cards, update_session_cards  # noqa: E402
 from memory_types import Message  # noqa: E402
 from pipeline import auto_generate_cards, check_card_gen_threshold  # noqa: E402
 
 
-def _messages(session_id: str, lo: int, hi: int) -> list[Message]:
+def _messages(session_id: str, lo: int, hi: int, source_file: str = "") -> list[Message]:
     ts = datetime.now(timezone.utc).isoformat()
     return [
         Message(
             role="user", speaker="user", text=f"round {i}", timestamp=ts,
             session_id=session_id, seq=i, round=i, label=str(i),
-            source_uuid=f"{session_id}-{i}", message_seq=1, line_no=i,
+            source_uuid=f"{session_id}-{i}", source_file=source_file,
+            message_seq=1, line_no=i,
         )
         for i in range(lo, hi + 1)
     ]
@@ -58,8 +60,30 @@ class CardGenFailureSafetyTest(unittest.TestCase):
     def _run_id(self, model):
         return db.create_pipeline_run(self.conn, model.name, None, [])
 
+    def _ingest_with_nodes(self, msgs: list[Message], *, room: str = "den") -> None:
+        db.ingest_turns(self.conn, msgs)
+        for msg in msgs:
+            self.conn.execute(
+                """
+                INSERT OR IGNORE INTO conversation_nodes
+                (node_id, source, room, native_node_id, parent_node_id,
+                 occurred_at, kind, source_type, role, text, message_json)
+                VALUES (?, 'claude-code', ?, ?, ?, ?, 'message', 'message', ?, ?, '{}')
+                """,
+                (
+                    msg.source_uuid,
+                    room,
+                    msg.source_uuid,
+                    msg.parent_uuid or None,
+                    msg.timestamp,
+                    msg.role,
+                    msg.text,
+                ),
+            )
+        self.conn.commit()
+
     def test_unparseable_update_preserves_old_tail_and_audits_raw(self):
-        db.ingest_turns(self.conn, _messages(self.sid, 1, 3))
+        self._ingest_with_nodes(_messages(self.sid, 1, 3))
         good = FakeModel([
             "turns:1-3\nheadline:old tail\nshare:kept fact\nprivate:\ntags:test"
         ])
@@ -68,7 +92,7 @@ class CardGenFailureSafetyTest(unittest.TestCase):
             "SELECT card_id, headline FROM cards ORDER BY card_id"
         )]
 
-        db.ingest_turns(self.conn, _messages(self.sid, 4, 4))
+        self._ingest_with_nodes(_messages(self.sid, 4, 4))
         bad_raw = "completed, but not in the required card format"
         bad = FakeModel([bad_raw])
         with self.assertRaisesRegex(RuntimeError, "no parseable cards"):
@@ -118,21 +142,41 @@ class CardGenFailureSafetyTest(unittest.TestCase):
         self.assertIn("third window failed", rows[2]["raw_output"])
 
     def test_auto_cards_propagates_session_failures(self):
-        db.ingest_turns(self.conn, _messages(self.sid, 1, 5))
-        self.conn.execute(
-            """
-            INSERT INTO source_sessions
-            (session_id, source, native_session_id, source_route, room)
-            VALUES (?, 'claude-code', ?, 'den', 'den')
-            """,
-            (self.sid, self.sid),
+        root = Path(self.tmp.name)
+        proj = root / ".claude" / "projects" / "den"
+        proj.mkdir(parents=True)
+        persona = root / "den.md"
+        persona.write_text("den persona\n", encoding="utf-8")
+        cfg = config.from_dicts(
+            {
+                "rooms": [{"name": "den", "persona": str(persona)}],
+                "sources": [
+                    {
+                        "adapter": "claude-code",
+                        "room": "den",
+                        "path": str(proj),
+                        "watch": False,
+                        "cards": True,
+                    }
+                ],
+            },
+            settings_data={
+                "card_gen": {
+                    "min_new_turns": 3,
+                    "min_interval_minutes": 60,
+                    "min_first_session_turns": 3,
+                }
+            },
+            base_dir=root,
         )
-        self.conn.commit()
+        self._ingest_with_nodes(
+            _messages(self.sid, 1, 5, source_file=str(proj / "session.jsonl")),
+        )
         model = FakeModel([RuntimeError("provider failed after accepting request")])
 
         with redirect_stdout(StringIO()), \
                 self.assertRaisesRegex(RuntimeError, "failed for 1/1 sessions"):
-            auto_generate_cards(self.conn, self._run_id(model), model)
+            auto_generate_cards(self.conn, self._run_id(model), model, cfg=cfg)
 
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM cards").fetchone()[0], 0)
         self.assertEqual(

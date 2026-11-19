@@ -4,7 +4,8 @@ from __future__ import annotations
 import datetime as dt
 import sqlite3
 
-from config import DEFAULT_ROOM, ROOMS, load_settings
+import config
+from config import Config, load_settings
 from context import rebuild_context
 from db import get_session_cards, room_for_session, source_for_session
 from gen_cards import process_session_cards, update_session_cards
@@ -17,12 +18,19 @@ def process_session(
     session_id: str,
     model: ModelRunner,
     room: str | None = None,
+    *,
+    cfg: Config | None = None,
 ) -> bool:
     existing = get_session_cards(conn, session_id)
     if existing:
         return False
-    resolved = room or room_for_session(conn, session_id) or DEFAULT_ROOM
-    process_session_cards(conn, run_id, session_id, model, room=resolved)
+    active_cfg = cfg or config.load()
+    resolved = room or room_for_session(conn, session_id, cfg=active_cfg)
+    if not resolved:
+        raise ValueError(
+            f"cannot resolve room for session {session_id!r}; refusing default-room fallback"
+        )
+    process_session_cards(conn, run_id, session_id, model, room=resolved, cfg=active_cfg)
     return True
 
 
@@ -66,30 +74,34 @@ def rebuild_index(conn: sqlite3.Connection) -> dict:
     return {"status": "rebuilt", "resolve": resolve_stats, **stats}
 
 
-def finalize_card_updates(conn: sqlite3.Connection, viewer: str | None = None) -> dict:
+def finalize_card_updates(
+    conn: sqlite3.Connection,
+    viewer: str | None = None,
+    *,
+    cfg: Config | None = None,
+) -> dict:
     """Refresh derived index and context after cards change."""
     index_stats = {"status": "skipped", "reason": "settings.index.rebuild_after_cards=false"}
     if load_settings().get("index", {}).get("rebuild_after_cards", True):
         index_stats = rebuild_index(conn)
-    rebuild_context(conn, viewer=viewer)
+    rebuild_context(conn, viewer=viewer, cfg=cfg)
     return index_stats
 
 
-def reroom_cards(conn: sqlite3.Connection) -> dict:
+def reroom_cards(conn: sqlite3.Connection, *, cfg: Config | None = None) -> dict:
     """把每张卡的 room 校正为其 session 来源派生出的房间。
 
-    v2 adapter 以 source_sessions.room（本机 policy 结果）为权威；legacy 来源再按
-    source_file 所在的房间 project_dir 推断。历史上新 session 首次
-    出卡曾一律回退默认房间，导致其他房间内容被误标；这里按 session 重新派生并批量改正。
-    来源落在房间外（导出等）无法派生的卡保持不动。返回改动统计。
+    以 conversation_card_branches.room 或 source_file 所在配置源路径为权威；
+    无法派生的卡保持不动。返回改动统计。
     """
+    active_cfg = cfg or config.load()
     session_ids = [r["session_id"] for r in conn.execute(
         "SELECT DISTINCT session_id FROM cards"
     ).fetchall()]
     changed = 0
     moves: dict[str, int] = {}
     for session_id in session_ids:
-        derived = room_for_session(conn, session_id)
+        derived = room_for_session(conn, session_id, cfg=active_cfg)
         if not derived:
             continue
         cur = conn.execute(
@@ -104,9 +116,16 @@ def reroom_cards(conn: sqlite3.Connection) -> dict:
     return {"cards_rerooted": changed, "by_target": moves}
 
 
-def _card_policy(source: str) -> dict:
+def _card_gen_settings(cfg: Config | None = None) -> dict:
+    # Only honor cfg.settings when caller explicitly passed a Config; otherwise allow
+    # tests to patch pipeline.load_settings without config.load() overriding it.
+    settings = cfg.settings if cfg is not None and cfg.settings else load_settings()
+    return settings.get("card_gen", {})
+
+
+def _card_policy(source: str, cfg: Config | None = None) -> dict:
     """Merge global Card Gen defaults with one source's local policy."""
-    base = dict(load_settings().get("card_gen", {}))
+    base = dict(_card_gen_settings(cfg))
     policies = base.pop("source_policies", {})
     override = policies.get(source, {}) if isinstance(policies, dict) else {}
     if isinstance(override, dict):
@@ -154,10 +173,13 @@ def _last_model_call_time(
 
 
 def check_card_gen_threshold(
-    conn: sqlite3.Connection, source: str | None = None
+    conn: sqlite3.Connection,
+    source: str | None = None,
+    *,
+    cfg: Config | None = None,
 ) -> tuple[bool, str]:
     """Check new-round and cooldown gates globally or for one adapter source."""
-    s = _card_policy(source) if source else load_settings().get("card_gen", {})
+    s = _card_policy(source, cfg) if source else _card_gen_settings(cfg)
     if source and not s.get("enabled", True):
         return False, f"source {source} disabled"
     min_rounds = s.get("min_new_turns", 5)
@@ -203,7 +225,7 @@ def check_card_gen_threshold(
             if source_for_session(conn, row["session_id"]) == source
         })
 
-    details = _sessions_needing_update_details(conn)
+    details = _sessions_needing_update_details(conn, cfg=cfg)
     if source:
         details = [d for d in details if d["source"] == source]
     uncovered_count = sum(d["uncovered_rounds"] for d in details)
@@ -224,9 +246,12 @@ def check_card_gen_threshold(
     return False, f"only {new_count} new rounds (need {min_rounds})"
 
 
-def _sessions_needing_update_details(conn: sqlite3.Connection) -> list[dict]:
+def _sessions_needing_update_details(
+    conn: sqlite3.Connection, *, cfg: Config | None = None
+) -> list[dict]:
     """找出有未覆盖新 turns 的候选 session 及其未覆盖轮数与最后活跃时间。"""
-    s = load_settings().get("card_gen", {})
+    active_cfg = cfg or config.load()
+    s = _card_gen_settings(cfg)
     min_first_session_turns = s.get("min_first_session_turns", 3)
     policies = s.get("source_policies", {})
     policy_minima = [
@@ -331,7 +356,7 @@ def _sessions_needing_update_details(conn: sqlite3.Connection) -> list[dict]:
     ranked_results: list[dict] = []
     for r in rows:
         source = source_for_session(conn, r["session_id"])
-        policy = _card_policy(source)
+        policy = _card_policy(source, cfg)
         if not policy.get("enabled", True):
             continue
         if (r["card_count"] == 0
@@ -342,9 +367,13 @@ def _sessions_needing_update_details(conn: sqlite3.Connection) -> list[dict]:
                     (r["session_id"], pattern),
                 ).fetchone() for pattern in exempt_globs)):
             continue
-        room = room_for_session(conn, r["session_id"]) or (
-            r["card_room"] if r["card_room"] in ROOMS else DEFAULT_ROOM
+        room = room_for_session(conn, r["session_id"], cfg=active_cfg) or (
+            r["card_room"] if r["card_room"] and active_cfg.room(r["card_room"]) is not None else None
         )
+        if not room:
+            raise ValueError(
+                f"cannot resolve room for session {r['session_id']!r}; refusing default-room fallback"
+            )
         baseline_round = r["last_card_end"] or r["fork_round"] or 0
         if baseline_round == 0:
             uncovered_rounds = int(r["effective_round_count"] or 0)
@@ -397,7 +426,7 @@ def _sessions_needing_update_details(conn: sqlite3.Connection) -> list[dict]:
         """
     ).fetchall()
     for row in tree_rows:
-        policy = _card_policy(row["source"])
+        policy = _card_policy(row["source"], cfg)
         if not policy.get("enabled", True):
             continue
         if (
@@ -421,11 +450,13 @@ def _sessions_needing_update_details(conn: sqlite3.Connection) -> list[dict]:
     return ranked_results
 
 
-def sessions_needing_update(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+def sessions_needing_update(
+    conn: sqlite3.Connection, *, cfg: Config | None = None
+) -> list[tuple[str, str]]:
     """找出有新 turns 超过最后一张卡的 session。按最近活跃排序，返回 [(session_id, room), ...]"""
     return [
         (item["session_id"], item["room"])
-        for item in _sessions_needing_update_details(conn)
+        for item in _sessions_needing_update_details(conn, cfg=cfg)
     ]
 
 
@@ -433,16 +464,19 @@ def auto_generate_cards(
     conn: sqlite3.Connection,
     run_id: str,
     model: ModelRunner,
+    *,
+    cfg: Config | None = None,
 ) -> int:
     """双阈值触发：检查条件 → 找需要更新的 session → 增量出卡 → 刷 last-24。返回处理的 session 数。"""
-    s = load_settings().get("card_gen", {})
+    active_cfg = cfg or config.load()
+    s = _card_gen_settings(cfg)
     max_per_trigger = s.get("max_sessions_per_trigger", 3)
 
-    targets = sessions_needing_update(conn)
+    targets = sessions_needing_update(conn, cfg=active_cfg)
     if not targets:
         return 0
 
-    ok, _reason = check_card_gen_threshold(conn)
+    ok, _reason = check_card_gen_threshold(conn, cfg=active_cfg)
     if not ok:
         return 0
 
@@ -452,7 +486,7 @@ def auto_generate_cards(
     failures: list[tuple[str, Exception]] = []
     for session_id, room in targets:
         try:
-            update_session_cards(conn, run_id, session_id, model, room=room)
+            update_session_cards(conn, run_id, session_id, model, room=room, cfg=active_cfg)
             count += 1
         except Exception as exc:
             conn.rollback()
@@ -460,7 +494,7 @@ def auto_generate_cards(
             print(f"  auto-cards FAILED {session_id}: {exc}")
 
     if count:
-        finalize_card_updates(conn)
+        finalize_card_updates(conn, cfg=active_cfg)
 
     if failures:
         raise RuntimeError(

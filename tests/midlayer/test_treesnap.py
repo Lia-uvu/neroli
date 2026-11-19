@@ -18,7 +18,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 import db  # noqa: E402
+import policy  # noqa: E402
 import treesnap  # noqa: E402
+from policy import Field, View, parse_view  # noqa: E402
 
 
 def _tmp_conn():
@@ -144,16 +146,15 @@ class SnapshotPruneTest(unittest.TestCase):
 
 class VisibleClauseTest(unittest.TestCase):
     def test_literal_parity(self):
-        # 与历史内联谓词逐字等价（回归护栏）。
         self.assertEqual(
-            db.card_visible_clause("room", "c"),
+            policy.where(parse_view("room"), Field.CARD_ROW, "c"),
             ("(c.room = ? OR NULLIF(TRIM(COALESCE(c.share, '')), '') IS NOT NULL)", ["room"]),
         )
         self.assertEqual(
-            db.card_visible_clause("other-room", "cards"),
+            policy.where(parse_view("other-room"), Field.CARD_ROW, "cards"),
             ("(cards.room = ? OR NULLIF(TRIM(COALESCE(cards.share, '')), '') IS NOT NULL)", ["other-room"]),
         )
-        self.assertEqual(db.card_visible_clause(None, "c"), ("1=1", []))
+        self.assertEqual(policy.where(View.ALL, Field.CARD_ROW, "c"), ("1=1", []))
 
     def test_functional_filter(self):
         conn, path = _tmp_conn()
@@ -170,7 +171,7 @@ class VisibleClauseTest(unittest.TestCase):
                     (cid, share, room),
                 )
             conn.commit()
-            clause, params = db.card_visible_clause("room", "c")
+            clause, params = policy.where(parse_view("room"), Field.CARD_ROW, "c")
             visible = {
                 r["card_id"] for r in conn.execute(
                     f"SELECT card_id FROM cards c WHERE {clause}", params

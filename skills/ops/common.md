@@ -7,18 +7,19 @@
 
 | Label | 时间 | 干什么 |
 |------|------|------|
-| `local.recall-watch-ingest` | 实时（KeepAlive） | fswatch Claude Code JSONL → legacy Card turns + canonical tree/history；不调用模型 |
-| `local.recall-watch-cards` | 白天实时（KeepAlive） | 轮询 DB `turns` 水位 → `--auto-cards`；所有 ingest 来源共用 |
+| `local.recall-watch-ingest` | 按需 / `watch=true` 时常驻 | 无 `watch:true` 的 Claude Code 源时 `watch.sh` 退出码 0 正常待命（plist 配 `KeepAlive.SuccessfulExit=false`）；启用 `watch=true` 时实时 fswatch 入库 |
+| `local.recall-watch-cards` | 白天实时（KeepAlive） | 轮询 DB `turns` 水位 → `cli.py --auto-cards`；所有 ingest 来源共用 |
 | `local.recall-nightly` | 04:00 | 索引 + cards-last-24 + 可选 last24 summary + curator；`nightly.generate_missing_cards=true` 时才补漏出卡 |
 | `local.recall-backup` | 定时 | `bin/backup-db.sh`：DB .backup → 配置的备份目录 |
 
 > v3 的 `local.recall-watch-process`（实时完整管线）已废弃，plist 归档于 `attic/recall-v3-watch-process/`。白天出卡由独立 DB card watcher 承担，nightly 只做冷 session 补漏及夜间派生层。
 > 本文示例用 `local.recall-*` 是历史标签；新装部署由 `bin/make-launchd.sh` 生成，默认标签是 `com.neroli.*`——把下面命令里的标签换成你自己的。
+> 所有定时/常驻任务日志统一落在 `logs/{watch-ingest,watch-cards,nightly,backup}.log`；`bin/nightly.sh` 每晚开跑前对超过 2MB（`NEROLI_LOG_MAX_BYTES`）的日志以 copytruncate 轮转保留 1 份 `.1`。
 
 ```sh
 launchctl list | grep recall                                              # 状态
-tail -f data/watch.log data/card-watch.log                                 # 两个白天 watcher 日志
-tail -f data/nightly.log                                                   # nightly 日志
+tail -f logs/watch-ingest.log logs/watch-cards.log                        # 两个白天 watcher 日志
+tail -f logs/nightly.log                                                  # nightly 日志
 launchctl kickstart -k gui/$(id -u)/local.recall-watch-ingest              # 重启 ingest watcher
 launchctl kickstart -k gui/$(id -u)/local.recall-watch-cards               # 重启 DB card watcher
 
@@ -67,7 +68,7 @@ timeout 可达 900 秒，不能再用旧的 300 秒年龄阈值）；owner 已�
 | `watcher.ingest_debounce_seconds` | 5 | fswatch 全量 ingest 的去抖间隔 |
 | `watcher.auto_cards` | true | DB `turns` 水位变化时，白天 card watcher 是否调用 `--auto-cards` |
 | `watcher.card_poll_seconds` | 5 | card watcher 轮询 DB 水位的间隔 |
-| `ingest.tree_card_projection_sources` | 所有 tree source | 迁移开关；只可暂时排除仍由同一 journal 的 legacy loader 唯一出卡的来源 |
+| `rooms.json -> sources` | 显式白名单 | 每条 source 声明 `(adapter, room/rooms, watch, cards)`；是否投影 Card 与是否实时 watch 均在此处控制 |
 | `nightly.generate_missing_cards` | false | 夜间是否给无卡 session 补漏出卡（避免大额模型重跑） |
 
 ## 备份
@@ -242,27 +243,30 @@ neroli/
 │   ├── settings.json       # 可调参数
 │   └── schema.sql          # v15 建表 DDL（只用于新库）
 ├── prompts/
-│   ├── agent-persona-<room>.md
+│   ├── personas/
+│   │   ├── <room>.md
+│   │   └── main.example.md
 │   └── gen-cards-prompt.md
 ├── src/                    # 模块归属见 ARCHITECTURE.md「模块地图」
 ├── bin/
-│   ├── cli.py              # 外层 wrapper（加 src/ 到 sys.path）
-│   ├── watch.sh            # fswatch Claude Code → ingest
+│   ├── cli.py              # 外层 wrapper（支持子命令与兼容 flag；`cli.py config validate` 校验拓扑）
+│   ├── watch.sh            # 按 config sources --watch 监听启用目录；空清单退出 0 待命
 │   ├── watch-cards.sh      # 轮询 DB turns 水位 → 白天 Card Gen
 │   ├── nightly.sh          # 凌晨 4 点：index + cards + last24 summary + curator
-│   └── backup-db.sh        # DB 在线备份
+│   └── backup-db.sh        # DB 在线备份（rooms 经 cli.py config rooms --with-dir 获取）
 ├── skills/
 │   ├── install/            # 安装 Skill
 │   └── ops/                # 按模块拆的运维 Skill（本目录）
 │       └── SKILL.md        # 运维 Skill 入口 + 索引
+├── logs/                   # 定时与常驻任务日志（watch-ingest.log / watch-cards.log / nightly.log / backup.log）
 ├── data/
 │   ├── fragments.db        # 生产库（schema v15）
-│   ├── backups/ .emb_cache/ watch.log nightly.log
-├── migrations/             # 002…013（已有库的显式 schema 迁移）
+│   ├── .emb_cache/ card-watch-watermark ingest-state.json
+├── migrations/             # SQL 迁移（002…015）与 data/backfill_card_nodes.py
 ├── tests/                  # 按组件归属分组的公开回归测试
 ├── ARCHITECTURE.md         # 模块地图（总枢纽）
 └── schema.md               # 表结构速查
 ```
 
-recent cards 输出到 `config/rooms.json` 里每个房间的 `room_dir/cards-last-24.md`；
-配置的 summary agent 所写核实版短小结输出到 `room_dir/summary-last-24.md`。
+recent cards 输出到 `config/rooms.json` 里开启 `outputs.cards_last24` 的房间的 `<dir>/cards-last-24.md`；
+`summary-last-24.md` / `digest.md` / `constants.md` 严格按各房 `outputs` 开关写入 `<dir>/`。

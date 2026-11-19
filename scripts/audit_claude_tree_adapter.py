@@ -24,7 +24,7 @@ from claude_code_adapter import (  # noqa: E402
     _source_parent_overrides,
     export_claude_code_tree,
 )
-from config import PROJECT_DIRS, ROOMS  # noqa: E402
+import config  # noqa: E402
 
 
 def main() -> int:
@@ -32,10 +32,14 @@ def main() -> int:
     total_missing = total_tree_only = total_role_mismatch = total_text_mismatch = 0
     total_parent_mismatch = 0
     expected_nodes = expected_observations = 0
+    cfg = config.load()
     with tempfile.TemporaryDirectory(prefix="neroli-claude-tree-audit-") as tmp:
         conn = db.connect(Path(tmp) / "audit.db")
         before_revision = _turn_revision(conn)
-        for room, project_dir in zip(ROOMS, PROJECT_DIRS):
+        for src in cfg.sources(adapter="claude-code"):
+            if src.path is None or len(src.rooms) != 1:
+                continue
+            room, project_dir = src.rooms[0], src.path
             paths = sorted(project_dir.glob("*.jsonl"))
             envelope = export_claude_code_tree(paths, room=room)
             expected_parents, structural_counts = _expected_parent_overrides(paths)

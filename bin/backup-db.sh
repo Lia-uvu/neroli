@@ -4,11 +4,10 @@
 set -euo pipefail
 
 PIPELINE="$(cd "$(dirname "$0")/.." && pwd)"
-SETTINGS="$PIPELINE/config/settings.json"
-ROOMS="$PIPELINE/config/rooms.json"
+CLI="$PIPELINE/bin/cli.py"
 
-DEST=$(python3 -c "import json;print(json.load(open('$SETTINGS')).get('backup',{}).get('dir',''))")
-KEEP=$(python3 -c "import json;print(json.load(open('$SETTINGS')).get('backup',{}).get('keep',14))")
+DEST=$(python3 "$CLI" config setting backup.dir --default "")
+KEEP=$(python3 "$CLI" config setting backup.keep --default 14)
 if [[ -z "$DEST" ]]; then
   echo "settings.backup.dir 未配置，跳过备份" >&2
   exit 1
@@ -21,22 +20,16 @@ mkdir -p "$DB_DEST" "$KEPT_DEST"
 sqlite3 "$PIPELINE/data/fragments.db" ".backup '$DB_DEST/fragments-$STAMP.db'"
 gzip "$DB_DEST/fragments-$STAMP.db"
 
-# 各房间 kept.md（room_dir 来自 rooms.json）
+# 各房间 kept.md（仅读取 rooms.json 中配置了 dir 的房间）
 while IFS=$'\t' read -r name dir; do
+  [[ -z "$name" || -z "$dir" ]] && continue
   cp "$dir/kept.md" "$KEPT_DEST/kept-$name-$STAMP.md" 2>/dev/null || true
-done < <(python3 -c "
-import json
-for r in json.load(open('$ROOMS'))['rooms']:
-    print(f\"{r['name']}\t{r['room_dir']}\")
-")
+done < <(python3 "$CLI" config rooms --with-dir)
 
 # 滚动：各类只留最近 KEEP 份
 ls -t "$DB_DEST"/fragments-*.db.gz 2>/dev/null | tail -n +$((KEEP + 1)) | xargs rm -f 2>/dev/null || true
 while IFS=$'\t' read -r name dir; do
+  [[ -z "$name" ]] && continue
   ls -t "$KEPT_DEST"/kept-"$name"-*.md 2>/dev/null | tail -n +$((KEEP + 1)) | xargs rm -f 2>/dev/null || true
-done < <(python3 -c "
-import json
-for r in json.load(open('$ROOMS'))['rooms']:
-    print(f\"{r['name']}\t{r['room_dir']}\")
-")
+done < <(python3 "$CLI" config rooms --with-dir)
 echo "backup ok: fragments-$STAMP.db.gz"

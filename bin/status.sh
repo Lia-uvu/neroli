@@ -23,8 +23,15 @@ mtime_of() { stat -f %m "$1" 2>/dev/null || echo 0; }
 jobs="$(launchctl list 2>/dev/null | grep -E 'recall|neroli' || true)"
 ingest_line="$(echo "$jobs" | grep -E '(watch-ingest|neroli\.watch|neroli\.ingest)' | head -1 || true)"
 cards_line="$(echo "$jobs" | grep -E '(watch-cards|neroli\.cards)' | head -1 || true)"
+watched_sources="$(python3 "$PIPELINE/bin/cli.py" config sources --adapter claude-code --watch 2>/dev/null || true)"
 if [[ -n "$ingest_line" ]] && [[ "$(echo "$ingest_line" | awk '{print $1}')" != "-" ]]; then
   ok "ingest watcher 活着 (pid $(echo "$ingest_line" | awk '{print $1}'))"
+elif [[ -z "$watched_sources" ]]; then
+  if [[ -n "$ingest_line" ]]; then
+    ok "ingest watcher 待命中（无 watch=true 的 Claude Code 源，退出码 0 正常待命）"
+  else
+    warn "无 watch=true 的 Claude Code 源，且 ingest launchd job 未加载（按需运行 cli.py ingest）"
+  fi
 else
   bad "ingest watcher 没有活进程 — launchctl list | grep -E 'recall|neroli' 查看；重启见 skills/ops/common.md"
 fi
@@ -42,7 +49,7 @@ for kind in nightly backup; do
 done
 
 # --- nightly 上次真正跑完是什么时候 ---
-NIGHTLY_LOG="$PIPELINE/data/nightly.log"
+NIGHTLY_LOG="$PIPELINE/logs/nightly.log"
 if [[ -f "$NIGHTLY_LOG" ]]; then
   h=$(age_h "$(mtime_of "$NIGHTLY_LOG")")
   if (( h <= 28 )); then
@@ -53,10 +60,10 @@ if [[ -f "$NIGHTLY_LOG" ]]; then
   if tail -n 5 "$NIGHTLY_LOG" | grep -q "nightly done"; then
     ok "nightly 最后一轮正常收尾 (nightly done)"
   else
-    warn "nightly 日志结尾不是 'nightly done' — 上一轮可能中途死掉，tail data/nightly.log"
+    warn "nightly 日志结尾不是 'nightly done' — 上一轮可能中途死掉，tail logs/nightly.log"
   fi
   n_alerts=$(tail -n 40 "$NIGHTLY_LOG" | grep -c "\[alert\]" || true)
-  (( n_alerts > 0 )) && warn "nightly 最近日志里有 ${n_alerts} 条 [alert]，去看 data/nightly.log"
+  (( n_alerts > 0 )) && warn "nightly 最近日志里有 ${n_alerts} 条 [alert]，去看 logs/nightly.log"
 else
   bad "找不到 $NIGHTLY_LOG"
 fi
@@ -84,7 +91,7 @@ if [[ -f "$DB" ]]; then
   if (( cards24 > 0 )); then
     ok "近24h: ${turns24} 条消息 → ${cards24} 张卡"
   elif (( turns24 > 0 )); then
-    bad "近24h 有 ${turns24} 条消息但 0 张卡 — 出卡静默失败？查 data/watch.log 和 codex（common.md 有剧本）"
+    bad "近24h 有 ${turns24} 条消息但 0 张卡 — 出卡静默失败？查 logs/watch-cards.log / logs/watch-ingest.log 和 codex（common.md 有剧本）"
   else
     note "近24h 没有新消息也没有新卡（安静的一天，或 ingest 断了——若今天明明聊过天，按出卡故障排查）"
   fi
@@ -153,6 +160,10 @@ else
 fi
 
 # --- 信息行 ---
-note "watch.log 最后写入 $(age_h "$(mtime_of "$PIPELINE/data/watch.log")")h 前（安静≠故障，仅供参考）"
+for wf in watch-cards.log watch-ingest.log; do
+  if [[ -f "$PIPELINE/logs/$wf" ]]; then
+    note "logs/$wf 最后写入 $(age_h "$(mtime_of "$PIPELINE/logs/$wf")")h 前（安静≠故障，仅供参考）"
+  fi
+done
 
 exit "$fail"

@@ -30,14 +30,11 @@ from db import create_pipeline_run, record_model_call
 from embedding import get_embedding
 from model import _build_codex_cmd_with_effort, build_model, model_attempts
 
-# 阈值与裁判模型都在 settings.entity_resolve；这里的字面量只是缺省。
-_er = load_settings().get("entity_resolve", {})
 DEFAULT_JUDGE_MODEL = "gpt-5.6-luna"
-JUDGE_MODEL = _er.get("judge_model", DEFAULT_JUDGE_MODEL)
-COSINE_MIN = _er.get("cosine_min", 0.6)   # candidate threshold (design Stage 2)
-TOP_K = _er.get("top_k", 5)               # max candidates shown to the judge
-MIN_DF = _er.get("min_df", 2)             # lazy promotion: only resolve tags that have recurred
-BATCH = _er.get("batch", 12)              # new tags per codex call
+
+
+def _er_settings() -> dict:
+    return load_settings().get("entity_resolve", {})
 
 PROMPT_HEADER = """你在帮个人记忆系统做实体去重。下面每条是一个【新标签】和它的【候选已有实体】（cosine 初筛）。
 判断新标签和哪个候选指向【同一个实体】，应合并到那个候选；如果都不是同一实体，则它是新实体。
@@ -93,7 +90,9 @@ def _entity_matrix(conn):
     return ids, names, mat
 
 
-def _unresolved_tags(conn) -> list[str]:
+def _unresolved_tags(conn, min_df: int | None = None) -> list[str]:
+    if min_df is None:
+        min_df = int(_er_settings().get("min_df", 2))
     rows = conn.execute(
         """
         SELECT ct.tag AS tag, COUNT(DISTINCT ct.card_id) AS df
@@ -102,7 +101,7 @@ def _unresolved_tags(conn) -> list[str]:
         WHERE m.tag IS NULL
         GROUP BY ct.tag HAVING df >= ?
         """,
-        (MIN_DF,),
+        (min_df,),
     ).fetchall()
     return [r["tag"] for r in rows]
 
@@ -177,8 +176,15 @@ def _new_entity(conn, name: str, backend: str, model: str) -> int:
 
 def resolve_new_tags(conn) -> dict:
     """Resolve df>=2 tags not yet mapped. Idempotent; zero LLM calls when none."""
+    er = _er_settings()
+    judge_model = str(er.get("judge_model", DEFAULT_JUDGE_MODEL))
+    cosine_min = float(er.get("cosine_min", 0.6))
+    top_k = int(er.get("top_k", 5))
+    min_df = int(er.get("min_df", 2))
+    batch_size = int(er.get("batch", 12))
+
     populate_embeddings(conn)
-    new_tags = _unresolved_tags(conn)
+    new_tags = _unresolved_tags(conn, min_df=min_df)
     if not new_tags:
         return {"new_tags": 0, "merged": 0, "created": 0}
 
@@ -196,8 +202,8 @@ def resolve_new_tags(conn) -> dict:
             continue
         vec /= max(float(np.linalg.norm(vec)), 1e-12)
         sims = mat @ vec
-        order = np.argsort(-sims)[:TOP_K]
-        cands = [names[i] for i in order if sims[i] >= COSINE_MIN]
+        order = np.argsort(-sims)[:top_k]
+        cands = [names[i] for i in order if sims[i] >= cosine_min]
         (pending.append((tag, cands)) if cands else no_candidate.append(tag))
 
     merged = created = 0
@@ -215,13 +221,13 @@ def resolve_new_tags(conn) -> dict:
         prov = model_provider()
         cmd = None
         if prov == "cli":
-            cmd = custom_cli_cmd(JUDGE_MODEL) or _build_codex_cmd_with_effort(JUDGE_MODEL, "low")
-        judge = build_model(prov, JUDGE_MODEL,
+            cmd = custom_cli_cmd(judge_model) or _build_codex_cmd_with_effort(judge_model, "low")
+        judge = build_model(prov, judge_model,
                             api_base_url=os.environ.get("CLAUDE_MEMORY_API_BASE_URL"),
                             model_cmd=cmd)
         run_id = create_pipeline_run(conn, judge.name, None, [])
-        for start in range(0, len(pending), BATCH):
-            chunk = pending[start:start + BATCH]
+        for start in range(0, len(pending), batch_size):
+            chunk = pending[start:start + batch_size]
             verdict = _judge(judge, chunk, conn, run_id)
             for tag, cands in chunk:
                 into = verdict.get(tag)

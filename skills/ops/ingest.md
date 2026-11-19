@@ -57,19 +57,17 @@ python3 scripts/repair_phone_failed_attempts.py --apply
 python3 scripts/ingest_claude_ai_exports.py --dry-run
 python3 scripts/ingest_claude_ai_exports.py
 
-# 将同一 archive 回填到 canonical History；默认只报结构计数，显式 --apply 才写库。
-# 先在私有 settings.ingest.source_rooms 授权 claude-ai -> ROOM；这条路径固定 history-only，
-# 不写第二份 turns/Cards，不跑模型。生产 apply 前仍须停 watcher、备份并检查活锁。
+# 只将归档回填到 canonical History（默认 dry-run，显式 --apply 才写库）。
+# 须在 config/rooms.json -> sources 授权 {"adapter": "claude-ai", "room": ROOM, "cards": false}；
+# 固定 history-only，不写 turns/Cards，不跑模型。生产 apply 前仍须停 watcher、备份并检查活锁。
 python3 scripts/backfill_claude_ai_history.py --room ROOM
 python3 scripts/backfill_claude_ai_history.py --room ROOM --apply
 ```
 
-Claude Code 的实时 ingest 由 launchd fswatch watcher 自动跑（见 [common.md](common.md)）。
-watcher 同一轮读取原始 JSONL：既有 loader 继续更新旧 Card turns，Claude tree adapter
-同时幂等更新 canonical tree/history。当前本机 `tree_card_projection_sources` 不含
-`claude-code`，所以 tree 侧不会再投影第二份 turns；移除旧 loader 前不得启用该项。
-其他来源可以有各自的 adapter / 调度；所有来源最终只写统一的 `source_sessions` / `messages` / `turns`。schema v10+
-在 `turns` 上维护来源无关的变更水位，独立白天 card watcher 因而无需知道是哪一个 adapter 写入。
+实时文件监听与离线迁移边界：
+- `--ingest-only`（或子命令 `bin/cli.py ingest`）默认**不再顺带执行 `reconcile_deleted_files`**；仅在明确传入 `--reconcile-deleted` 时才清理磁盘已删 JSONL 对应的旧 `turns`。
+- `bin/watch.sh --mode ingest` 通过 `cli.py config sources --adapter claude-code --watch` 读取配置；若所有 Claude Code source 均为 `watch: false`（如改由 Porch 推送），会正常打印待命提示并退出码 0（不触发错误报警）。
+- 当需要重新为历史库绑定树节点时，使用幂等数据脚本 `migrations/data/backfill_card_nodes.py`（默认 `--dry-run`，需 `--apply` 写入）。所有来源写入都在 `turns` 上维护无关来源的 `change_watermarks.turns` 水位，供独立白天 `watch-cards.sh` 轮询触发出卡。
 
 ## 增量 ingest（`settings.watcher.incremental_ingest`，默认开）
 
@@ -85,39 +83,14 @@ watcher 的全房间重读默认走增量：只重读 mtime 变过的文件，**
 
 ## 来源家族
 
-加载按来源家族路由（`load_messages_for_ingest`），三族的 `source_uuid` / `session_id` / 排序规则见 [schema.md](../../schema.md) 「三个 source 家族」：
+加载按格式与 `config/rooms.json -> sources` 白名单路由（`load_sources_for_ingest`），三族规则见 [schema.md](../../schema.md)：
 
-- **Claude Code JSONL** — `~/.claude/projects/<room>/*.jsonl`，watcher 实时 tail 已配置的 room
-- **Claude.ai 导出** — `backups/origin-data/**/conversations.json`，一次性手动 backfill；既有
-  loader 写入 turns 后同样抬 DB 水位。另有默认 dry-run 的 canonical History backfill，沿显式
-  parent 建树并用 archive-root 聚合同一 conversation；多个 full export 按 conversation
-  `updated_at` 选择最新完整快照，缺旧节点或同时间冲突则停止。该 bridge 固定 history-only，
-  不重复写 turns/Cards
-- **normalized adapter v2** — `neroli-normalized-v2` envelope；adapter 交 native identity、
-  不可变原文、UTC 发生时间、稳定 `source_sequence` 与 `source_route`，Neroli 统一生成
-  canonical session/message ID、round 和 room。完整 contract 见
-  [docs/normalized-adapter-contract.md](../../docs/normalized-adapter-contract.md)；adapter / Neroli
-  职责、当前 tree 边界与未实现语义见
-  [docs/source-adapter-boundary.md](../../docs/source-adapter-boundary.md)。
-  这是线性 adapter 的兼容格式。
-- **conversation tree v1** — `neroli-conversation-tree-v1` envelope；adapter 交完整
-  `node + parent` 原文树、明确服务的 `room` 和可选 observation。Neroli 用
-  `ingest.source_rooms` 校验来源是否可写该 room；若尚未配新键，会以该来源
-  现有 `source_routes` 的目标 room 集作过渡 allowlist。节点可增量交付，缺席不是
-  删除。完整 contract 见
-  [docs/conversation-tree-adapter-contract.md](../../docs/conversation-tree-adapter-contract.md)。
-- **legacy normalized / test** — 旧 JSON 数组与 `*.txt` 继续兼容，但新 adapter 不再使用。
+- **Claude Code JSONL** — `~/.claude/projects/<room>/*.jsonl`（以及 `phone-*.jsonl`）；按 `sources` 的 `watch` 控制是否常驻监听，`--ingest-claude-tree` 可同步写入仅用于历史浏览的 tree 节点（不重复出卡）。
+- **Claude.ai 导出** — `backups/origin-data/**/conversations.json`（手动 backfill；另可 history-only 回填到 `conversation_nodes` 与 `archive-root`）。
+- **conversation tree v1** — `neroli-conversation-tree-v1` envelope；adapter 交完整 `node + parent` 原文树、明确 `room` 与可选 observation。Neroli 用 `config/rooms.json -> sources` 校验 `(source, room)` 授权并按 `cards` 开关决定是否投影 `turns`。完整契约见 [docs/conversation-tree-adapter-contract.md](../../docs/conversation-tree-adapter-contract.md) 与 [docs/source-adapter-boundary.md](../../docs/source-adapter-boundary.md)。
+- **已退役格式** — `neroli-normalized-v2` 已在 v1.1 退役，loader 会直接拒绝；legacy JSON 数组/`*.txt` 仅留作回归测试兼容，新 adapter 一律走 `neroli-conversation-tree-v1`。
 
-> 接无原生分叉的线性来源：可继续产出 v2 envelope，不在 adapter 里耦合 Card Gen，也不让 v2 adapter 直接
-> 指定 room。adapter 保留富原生 session；Neroli 只消费公开 contract，本机私有
-> `ingest.source_routes` 决定 `(source, source_route) → room`。未知 route 必须先补 policy。
-
-> 新的树形来源优先产出 tree v1，不要先摊平成 v2 session。adapter 只翻译
-> 原文树与它能权威观测的 runtime cursor；不提交 main/active/abandoned 节点属性。
-
-当前 v2 更新一个已有 native session 时，要重放该 session 已知的完整有序轨迹；不要只交
-新增 delta。round/message_seq 是 loader 根据本次交付内的轨迹推导的，而缺席的旧节点也不会
-被当成删除。tombstone 和 branch replacement 尚不在公开 contract 内。
+> 接新来源优先产出 `neroli-conversation-tree-v1`，提交原汁原味 `node + parent` 树与它能权威观测的 runtime cursor，不在 adapter 里提交 main/active/abandoned 状态或猜测房间归属。
 
 Tree v1 的 observation 只写 `conversation_observations`。验收时记录入库前后
 `change_watermarks.turns`：只改 cursor/observation 时 revision 必须不变；`--render-history`
@@ -148,13 +121,8 @@ normalization。它不输出正文，也不调用模型。
 验收新来源时至少检查：
 
 - dry-run 打印样本数、时间范围、会话数，不写库。
-- `native_message_id` 在一个 source 内全局稳定；若平台 ID 只在 session 内唯一，adapter 先加 session 前缀。
-- `native_session_id` 表达真实会话边界；`source_sequence` 在 session 内稳定且唯一。
-- 重复导入不产生新 turn；同 native message ID 改内容会硬失败，真实编辑必须用新 ID。
-- `source_route` 在私有 policy 中有且只有一个 room 映射；删掉映射的测试必须拒绝入库。
-- tree v1 的 `room` 必须在 `ingest.source_rooms[source]` 中；整树应入
-  `conversation_nodes`。分叉的新增物料只归一个 processing stream 触发，但 inclusive/fork
-  Card 边界允许同一节点出现在多张 `card_nodes` membership 中。
+- `native_node_id` 在 `(source, room)` 内全局稳定；同一内容重放幂等，同 ID 改内容/parent 硬失败。
+- `(source, room)` 必须在 `config/rooms.json -> sources` 授权白名单中，超出拒绝入库；写入的每张卡必须通过 `card_nodes` 绑定回 `conversation_nodes`。
 - 清洗只去掉平台噪声（空消息、附件壳、系统占位等），不改写用户/agent 原话。
 - phone journal 的 `phone-error.parentUuid` 明确表示对应 user 未成功送达；legacy turns 跳过该
   user，canonical tree 保留结构 event 但不投影 portable message。重试成功会以新的原生 UUID

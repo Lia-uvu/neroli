@@ -3,34 +3,63 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Collection
 from typing import Any
+
+import policy
+from policy import Field, View
+
+
+def _require_view(view: Any) -> View:
+    if not isinstance(view, View):
+        raise TypeError(f"view must be policy.View, got {type(view).__name__}")
+    return view
+
+
+def _combine_filters(
+    view: View,
+    *,
+    rooms: Collection[str] | None = None,
+    source: str | None = None,
+    native_context_id: str | None = None,
+    kind: str | None = None,
+    alias: str = "",
+) -> tuple[list[str], list[Any]]:
+    pfx = f"{alias}." if alias else ""
+    view_sql, view_params = policy.where(view, Field.HISTORY, alias)
+    rooms_sql, rooms_params = policy.room_filter_sql(rooms, alias)
+    clauses: list[str] = [view_sql, rooms_sql]
+    params: list[Any] = [*view_params, *rooms_params]
+    if source:
+        clauses.append(f"{pfx}source = ?")
+        params.append(source)
+    if native_context_id:
+        clauses.append(f"{pfx}native_context_id = ?")
+        params.append(native_context_id)
+    if kind:
+        clauses.append(f"{pfx}kind = ?")
+        params.append(kind)
+    return clauses, params
 
 
 def _latest_observation_rows(
     conn: sqlite3.Connection,
+    view: View,
     *,
-    room: str | None = None,
+    rooms: Collection[str] | None = None,
     source: str | None = None,
     native_context_id: str | None = None,
     kind: str | None = None,
     limit: int | None = None,
     offset: int = 0,
 ) -> list[sqlite3.Row]:
-    clauses: list[str] = []
-    params: list[str | int] = []
-    if room:
-        clauses.append("room = ?")
-        params.append(room)
-    if source:
-        clauses.append("source = ?")
-        params.append(source)
-    if native_context_id:
-        clauses.append("native_context_id = ?")
-        params.append(native_context_id)
-    if kind:
-        clauses.append("kind = ?")
-        params.append(kind)
-
+    clauses, params = _combine_filters(
+        view,
+        rooms=rooms,
+        source=source,
+        native_context_id=native_context_id,
+        kind=kind,
+    )
     page = ""
     if limit is not None:
         page = " LIMIT ? OFFSET ?"
@@ -48,7 +77,7 @@ def _latest_observation_rows(
                        ORDER BY observed_at DESC, observation_id DESC
                    ) AS recency
             FROM conversation_observations
-            WHERE {' AND '.join(clauses) if clauses else '1 = 1'}
+            WHERE {' AND '.join(clauses)}
         )
         WHERE recency = 1
         ORDER BY observed_at DESC, observation_id DESC
@@ -60,27 +89,16 @@ def _latest_observation_rows(
 
 def _latest_catalog_rows(
     conn: sqlite3.Connection,
+    view: View,
     *,
-    room: str | None,
+    rooms: Collection[str] | None,
     source: str | None,
     limit: int,
     offset: int,
 ) -> list[sqlite3.Row]:
-    """Return one representative row per cursor/archive context.
-
-    ``archive-root`` may have several current rows for one context because an
-    exported conversation can contain disconnected captured components.  The
-    catalog still presents that source context once; selected rendering loads all
-    of its roots through ``_latest_observation_rows``.
-    """
-    clauses = ["kind IN ('cursor', 'archive-root')"]
-    params: list[str | int] = []
-    if room:
-        clauses.append("room = ?")
-        params.append(room)
-    if source:
-        clauses.append("source = ?")
-        params.append(source)
+    """Return one representative row per cursor/archive context."""
+    clauses, params = _combine_filters(view, rooms=rooms, source=source)
+    clauses.append("kind IN ('cursor', 'archive-root')")
     params.extend([limit, offset])
     return conn.execute(
         f"""
@@ -147,23 +165,50 @@ def _observed_path_summary(
     return row["preview"], row["path_nodes"]
 
 
+def _context_summary_for_row(
+    conn: sqlite3.Connection, view: View, row: sqlite3.Row
+) -> tuple[str | None, int]:
+    if row["kind"] == "archive-root":
+        context_observations = _latest_observation_rows(
+            conn,
+            view,
+            rooms=[row["room"]],
+            source=row["source"],
+            native_context_id=row["native_context_id"],
+            kind="archive-root",
+        )
+        component = _component_nodes(conn, context_observations)
+        user_rows = [
+            node for node in component
+            if node["role"] == "user" and (node["text"] or "").strip()
+        ]
+        user_rows.sort(key=lambda node: (node["occurred_at"] or "", node["node_id"]))
+        preview = user_rows[0]["text"] if user_rows else None
+        return preview, len(component)
+    return _observed_path_summary(conn, row["node_id"])
+
+
 def list_history_contexts(
     conn: sqlite3.Connection,
+    view: View,
     *,
-    room: str | None = None,
+    rooms: Collection[str] | None = None,
     source: str | None = None,
     limit: int = 30,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Return one bounded page of latest runtime contexts, optionally by room."""
+    """Return one bounded page of latest runtime contexts within ``view``."""
+    _require_view(view)
     if not 1 <= limit <= 100:
         raise ValueError("history context limit must be between 1 and 100")
     if offset < 0:
         raise ValueError("history context offset must be non-negative")
 
+    room_list = sorted({r.strip() for r in rooms if isinstance(r, str) and r.strip()}) if rooms else None
     rows = _latest_catalog_rows(
         conn,
-        room=room,
+        view,
+        rooms=room_list,
         source=source,
         limit=limit + 1,
         offset=offset,
@@ -171,24 +216,7 @@ def list_history_contexts(
     has_more = len(rows) > limit
     items = []
     for row in rows[:limit]:
-        if row["kind"] == "archive-root":
-            context_observations = _latest_observation_rows(
-                conn,
-                room=row["room"],
-                source=row["source"],
-                native_context_id=row["native_context_id"],
-                kind="archive-root",
-            )
-            component = _component_nodes(conn, context_observations)
-            user_rows = [
-                node for node in component
-                if node["role"] == "user" and (node["text"] or "").strip()
-            ]
-            user_rows.sort(key=lambda node: (node["occurred_at"] or "", node["node_id"]))
-            preview = user_rows[0]["text"] if user_rows else None
-            path_nodes = len(component)
-        else:
-            preview, path_nodes = _observed_path_summary(conn, row["node_id"])
+        preview, path_nodes = _context_summary_for_row(conn, view, row)
         items.append({
             "source": row["source"],
             "room": row["room"],
@@ -203,7 +231,9 @@ def list_history_contexts(
         })
     return {
         "format": "neroli-history-context-list-v1",
-        "room": room,
+        "view": view.label(),
+        "rooms": room_list,
+        "room": room_list[0] if room_list and len(room_list) == 1 else None,
         "source": source,
         "offset": offset,
         "limit": limit,
@@ -212,116 +242,181 @@ def list_history_contexts(
     }
 
 
+def _resolve_roots_cte(
+    conn: sqlite3.Connection, node_ids: list[str]
+) -> dict[str, str]:
+    """Climb only matching nodes' ancestors via PK to map node_id -> root_id."""
+    root_by_node: dict[str, str] = {}
+    unique_ids = list(dict.fromkeys(node_ids))
+    for i in range(0, len(unique_ids), 200):
+        chunk = unique_ids[i : i + 200]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            WITH RECURSIVE climb(origin_id, node_id, parent_node_id) AS (
+                SELECT node_id, node_id, parent_node_id
+                FROM conversation_nodes
+                WHERE node_id IN ({ph})
+                UNION
+                SELECT c.origin_id, p.node_id, p.parent_node_id
+                FROM conversation_nodes p
+                JOIN climb c ON p.node_id = c.parent_node_id
+            )
+            SELECT origin_id, MIN(node_id) AS root_id
+            FROM climb
+            WHERE parent_node_id IS NULL
+            GROUP BY origin_id
+            """,
+            chunk,
+        ).fetchall()
+        for row in rows:
+            root_by_node[row["origin_id"]] = row["root_id"]
+    return root_by_node
+
+
+def _contexts_for_roots_cte(
+    conn: sqlite3.Connection,
+    view: View,
+    roots: list[str],
+    *,
+    rooms: Collection[str] | None,
+    source: str | None,
+) -> tuple[dict[str, set[tuple[str, str, str]]], dict[tuple[str, str, str], sqlite3.Row]]:
+    """Map root_ids down via parent_node_id index to latest visible observations."""
+    contexts_by_root: dict[str, set[tuple[str, str, str]]] = {}
+    representative: dict[tuple[str, str, str], sqlite3.Row] = {}
+    obs_clauses, obs_params = _combine_filters(
+        view, rooms=rooms, source=source, alias="o"
+    )
+    obs_clauses.append("o.kind IN ('cursor', 'archive-root')")
+
+    unique_roots = list(dict.fromkeys(roots))
+    for i in range(0, len(unique_roots), 200):
+        chunk = unique_roots[i : i + 200]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            WITH RECURSIVE sub(root_id, node_id) AS (
+                SELECT node_id, node_id
+                FROM conversation_nodes
+                WHERE node_id IN ({ph})
+                UNION
+                SELECT s.root_id, ch.node_id
+                FROM conversation_nodes ch
+                JOIN sub s ON ch.parent_node_id = s.node_id
+            ),
+            latest_obs AS (
+                SELECT o.observation_id, o.source, o.room, o.native_context_id,
+                       o.kind, o.observed_at, o.node_id, o.native_node_id, o.payload_json,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY o.room, o.source, o.native_context_id, o.kind,
+                                        CASE WHEN o.kind = 'archive-root' THEN o.node_id ELSE '' END
+                           ORDER BY o.observed_at DESC, o.observation_id DESC
+                       ) AS recency
+                FROM conversation_observations o
+                WHERE {' AND '.join(obs_clauses)}
+            )
+            SELECT DISTINCT s.root_id,
+                   l.observation_id, l.source, l.room, l.native_context_id,
+                   l.kind, l.observed_at, l.node_id, l.native_node_id, l.payload_json
+            FROM sub s
+            JOIN latest_obs l ON l.node_id = s.node_id AND l.recency = 1
+            """,
+            [*chunk, *obs_params],
+        ).fetchall()
+        for obs in rows:
+            key = (obs["room"], obs["source"], obs["native_context_id"])
+            contexts_by_root.setdefault(obs["root_id"], set()).add(key)
+            current = representative.get(key)
+            candidate_order = (
+                obs["observed_at"],
+                obs["kind"] == "cursor",
+                obs["observation_id"],
+            )
+            current_order = (
+                current["observed_at"],
+                current["kind"] == "cursor",
+                current["observation_id"],
+            ) if current is not None else None
+            if current_order is None or candidate_order > current_order:
+                representative[key] = obs
+    return contexts_by_root, representative
+
+
 def search_history_contexts(
     conn: sqlite3.Connection,
+    view: View,
     *,
     query: str,
-    room: str | None = None,
+    rooms: Collection[str] | None = None,
     source: str | None = None,
     limit: int = 20,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Search canonical portable text and return bounded conversation contexts.
+    """Search canonical portable text within ``view`` using recursive tree CTEs.
 
-    This intentionally scans ``conversation_nodes`` instead of introducing a
-    persisted search index. Search is a human-local History projection: the
-    canonical tree remains the only source of truth, and MCP is not involved.
+    Filters source nodes and observation contexts via ``policy.where(view, Field.HISTORY)``
+    and resolves root/observation relationships with ``conversation_nodes_parent_idx``
+    and ``conversation_observations_node_idx`` instead of loading the tree into memory.
     """
+    _require_view(view)
     if not 1 <= limit <= 100:
         raise ValueError("history search limit must be between 1 and 100")
     if offset < 0:
         raise ValueError("history search offset must be non-negative")
     terms = _history_search_terms(query)
+    room_list = sorted({r.strip() for r in rooms if isinstance(r, str) and r.strip()}) if rooms else None
 
-    clauses = [
-        "role IN ('user', 'assistant')",
-        "TRIM(COALESCE(text, '')) != ''",
-    ]
-    params: list[str] = []
-    if room:
-        clauses.append("room = ?")
-        params.append(room)
-    if source:
-        clauses.append("source = ?")
-        params.append(source)
+    clauses, params = _combine_filters(view, rooms=room_list, source=source, alias="n")
+    clauses.extend([
+        "n.role IN ('user', 'assistant')",
+        "TRIM(COALESCE(n.text, '')) != ''",
+    ])
     term_clauses = []
     for term in terms:
-        term_clauses.append("INSTR(LOWER(text), LOWER(?)) > 0")
+        term_clauses.append("INSTR(LOWER(n.text), LOWER(?)) > 0")
         params.append(term)
     clauses.append(f"({' OR '.join(term_clauses)})")
     matching_nodes = conn.execute(
         f"""
-        SELECT node_id, parent_node_id, text, occurred_at
-        FROM conversation_nodes
+        SELECT n.node_id, n.text, n.occurred_at
+        FROM conversation_nodes n
         WHERE {' AND '.join(clauses)}
-        ORDER BY COALESCE(occurred_at, '') DESC, node_id DESC
+        ORDER BY COALESCE(n.occurred_at, '') DESC, n.node_id DESC
         """,
         params,
     ).fetchall()
 
-    parent_clauses: list[str] = []
-    parent_params: list[str] = []
-    if room:
-        parent_clauses.append("room = ?")
-        parent_params.append(room)
-    if source:
-        parent_clauses.append("source = ?")
-        parent_params.append(source)
-    parent_rows = conn.execute(
-        f"""
-        SELECT node_id, parent_node_id
-        FROM conversation_nodes
-        WHERE {' AND '.join(parent_clauses) if parent_clauses else '1 = 1'}
-        """,
-        parent_params,
-    ).fetchall()
-    parent_by_id = {row["node_id"]: row["parent_node_id"] for row in parent_rows}
-    root_cache: dict[str, str] = {}
-
-    observations = [
-        row for row in _latest_observation_rows(conn, room=room, source=source)
-        if row["kind"] in {"cursor", "archive-root"}
-    ]
-    contexts_by_root: dict[str, set[tuple[str, str, str]]] = {}
-    representative: dict[tuple[str, str, str], sqlite3.Row] = {}
-    for observation in observations:
-        key = (
-            observation["room"],
-            observation["source"],
-            observation["native_context_id"],
-        )
-        root = _history_root(observation["node_id"], parent_by_id, root_cache)
-        contexts_by_root.setdefault(root, set()).add(key)
-        current = representative.get(key)
-        candidate_order = (
-            observation["observed_at"],
-            observation["kind"] == "cursor",
-            observation["observation_id"],
-        )
-        current_order = (
-            current["observed_at"],
-            current["kind"] == "cursor",
-            current["observation_id"],
-        ) if current is not None else None
-        if current_order is None or candidate_order > current_order:
-            representative[key] = observation
-
     matched_terms: dict[tuple[str, str, str], set[str]] = {}
     snippets: dict[tuple[str, str, str], tuple[int, str]] = {}
-    for node in matching_nodes:
-        text = node["text"] or ""
-        folded = text.casefold()
-        present = {term for term in terms if term.casefold() in folded}
-        if not present:
-            continue
-        root = _history_root(node["node_id"], parent_by_id, root_cache)
-        for key in contexts_by_root.get(root, set()):
-            matched_terms.setdefault(key, set()).update(present)
-            snippet = _history_search_snippet(text, terms)
-            current = snippets.get(key)
-            score = len(present)
-            if current is None or score > current[0]:
-                snippets[key] = (score, snippet)
+    representative: dict[tuple[str, str, str], sqlite3.Row] = {}
+    if matching_nodes:
+        root_by_node = _resolve_roots_cte(
+            conn, [node["node_id"] for node in matching_nodes]
+        )
+        contexts_by_root, representative = _contexts_for_roots_cte(
+            conn,
+            view,
+            list(root_by_node.values()),
+            rooms=room_list,
+            source=source,
+        )
+        for node in matching_nodes:
+            text = node["text"] or ""
+            folded = text.casefold()
+            present = {term for term in terms if term.casefold() in folded}
+            if not present:
+                continue
+            root = root_by_node.get(node["node_id"])
+            if not root:
+                continue
+            for key in contexts_by_root.get(root, set()):
+                matched_terms.setdefault(key, set()).update(present)
+                snippet = _history_search_snippet(text, terms)
+                current = snippets.get(key)
+                score = len(present)
+                if current is None or score > current[0]:
+                    snippets[key] = (score, snippet)
 
     matches = [
         (key, representative[key])
@@ -330,10 +425,7 @@ def search_history_contexts(
     ]
     if matches:
         matches.sort(
-            key=lambda item: (
-                item[1]["observed_at"],
-                item[1]["observation_id"],
-            ),
+            key=lambda item: (item[1]["observed_at"], item[1]["observation_id"]),
             reverse=True,
         )
     elif len(terms) > 1:
@@ -353,24 +445,7 @@ def search_history_contexts(
     selected = matches[offset:offset + limit]
     items = []
     for key, row in selected:
-        if row["kind"] == "archive-root":
-            context_observations = _latest_observation_rows(
-                conn,
-                room=row["room"],
-                source=row["source"],
-                native_context_id=row["native_context_id"],
-                kind="archive-root",
-            )
-            component = _component_nodes(conn, context_observations)
-            path_nodes = len(component)
-            user_rows = [
-                node for node in component
-                if node["role"] == "user" and (node["text"] or "").strip()
-            ]
-            user_rows.sort(key=lambda node: (node["occurred_at"] or "", node["node_id"]))
-            preview = user_rows[0]["text"] if user_rows else None
-        else:
-            preview, path_nodes = _observed_path_summary(conn, row["node_id"])
+        preview, path_nodes = _context_summary_for_row(conn, view, row)
         items.append({
             "source": row["source"],
             "room": row["room"],
@@ -387,7 +462,9 @@ def search_history_contexts(
     return {
         "format": "neroli-history-search-v1",
         "query": query.strip(),
-        "room": room,
+        "view": view.label(),
+        "rooms": room_list,
+        "room": room_list[0] if room_list and len(room_list) == 1 else None,
         "source": source,
         "offset": offset,
         "limit": limit,
@@ -406,31 +483,6 @@ def _history_search_terms(query: str) -> list[str]:
     if len(terms) > 12:
         raise ValueError("history search query must not exceed 12 terms")
     return terms
-
-
-def _history_root(
-    node_id: str,
-    parent_by_id: dict[str, str | None],
-    cache: dict[str, str],
-) -> str:
-    if node_id in cache:
-        return cache[node_id]
-    path: list[str] = []
-    current = node_id
-    seen: set[str] = set()
-    while current in parent_by_id and parent_by_id[current] is not None:
-        if current in seen:
-            raise ValueError(f"conversation tree cycle while searching at {current!r}")
-        seen.add(current)
-        path.append(current)
-        current = parent_by_id[current]  # type: ignore[assignment]
-        if current in cache:
-            current = cache[current]
-            break
-    for item in path:
-        cache[item] = current
-    cache[node_id] = current
-    return current
 
 
 def _history_search_snippet(text: str, terms: list[str], width: int = 400) -> str:
@@ -506,25 +558,25 @@ def _component_nodes(
 
 def render_history(
     conn: sqlite3.Connection,
+    view: View,
     *,
     room: str,
     source: str | None = None,
     native_context_id: str | None = None,
 ) -> dict[str, Any]:
+    """Render conversation trees and latest observations for ``room`` allowed by ``view``."""
+    _require_view(view)
     observations = _latest_observation_rows(
         conn,
-        room=room,
+        view,
+        rooms=[room],
         source=source,
         native_context_id=native_context_id,
     )
     if native_context_id:
         nodes = _component_nodes(conn, observations)
     else:
-        clauses = ["room = ?"]
-        params: list[str] = [room]
-        if source:
-            clauses.append("source = ?")
-            params.append(source)
+        clauses, params = _combine_filters(view, rooms=[room], source=source)
         nodes = conn.execute(
             f"""
             SELECT node_id, source, room, native_node_id, parent_node_id,
@@ -591,6 +643,7 @@ def render_history(
     roots = [row["node_id"] for row in nodes if row["parent_node_id"] is None]
     return {
         "format": "neroli-history-v1",
+        "view": view.label(),
         "room": room,
         "source": source,
         "roots": roots,

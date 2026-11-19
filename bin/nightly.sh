@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# 夜间维护：补漏/重聚类 → 刷 cards-last-24 → Sol 写 summary-last-24 → curator。
+# 夜间维护：补漏/重聚类 → 刷 cards-last-24 → agent 写 summary-last-24 → curator。
 # v4 Option A 保留旧卡层时，不自动补漏出卡，避免大额模型重跑。
 set -euo pipefail
 
 PIPELINE="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$PIPELINE/src"
 DB="$PIPELINE/data/fragments.db"
-LOG="$PIPELINE/data/nightly.log"
+LOGS="$PIPELINE/logs"
+LOG="$LOGS/nightly.log"
 SETTINGS="$PIPELINE/config/settings.json"
 LOCKDIR="$PIPELINE/data/ingest.lock.d"
 LOCK_LABEL="nightly"
@@ -14,6 +15,21 @@ LOCK_LABEL="nightly"
 # legitimately hold the shared DB lock for longer than the default 60 seconds, so
 # queue behind it instead of abandoning the entire nightly run. 0 means no deadline.
 LOCK_WAIT_TRIES=0
+
+mkdir -p "$LOGS"
+
+# 单日志超过 LOG_MAX_BYTES（默认 2MB）保留 1 份 .1 历史；copytruncate 兼容常驻 launchd daemon 的已打开 fd。
+LOG_MAX_BYTES="${NEROLI_LOG_MAX_BYTES:-2097152}"
+rotate_log() {
+  local f="$1" size
+  [[ -f "$f" ]] || return 0
+  size=$(stat -f%z "$f" 2>/dev/null || wc -c < "$f" | tr -d ' ')
+  (( size > LOG_MAX_BYTES )) || return 0
+  cp -f "$f" "${f}.1" && : > "$f"
+}
+for _lf in nightly.log backup.log watch-ingest.log watch-cards.log; do
+  rotate_log "$LOGS/$_lf"
+done
 
 exec >> "$LOG" 2>&1
 echo "==== $(date '+%Y-%m-%d %H:%M:%S %z') nightly start ===="
@@ -26,7 +42,7 @@ alert() {
     "$PIPELINE/bin/alert-local.sh" "$1" || true
   fi
 }
-trap 'alert "nightly 在第 ${LINENO} 行意外退出，详见 data/nightly.log"' ERR
+trap 'alert "nightly 在第 ${LINENO} 行意外退出，详见 logs/nightly.log"' ERR
 
 cd "$SRC"
 source "$PIPELINE/bin/lock-lib.sh"
@@ -57,7 +73,7 @@ python3 "$PIPELINE/scripts/backfill_share_vecs.py" \
 echo "[4/6] rebuild cards-last-24"
 with_lock python3 cli.py --rebuild-cards
 
-# 5. Sol 读取 cards-last-24，并用 viewer-filtered recall 核实后写 summary-last-24。
+# 5. agent 读取 cards-last-24，并用只读 recall 核实后写 summary-last-24。
 echo "[5/6] summarize last 24h"
 with_lock python3 cli.py --summarize-last24 \
   || alert "last24 summary 失败，保留上一版 summary-last-24（continuing）"

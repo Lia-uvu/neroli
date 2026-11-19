@@ -19,19 +19,25 @@ if [[ "$MODE" != "ingest" ]]; then
   exit 2
 fi
 
-# 房间项目目录来自唯一事实源 rooms.json；不存在的先建出来（fswatch 不接受缺目录）
+# 监听所有启用 watch=true 的 Claude Code 项目目录（来源配置：config/rooms.json -> sources）。
 DIRS=()
 while IFS= read -r dir; do
+  [[ -z "$dir" ]] && continue
   mkdir -p "$dir"
   DIRS+=("$dir")
-done < <(python3 -c "import json;[print(r['project_dir']) for r in json.load(open('$PIPELINE/config/rooms.json'))['rooms']]")
+done < <(python3 "$CLI" config sources --adapter claude-code --watch)
+
+if (( ${#DIRS[@]} == 0 )); then
+  echo "[watch:$MODE] 没有启用 watch=true 的 Claude Code 源；退出待命"
+  exit 0
+fi
 
 if ! command -v fswatch &>/dev/null; then
   echo "需要 fswatch: brew install fswatch" >&2
   exit 1
 fi
 
-DEBOUNCE=$(python3 -c "import json;print(json.load(open('$PIPELINE/config/settings.json')).get('watcher',{}).get('ingest_debounce_seconds',5))")
+DEBOUNCE=$(python3 "$CLI" config setting watcher.ingest_debounce_seconds --default 5)
 LOCKDIR="$PIPELINE/data/ingest.lock.d"
 LOCK_LABEL="watch"
 source "$PIPELINE/bin/lock-lib.sh"

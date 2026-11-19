@@ -20,20 +20,13 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from config import MEMORY, generic_tags, stop_tags
+from config import MEMORY, generic_tags
 
 VENDOR = Path(__file__).resolve().parents[1] / "vendor"
 if VENDOR.exists() and str(VENDOR) not in sys.path:
     sys.path.insert(0, str(VENDOR))
 
 CACHE_DIR = MEMORY / "data" / ".emb_cache"
-CACHE_DIR.mkdir(exist_ok=True)
-
-
-# 词表来源统一在 config：内置虚词 + 称呼别名（settings.user/agent）+ settings.vocab。
-# 称呼必须在这里被屏蔽——它和一切共现，进了建图/共现会污染聚类。
-GENERIC = generic_tags()
-STOP = stop_tags()
 
 
 def card_text(c: dict | sqlite3.Row) -> str:
@@ -44,21 +37,19 @@ def card_text(c: dict | sqlite3.Row) -> str:
 def card_entities(c: dict | sqlite3.Row) -> list[str]:
     if isinstance(c, sqlite3.Row):
         return []
+    generic = generic_tags()
     ents = [t.strip().lower() for t in (c.get("tags") or []) if t.strip()]
-    return [e for e in ents if e and e not in GENERIC]
+    return [e for e in ents if e and e not in generic]
 
 
-def _env_from_dotenv():
+def _env_from_dotenv() -> None:
     env_file = MEMORY / ".env"
     if env_file.exists():
-        for line in env_file.read_text().splitlines():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 os.environ.setdefault(k.strip(), v.strip().strip('"'))
-
-
-_env_from_dotenv()
 
 
 # ---- Embedding ----
@@ -82,6 +73,7 @@ def _embed_ollama(text: str, model: str = "nomic-embed-text") -> list[float]:
 
 
 def _embed_api(text: str, model: str = "BAAI/bge-m3") -> list[float]:
+    _env_from_dotenv()
     base = os.environ["CLAUDE_MEMORY_API_BASE_URL"].rstrip("/")
     key = os.environ["CLAUDE_MEMORY_API_KEY"]
     req = urllib.request.Request(
@@ -96,6 +88,7 @@ def _embed_api(text: str, model: str = "BAAI/bge-m3") -> list[float]:
 def get_embedding(text: str, backend: str = "ollama", model: str = "") -> list[float]:
     if not model:
         model = "nomic-embed-text" if backend == "ollama" else "BAAI/bge-m3"
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
     ck = _cache_key(backend, model, text)
     if ck.exists():
         return json.loads(ck.read_text())
