@@ -217,22 +217,24 @@ def run(argv: list[str] | None = None) -> int:
 
     if args.auto_cards:
         s = load_settings().get("card_gen", {})
-        from pipeline import check_card_gen_threshold
+        from pipeline import check_card_gen_threshold, sessions_needing_update
+        targets = sessions_needing_update(conn)[: s.get("max_sessions_per_trigger", 3)]
+        ok, reason = check_card_gen_threshold(conn)
         if args.dry_run:
             # 与 auto_generate_cards 同一套阈值+选点，不建模型、不落 pipeline_run。
-            from pipeline import sessions_needing_update
-            ok, reason = check_card_gen_threshold(conn)
-            if not ok:
-                print(f"auto-cards dry-run: not triggered ({reason})")
+            if not ok or not targets:
+                why = reason if not ok else "no eligible sessions"
+                suffix = f"; {len(targets)} pending" if targets and not ok else ""
+                print(f"auto-cards dry-run: not triggered ({why}{suffix})")
                 return 0
-            targets = sessions_needing_update(conn)[: s.get("max_sessions_per_trigger", 3)]
             for session_id, room in targets:
                 print(f"{session_id} [{room}]")
             print(f"auto-cards dry-run: would update {len(targets)} sessions")
             return 0
-        ok, reason = check_card_gen_threshold(conn)
-        if not ok:
-            print(f"auto-cards: not triggered ({reason})")
+        if not ok or not targets:
+            why = reason if not ok else "no eligible sessions"
+            suffix = f"; {len(targets)} pending" if targets and not ok else ""
+            print(f"auto-cards: not triggered ({why}{suffix})")
             return 0
         model_name = args.model or default_model()
         if args.provider == "cli" and not args.model_cmd:

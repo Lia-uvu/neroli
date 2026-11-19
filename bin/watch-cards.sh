@@ -56,8 +56,10 @@ write_state() {
   mv "$tmp" "$STATE"
 }
 
+LAST_DEFERRED_REV=""
+
 poll_once() {
-  local revision previous enabled
+  local revision previous enabled out rc
   revision="$(read_revision)" || {
     echo "[card-watch] $(date '+%F %T') DB/turns 水位不可读（是否尚未迁移 schema v10？）: $DB" >&2
     return 1
@@ -70,25 +72,48 @@ poll_once() {
   previous="$(cat "$STATE" 2>/dev/null || true)"
   if [[ ! "$previous" =~ ^[0-9]+$ ]] || (( previous > revision )); then
     write_state "$revision"
+    LAST_DEFERRED_REV=""
     echo "[card-watch] $(date '+%F %T') 建立 turns 水位基线: $revision"
     return 0
   fi
   (( revision == previous )) && return 0
 
-  # 先确认消费到哪个 DB revision；Card Gen 运行期间若又有 turns 写入，下一轮会再次看到。
-  write_state "$revision"
   enabled="$(read_setting auto_cards false)"
   if [[ "$enabled" != "1" ]]; then
+    write_state "$revision"
+    LAST_DEFERRED_REV=""
     echo "[card-watch] $(date '+%F %T') turns ${previous}->${revision}；auto_cards=false，跳过"
     return 0
   fi
 
-  echo "[card-watch] $(date '+%F %T') turns ${previous}->${revision}；检查白天出卡阈值"
-  if with_lock python3 "$CLI" --db "$DB" --auto-cards 2>&1 | sed 's/^/  [auto] /'; then
+  out="$(with_lock python3 "$CLI" --db "$DB" --auto-cards 2>&1)"
+  rc=$?
+  if (( rc != 0 )); then
+    if [[ "$revision" != "$LAST_DEFERRED_REV" ]]; then
+      echo "[card-watch] $(date '+%F %T') turns ${previous}->${revision}；检查白天出卡阈值"
+      printf '%s\n' "$out" | sed 's/^/  [auto] /'
+      echo "[card-watch] 本次 auto-cards 失败；保持水位待冷却后重试" >&2
+      LAST_DEFERRED_REV="$revision"
+    fi
+    return 1
+  fi
+
+  if grep -q 'pending)' <<<"$out"; then
+    # 有待出卡会话在 1 小时窗口内攒批等待：不推进 watermark，等冷却到期自动批处理；
+    # 同一 revision 只打一次日志避免刷屏。
+    if [[ "$revision" != "$LAST_DEFERRED_REV" ]]; then
+      echo "[card-watch] $(date '+%F %T') turns ${previous}->${revision}；检查白天出卡阈值"
+      printf '%s\n' "$out" | sed 's/^/  [auto] /'
+      LAST_DEFERRED_REV="$revision"
+    fi
     return 0
   fi
-  echo "[card-watch] 本次 auto-cards 失败；等待下一次 turns 变化再触发" >&2
-  return 1
+
+  echo "[card-watch] $(date '+%F %T') turns ${previous}->${revision}；检查白天出卡阈值"
+  printf '%s\n' "$out" | sed 's/^/  [auto] /'
+  write_state "$revision"
+  LAST_DEFERRED_REV=""
+  return 0
 }
 
 while :; do

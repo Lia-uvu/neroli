@@ -24,61 +24,28 @@
 | **History** | `history.py` | `conversation_nodes` `conversation_observations` | source-neutral JSON read projection | 否 | [ops/ingest](skills/ops/ingest.md) |
 | **Index** | `graph.py` `community.py` `embedding.py` `cooccur.py` `entity_resolve.py` | `cards` `card_tags` | `clusters` `cluster_members` `entities` `tag_entity_map` | embedding 必需走 API；实体判定 LLM judge 可选（失败软降级） | [ops/index](skills/ops/index.md) |
 | **Context** | `context.py` `tempo.py` | `cards` `turns` | `<room>/cards-last-24.md`（文件） | 否 | [ops/context](skills/ops/context.md) |
-| **Search** | `retrieval.py` (+`mcp_server.py`) | 所有表（只读） | — | 否 | [ops/search](skills/ops/search.md) |
+| **Search** | `retrieval.py` + `history.py` (+`mcp_server.py`) | 所有表（只读）；关键词可经 `card_nodes` / conversation Card branches 展开真实分支轨迹；home recall 并列返回 Card 与有界 History context/snippet | — | 否 | [ops/search](skills/ops/search.md) |
 | **Midlayer** | `last24.py` `summarycheck.py` `treesnap.py` `curator.py` `submitcheck.py` | `clusters` `cluster_members` `cards` `card_tags` `tag_entity_map` `entities` | `<room>/summary-last-24.md` + `tree_snapshots` `tree_snapshot_members` `digests` `constants` + 房间文件 | last24/curator agent 是；treesnap 否 | [ops/midlayer](skills/ops/midlayer.md) |
 
-### 白天运行时边界
+### 数据流与白天触发设计
 
-Tree-aware adapter 把完整 `node + parent` 原文树和可选 observation 交给 Ingest。Neroli
-保存 `conversation_nodes` 正本，将对话节点投影到统一 `messages` / `turns` 供 Card Gen。
-observation 只写 `conversation_observations`；History 用 cursor 还原 runtime 当时指向的路径，
-也可用 archive-root 聚合冷归档的 conversation/components。两者都不写
-`turns`、不进入 Card 规划。SQLite 在
-`turns` 的实际 INSERT / UPDATE / DELETE 上维护 `change_watermarks.turns`；独立的
-`bin/watch-cards.sh` 轮询这个数据库水位并调用编排层已有的 `--auto-cards`。因此 Card Gen
-不依赖 Claude Code 的 fswatch，也不要求每个未来 adapter 额外 import 或调用 Card Gen。
-nightly 是独立的冷 session 补漏、index、last24、curator 流程，不承担白天唤醒职责。
+```text
+外部对话 (Porch tree / Claude JSONL)
+  → Ingest 写入 messages + turns（触发 SQLite change_watermarks.turns 递增）
+  → watch-cards.sh 轮询水位，按 1 小时窗口攒批调用 --auto-cards
+  → 整批候选 session 出卡落库 → 重建 Index + 刷新 <room>/cards-last-24.md
+  → 批处理收尾处一次性拉起 last24 summarizer → 写入 <room>/summary-last-24.md
+```
 
-本机 Claude Code 迁移暂时是有边界的双写：`src/claude_code_adapter.py` 把完整原始
-JSONL 归一成 canonical tree + cursor observations，供 History/未来 GUI 使用；同一批
-JSONL 仍由既有 loader 单独投影到 `messages` / `turns`，继续作为现有 Card 的唯一输入。
-tree adapter 以顶层 meta/tool/error/source-type 事实优先于嵌套的 `message.role`，因此 runtime
-注入即使使用 user-shaped text 也只保留 structural skeleton；全 corpus audit 双向核对它与
-legacy Card loader 的 portable message 集合、role 和 text。Claude 的 `parentUuid` 仍是基础
-边，但不是未经翻译的对话语义：adapter 会把 source 明确记录的成功 API retry 从 sibling
-attempt journal 还原为线性链，并用 compact boundary 的 `logicalParentUuid` 续回原 component；
-这些 normalization 由 corpus audit 逐边验证，不由 Neroli 或 GUI 猜测。
-`ingest.tree_card_projection_sources` 只用于这种同一 journal 已有兼容 Card 投影的迁移期，
-避免树桥再次生成一套 turns；普通 tree source（当前 Porch）仍直接投影 Card material。
-移除 Claude 旧 loader 前，必须另做 Card/turn identity 对齐与迁移，不能只把开关翻过来。
-
-Claude.ai archive 也有一条受限的 history-only bridge：`src/claude_ai_adapter.py`
-只翻译 message UUID、显式 parent 与 portable text；缺失的 parent 断成 root，不按时间或数组
-顺序猜边。重复 full exports 按 conversation `updated_at` 选择最新完整快照；最新快照缺旧节点或
-同时间事实冲突时硬失败，不把多个快照拼成虚构编辑历史。archive 没有 active leaf，因此每个 captured root 用 `archive-root` observation 归入
-同一 native conversation context，History 选中时加载全部 components 而不高亮任何 path。
-既有 legacy loader 继续唯一负责这批 archive 的 turns/Cards。
-
-新的 tree-aware adapter 使用 [`neroli-conversation-tree-v1`](docs/conversation-tree-adapter-contract.md)：
-adapter 交完整树和它明确服务的 room，Neroli 校验本机 `ingest.source_rooms` 授权。
-[`neroli-normalized-v2`](docs/normalized-adapter-contract.md) 作为线性 adapter 的兼容契约继续保留：adapter 交
-native session/message identity、不可变原文、UTC 发生时间和稳定来源顺序；Neroli 生成
-canonical ID 与 round。adapter 的 `source_route` 只描述入口，本机私有
-`ingest.source_routes` policy 才能把它绑定到 room；未知 route 拒绝入库，不回退默认房间。
-adapter 与 Neroli 各自负责什么、当前 parent-linked tree 能表达什么、哪些 deletion
-语义仍未实现，见 [`source adapter boundary`](docs/source-adapter-boundary.md)。
-
-History 有三种显式读取形状。`list_history_contexts` 从每个 `(room, source, context)` 的
-最新 cursor 或 archive-root membership 生成一条最近列表项，`limit` 强制为 1–100 并支持 offset；room/source 都是
-可选筛选，因此统一 GUI 可取跨 room/source 的有界 catalog，而每项仍返回 canonical room。
-`render_history` 带
-`native_context_id` 时通过 observations 找到 referenced roots，再只加载其完整 connected components；
-cursor 提供 highlighted path，archive-root 只聚合 components。这样 GUI 能看到 sibling branches
-而不物化整间 room。不带 context 的 full-room render 仍保留为
-人工诊断入口，不是产品列表 API。`search_history_contexts` 直接只读扫描 canonical
-`conversation_nodes` 的 user/assistant 正文，多关键词要求同一 context 全部命中，按 context 折叠并返回
-snippet、limit/offset 与 `has_more`。当前第一版不建 FTS 派生表、不做 schema migration，也不通过
-MCP 暴露。三条读取都不写数据库、不跑模型。
+1. **原文入库与 `turns` 水位（零模型调用）**  
+   不同来源通过 adapter 归一后写入 `messages` / `turns`（Tree adapter 先存 `conversation_nodes` 正本再投影已完成问答轮次；`conversation_observations` 仅作历史渲染游标，不写 `turns`）。SQLite trigger 只在 `turns` 实际增删改时递增 `change_watermarks.turns`，各来源的迁移双写与契约边界见 [ops/ingest](skills/ops/ingest.md) 与 [source adapter boundary](docs/source-adapter-boundary.md)。
+2. **为什么是 1 小时攒批出卡（Card Gen）**  
+   一旦库里多了新 `turns` 就应该出卡，但每多一条就调一次模型太贵，也会把正在进行的对话切碎。因此按 **1 小时窗口攒批处理**：
+   - **攒批与冷却**：全局未处理轮数 ≥ `min_new_turns`（默认 5）且距上次出卡 ≥ `min_interval_minutes`（默认 60 分钟）时，按最近活跃排序一次处理最多 `max_sessions_per_trigger` 个 session。条件基于全局计数而非单 session，冷 session 里的少量新 turns 也能顺带被捞走。
+   - **冷却期内保留待处理水位（不丢批）**：若新 `turns` 进来时仍在 1 小时冷却期内，或会话结束时末尾剩余不足 5 轮，`watch-cards.sh` **不推进水位文件**，等满 1 小时窗口后自动把攒下的一批统一出卡，不会因为用户聊完停手就卡死到下一次说话。
+   - **首次噪声门槛**：无卡新 session 至少满 `min_first_session_turns`（默认 3 轮）才首次出卡，避免一两句空聊或误触消耗模型；已有卡的 session 不受此限制。
+3. **为什么整批出完卡后统一拉起一次 `last24 summary`**  
+   `summary-last-24.md` 盖在 `cards-last-24.md`（最近 24 小时卡片 headline 合集）之上。只要卡片有变更就应重写 summary，而上游出卡已经限制了 1 小时间隔，summary 自然跟着出卡的冷却节奏走，无需再单独维护一套计时器。同时，每到 1 小时批处理时卡片是一张接一张产出的——若每出一张卡都触发一次重写，会在短时间内连发多次请求；因此固定在**整批卡片全部生成、索引与 `cards-last-24.md` 刷新完毕后**，在收尾处一次性拉起 `last24` summarizer。
 
 ### 边界规则
 

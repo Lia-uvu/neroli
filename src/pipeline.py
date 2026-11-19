@@ -114,6 +114,45 @@ def _card_policy(source: str) -> dict:
     return base
 
 
+def _minutes_since(ts: str | None) -> float:
+    if not ts:
+        return float("inf")
+    try:
+        parsed = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.UTC)
+    except ValueError:
+        return float("inf")
+    return (dt.datetime.now(dt.UTC) - parsed).total_seconds() / 60
+
+
+def _last_model_call_time(
+    conn: sqlite3.Connection, steps: tuple[str, ...], source: str | None = None
+) -> str | None:
+    placeholders = ",".join("?" for _ in steps)
+    if not source:
+        row = conn.execute(
+            f"SELECT MAX(created_at) AS ts FROM model_calls WHERE step IN ({placeholders})",
+            steps,
+        ).fetchone()
+        return row["ts"] if row and row["ts"] else None
+
+    rows = conn.execute(
+        f"""
+        SELECT session_id, MAX(created_at) AS ts
+        FROM model_calls
+        WHERE step IN ({placeholders}) AND session_id IS NOT NULL
+        GROUP BY session_id
+        ORDER BY ts DESC
+        """,
+        steps,
+    ).fetchall()
+    for row in rows:
+        if row["ts"] and source_for_session(conn, row["session_id"]) == source:
+            return row["ts"]
+    return None
+
+
 def check_card_gen_threshold(
     conn: sqlite3.Connection, source: str | None = None
 ) -> tuple[bool, str]:
@@ -124,73 +163,69 @@ def check_card_gen_threshold(
     min_rounds = s.get("min_new_turns", 5)
     min_minutes = s.get("min_interval_minutes", 60)
 
-    attempt_rows = conn.execute(
-        """
-        SELECT session_id, created_at FROM model_calls
-        WHERE step IN ('gen_cards', 'gen_cards_update',
-                       'gen_cards_attempt', 'gen_cards_attempt_error')
-        """
-    ).fetchall()
-    if source:
-        attempt_rows = [
-            row for row in attempt_rows
-            if row["session_id"] and source_for_session(conn, row["session_id"]) == source
-        ]
-    last_attempt = max(
-        (row["created_at"] for row in attempt_rows if row["created_at"]), default=None
+    last_attempt = _last_model_call_time(
+        conn,
+        ("gen_cards", "gen_cards_update", "gen_cards_attempt", "gen_cards_attempt_error"),
+        source=source,
     )
-    elapsed = float("inf")
+    elapsed = _minutes_since(last_attempt)
+    if elapsed < min_minutes:
+        return False, f"too soon ({elapsed:.0f}min < {min_minutes}min)"
 
-    if last_attempt:
-        try:
-            last_attempt_dt = dt.datetime.fromisoformat(last_attempt.replace("Z", "+00:00"))
-            if last_attempt_dt.tzinfo is None:
-                last_attempt_dt = last_attempt_dt.replace(tzinfo=dt.UTC)
-        except ValueError:
-            last_attempt_dt = None
-
-        if last_attempt_dt:
-            elapsed = (dt.datetime.now(dt.UTC) - last_attempt_dt).total_seconds() / 60
-            if elapsed < min_minutes:
-                return False, f"too soon ({elapsed:.0f}min < {min_minutes}min)"
-
-    success_rows = conn.execute(
-        """
-        SELECT session_id, created_at FROM model_calls
-        WHERE step IN ('gen_cards', 'gen_cards_update')
-        """
-    ).fetchall()
-    if source:
-        success_rows = [
-            row for row in success_rows
-            if row["session_id"] and source_for_session(conn, row["session_id"]) == source
-        ]
-    last_success = max(
-        (row["created_at"] for row in success_rows if row["created_at"]), default=None
+    last_success = _last_model_call_time(
+        conn,
+        ("gen_cards", "gen_cards_update"),
+        source=source,
     )
-    turn_rows = conn.execute(
-        """
-        SELECT DISTINCT session_id, round, created_at
-        FROM turns WHERE is_context = 0
-          AND (? IS NULL OR created_at > ?)
-        """,
-        (last_success, last_success),
-    ).fetchall()
-    if source:
-        turn_rows = [
-            row for row in turn_rows
+    if not source:
+        new_since_success = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM (
+                SELECT DISTINCT session_id, round
+                FROM turns
+                WHERE is_context = 0 AND (? IS NULL OR created_at > ?)
+            )
+            """,
+            (last_success, last_success),
+        ).fetchone()["n"]
+    else:
+        turn_rows = conn.execute(
+            """
+            SELECT DISTINCT session_id, round
+            FROM turns WHERE is_context = 0
+              AND (? IS NULL OR created_at > ?)
+            """,
+            (last_success, last_success),
+        ).fetchall()
+        new_since_success = len({
+            (row["session_id"], row["round"])
+            for row in turn_rows
             if source_for_session(conn, row["session_id"]) == source
-        ]
-    new_count = len({(row["session_id"], row["round"]) for row in turn_rows})
+        })
 
-    if new_count < min_rounds:
-        return False, f"only {new_count} new rounds (need {min_rounds})"
+    details = _sessions_needing_update_details(conn)
+    if source:
+        details = [d for d in details if d["source"] == source]
+    uncovered_count = sum(d["uncovered_rounds"] for d in details)
+    new_count = max(new_since_success, uncovered_count)
 
-    return True, f"{new_count} new rounds, {elapsed:.0f}min elapsed"
+    if new_count >= min_rounds:
+        return True, f"{new_count} new rounds, {elapsed:.0f}min elapsed"
+
+    # 若候选 session 已满足首次门槛或已有卡，但末尾剩余轮数不足 min_rounds，
+    # 等该批对话静置满一个冷却周期（min_minutes）后自动收尾出卡，避免尾卡永久悬空。
+    latest_activity = max(
+        (d["last_activity"] for d in details if d["last_activity"]), default=None
+    )
+    idle_minutes = _minutes_since(latest_activity)
+    if uncovered_count > 0 and idle_minutes >= min_minutes:
+        return True, f"{uncovered_count} pending rounds flushed after {idle_minutes:.0f}min idle"
+
+    return False, f"only {new_count} new rounds (need {min_rounds})"
 
 
-def sessions_needing_update(conn: sqlite3.Connection) -> list[tuple[str, str]]:
-    """找出有新 turns 超过最后一张卡的 session。按最近活跃排序，返回 [(session_id, room), ...]"""
+def _sessions_needing_update_details(conn: sqlite3.Connection) -> list[dict]:
+    """找出有未覆盖新 turns 的候选 session 及其未覆盖轮数与最后活跃时间。"""
     s = load_settings().get("card_gen", {})
     min_first_session_turns = s.get("min_first_session_turns", 3)
     policies = s.get("source_policies", {})
@@ -293,7 +328,7 @@ def sessions_needing_update(conn: sqlite3.Connection) -> list[tuple[str, str]]:
           )
         ORDER BY last_activity DESC
     """, (query_min_first, *exempt_globs)).fetchall()
-    ranked_results: list[tuple[str, str, str]] = []
+    ranked_results: list[dict] = []
     for r in rows:
         source = source_for_session(conn, r["session_id"])
         policy = _card_policy(source)
@@ -307,14 +342,28 @@ def sessions_needing_update(conn: sqlite3.Connection) -> list[tuple[str, str]]:
                     (r["session_id"], pattern),
                 ).fetchone() for pattern in exempt_globs)):
             continue
-        # v2 adapter 的本机 policy 结果优先；legacy 才从 source_file/project_dir 派生。
-        # 能派生就用它——
-        # 这样早期误判成默认房间的其他房间 session 会在下次出卡时自愈。只有来源落在房间外
-        # （历史导出等）无法派生时，才回退已有卡的房间标签，再不行才用默认房间。
         room = room_for_session(conn, r["session_id"]) or (
             r["card_room"] if r["card_room"] in ROOMS else DEFAULT_ROOM
         )
-        ranked_results.append((r["session_id"], room, r["last_activity"] or ""))
+        baseline_round = r["last_card_end"] or r["fork_round"] or 0
+        if baseline_round == 0:
+            uncovered_rounds = int(r["effective_round_count"] or 0)
+        else:
+            uncovered_rounds = conn.execute(
+                """
+                SELECT COUNT(DISTINCT round) AS n
+                FROM turns
+                WHERE session_id = ? AND is_context = 0 AND round > ?
+                """,
+                (r["session_id"], baseline_round),
+            ).fetchone()["n"]
+        ranked_results.append({
+            "session_id": r["session_id"],
+            "room": room,
+            "source": source,
+            "last_activity": r["last_activity"] or "",
+            "uncovered_rounds": int(uncovered_rounds or 0),
+        })
 
     tree_rows = conn.execute(
         """
@@ -332,7 +381,15 @@ def sessions_needing_update(conn: sqlite3.Connection) -> list[tuple[str, str]]:
                  WHERE covered.node_id = t.source_uuid
                    AND covering_card.session_id = branch.session_id
                ) THEN 1 ELSE 0 END)
-                 AS uncovered_nodes
+                 AS uncovered_nodes,
+               COUNT(DISTINCT CASE WHEN t.is_context = 0 AND NOT EXISTS (
+                 SELECT 1
+                 FROM card_nodes covered
+                 JOIN cards covering_card ON covering_card.card_id = covered.card_id
+                 WHERE covered.node_id = t.source_uuid
+                   AND covering_card.session_id = branch.session_id
+               ) THEN t.round END)
+                 AS uncovered_rounds
         FROM conversation_card_branches branch
         JOIN turns t ON t.session_id = branch.session_id
         GROUP BY branch.session_id, branch.room, branch.source
@@ -349,12 +406,27 @@ def sessions_needing_update(conn: sqlite3.Connection) -> list[tuple[str, str]]:
                 "min_first_session_turns", min_first_session_turns)
             or row["source"] in exempt_sources
         ):
-            ranked_results.append(
-                (row["session_id"], row["room"], row["last_activity"] or "")
-            )
+            ranked_results.append({
+                "session_id": row["session_id"],
+                "room": row["room"],
+                "source": row["source"],
+                "last_activity": row["last_activity"] or "",
+                "uncovered_rounds": int(row["uncovered_rounds"] or 0),
+            })
 
-    ranked_results.sort(key=lambda item: (item[2], item[0]), reverse=True)
-    return [(session_id, room) for session_id, room, _activity in ranked_results]
+    ranked_results.sort(
+        key=lambda item: (item["last_activity"], item["session_id"]),
+        reverse=True,
+    )
+    return ranked_results
+
+
+def sessions_needing_update(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    """找出有新 turns 超过最后一张卡的 session。按最近活跃排序，返回 [(session_id, room), ...]"""
+    return [
+        (item["session_id"], item["room"])
+        for item in _sessions_needing_update_details(conn)
+    ]
 
 
 def auto_generate_cards(
@@ -370,17 +442,11 @@ def auto_generate_cards(
     if not targets:
         return 0
 
-    eligible_targets: list[tuple[str, str]] = []
-    checked_sources: dict[str, bool] = {}
-    for session_id, room in targets:
-        source = source_for_session(conn, session_id)
-        if source not in checked_sources:
-            checked_sources[source] = check_card_gen_threshold(conn, source)[0]
-        if checked_sources[source]:
-            eligible_targets.append((session_id, room))
-    targets = eligible_targets[:max_per_trigger]
-    if not targets:
+    ok, _reason = check_card_gen_threshold(conn)
+    if not ok:
         return 0
+
+    targets = targets[:max_per_trigger]
 
     count = 0
     failures: list[tuple[str, Exception]] = []

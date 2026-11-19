@@ -41,16 +41,18 @@ bin/cli.py --auto-cards --dry-run
 | `init_rounds` | 14 | 首次窗口大小（轮） |
 | `grow_rounds` | 14 | 后续每次追加的轮数 |
 
-## 白天实时唤醒（与 nightly 分开）
+## 白天攒批触发与收尾（设计原意）
 
-`bin/watch-cards.sh` 不监听任何单一来源文件；它轮询 schema v10 的
-`change_watermarks(name='turns')`。SQLite trigger 只在 `turns` 业务字段实际增删改时递增
-revision，所以 cards/index 写同一个 DB 不会自触发，幂等重扫也不会虚假唤醒。
+出卡的目标是：**一旦库里多了新 `turns` 就启动出卡，但为了控制模型调用成本、避免把正在进行的对话切碎，按 1 小时窗口攒批处理；整批卡片处理完毕后，再统一拉起一次 `last24 summary` 重写。**
 
-水位变化后 watcher 调用现成的 `--auto-cards`；候选 session 按稳定 source provenance
-分别应用 enabled、新 rounds、cooldown 与首次门槛，每次最多处理 `max_sessions_per_trigger`
-个 session。一次水位变化只触发一次检查；与旧 fswatch 行为一致，冷却时间到期
-本身不会制造新事件，下一次 `turns` 变化或 nightly 才会再检查。
+1. **DB 水位唤醒（`bin/watch-cards.sh`）**  
+   脚本轮询 `change_watermarks(name='turns')`。SQLite trigger 只在 `turns` 业务字段实际增删改时递增 revision，所以写 `cards`/索引不会自触发，幂等重扫也不会虚假唤醒。
+2. **1 小时攒批与延后收尾（不吞水位）**  
+   - **活跃聊天时**：全局未覆盖新轮数 ≥ `min_new_turns`（默认 5）且距上次出卡 ≥ `min_interval_minutes`（默认 60 分钟）才触发。条件基于全局计数（不是 per-session），冷 session 里的新 turns 也能顺带被捞走。
+   - **冷却期内 / 尾卡收口**：当已有达标候选 session（新 session ≥ `min_first_session_turns` 轮，或已有卡 session 产生了新轮次），但因处于 60 分钟冷却期内（`too soon`）或刚聊完剩余轮数不足 5 轮而暂缓时，`--auto-cards` 会标记 `N pending`，`watch-cards.sh` **保持旧水位不推进**（同一 revision 只打一次日志防刷屏）。一旦 60 分钟冷却/静置期满，下一次轮询会自动把攒下的这批 session 统一出卡，然后再推进 `card-watch-watermark`。
+   - **噪声过滤**：无卡且不足 `min_first_session_turns`（默认 3 轮）的短对话不进入候选队列，水位直接推进，不空转。
+3. **整批落定后拉起 `last24 summary`**  
+   同一批次的所有目标 session 出卡完成、重建索引并刷完 `<room>/cards-last-24.md` 后，`cli.py --auto-cards` 在收尾处一次性调用 `run_last24_summary` 重写 `<room>/summary-last-24.md`（避免逐张出卡时短时间内连发多次 summary 请求）。
 
 开关和轮询间隔在 `settings.watcher`：
 
@@ -59,16 +61,7 @@ revision，所以 cards/index 写同一个 DB 不会自触发，幂等重扫也�
 | `auto_cards` | true | 是否在 DB turns 水位变化时调用模型出卡 |
 | `card_poll_seconds` | 5 | 水位轮询间隔 |
 
-nightly 仍独立负责冷 session 补漏、index、last24 与 curator；不要把白天 watcher 合并进
-nightly，也不要让新 adapter 直接调用 Card Gen。adapter 只提交公开 contract；
-Ingest 负责让可对话的新树节点最终进入 `messages` / `turns`。
-
-Tree adapter 是输入形状的差异，不是另一套 Card Gen：Ingest 保存
-`conversation_nodes` 后投影出 Card-only branch sessions。`turns.is_context=1` 的共享
-ancestor 可读但不计新触发物料；`card_nodes` 记录 inclusive Card membership，所以滚动
-边界和 fork context 可以让一个 canonical node 同时出现在多张卡里。branch 是否仍有
-未处理新物料按生成 Card 的 session 局部判断，不能拿全局 node membership 代替。
-`conversation_observations` 不写 turns，因而 cursor 移动不唤醒、不改写卡。
+Tree adapter（如 Porch）保存 `conversation_nodes` 后投影出 Card branch sessions。`turns.is_context=1` 的共享 ancestor 可读但不计新触发物料；`card_nodes` 记录 inclusive Card membership，branch 是否仍有未处理新物料按生成 Card 的 session 局部判断。`conversation_observations` 不写 turns，因而 cursor 移动不唤醒、不改写卡。
 
 ## 模型配置
 

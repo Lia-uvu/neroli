@@ -4,6 +4,45 @@
 > 不写下来，下一个 session 的维护者就得重新考古一遍。
 > 日常巡检入口：`bin/status.sh`（只读体检，专抓"该发生的没发生"）。
 
+## 2026-11-18 `watch-cards.sh` 冷却期吞水位导致出卡与 `last24` 永远慢一场对话
+
+**症状**：下午某房间聊完 11 轮并停手几个小时后，`cards-last-24.md` 和 `summary-last-24.md` 仍停在
+14:00（只补出了前一天晚上的尾卡，当天下午的对话完全没出卡、没进 summary）。
+
+**根因**：
+1. `bin/watch-cards.sh` 在调用 `--auto-cards` **之前**就无条件把最新 `turns` revision 写进了
+   `data/card-watch-watermark`。当新对话在 60 分钟冷却期内进行并结束时，每次触发都因 `too soon`
+   返回 0，而水位已被提前消费；冷却到期后因无新 `turns` 写入，`revision == previous` 恒成立，
+   导致整场对话卡在库里，直到下一次开口说话才补出上一场对话的卡、并再次开启 60 分钟冷却把新对话挡住。
+2. `check_card_gen_threshold` 仅按 `turns.created_at > last_success` 统计新轮数，并混入了冗余的
+   per-source 二次门控：上一轮出卡运行期间新进来的轮次因 `created_at < last_success` 被漏计，
+   且结束时不足 5 轮的候选会话被永久卡在待处理队列中。
+
+**修复**：
+1. `cli.py --auto-cards` 在有达标候选会话（`sessions_needing_update` 非空）但因冷却/攒批未触发时输出
+   `; N pending`；`watch-cards.sh` 见到 `pending` 不推进 `card-watch-watermark`（同一 revision 只记一次日志），
+   等 1 小时窗口到期后自动完成批处理再推进水位。
+2. `check_card_gen_threshold` 合并统计候选会话的实际未覆盖轮数（uncovered rounds），并在候选会话静置满
+   `min_interval_minutes` 后自动收尾不足 `min_new_turns` 的尾卡；清理多余的 per-source 重复门控与全表扫描。
+
+## 2026-10-31 中文复合词使 MCP 误报 `Neroli retrieval failed`
+
+**症状**：MCP 查询「蜈蚣 吸尘器 尘盒」只返回笼统的 retrieval failed；健康检查、单词查询、
+摄入、索引和 nightly 全部正常，容易误判为数据库或 MCP server 整体离线。
+
+**根因**：查询侧 jieba 把「吸尘器」扩展为整词或子词的括号 OR 表达式，`search()` 又用空格
+拼接多个主词，生成 `"蜈蚣" ("吸尘器" OR ("吸尘"))`。FTS5 接受普通 phrase 间的隐式
+AND，却不接受这种 phrase 后直接跟括号 OR 的语法。协议边界再把 `OperationalError` 压成了
+无细节的通用失败。
+
+**修复**：AND-first 查询显式写 `AND`；新增复合词回归。MCP Card 搜索遇到
+`OperationalError` 时有界逐词降级并返回 `search_mode` / `warning`，协议边界保留异常类型与
+消息。另新增只读 `neroli_recall`，Card 失手时可同时从 home History 的有界 context/snippet
+定位未出卡原话。
+
+**教训**：自然语言查询编译器不能依赖数据库的隐式布尔语法；单个查询失败也不能伪装成服务
+整体故障。降级结果必须明示自己走了哪条路径，不能静默改变匹配语义。
+
 ## 2026-09-27 ChatGPT.app 更新后内置 Codex 路径变化
 
 **症状**：白天 auto-cards 从 01:03 起连续报 `No such file or directory: 'codex'`；13:00

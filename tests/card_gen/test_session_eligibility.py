@@ -134,6 +134,42 @@ class SessionEligibilityTest(unittest.TestCase):
             db.source_for_session(self.conn, "claude-session"), "claude-code"
         )
 
+    def test_uncovered_rounds_before_last_success_and_idle_tail_flush(self) -> None:
+        # Round 1-2 arrive before another session's gen_cards success; round 3-5 arrive after.
+        self._ingest("session-b", 2, "/tmp/b.jsonl")
+        run_id = db.create_pipeline_run(self.conn, "fake:test", None, [])
+        db.record_model_call(
+            self.conn, run_id, "gen_cards", "prompt", "1 cards", [],
+            session_id="session-a",
+        )
+        self.conn.execute(
+            "UPDATE model_calls SET created_at = '2026-07-01 00:00:00'"
+        )
+        self.conn.execute(
+            "UPDATE turns SET created_at = '2026-07-01 00:00:00' WHERE session_id = 'session-b'"
+        )
+        self.conn.commit()
+        self._ingest("session-b", 5, "/tmp/b.jsonl")
+        settings = {
+            "card_gen": {
+                "min_new_turns": 5,
+                "min_interval_minutes": 60,
+                "min_first_session_turns": 3,
+            }
+        }
+        with patch.object(pipeline, "load_settings", return_value=settings):
+            ok, reason = pipeline.check_card_gen_threshold(self.conn)
+        self.assertTrue(ok, reason)
+        self.assertIn("5 new rounds", reason)
+
+        # A 3-round session idle for > 60 minutes flushes even if < min_new_turns (5).
+        self.conn.execute("DELETE FROM turns WHERE round > 3")
+        self.conn.execute("UPDATE turns SET created_at = '2026-07-01 00:05:00'")
+        self.conn.commit()
+        with patch.object(pipeline, "load_settings", return_value=settings):
+            ok, reason = pipeline.check_card_gen_threshold(self.conn)
+        self.assertTrue(ok, reason)
+        self.assertIn("flushed after", reason)
 
 
 if __name__ == "__main__":
