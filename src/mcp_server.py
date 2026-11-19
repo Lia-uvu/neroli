@@ -595,10 +595,11 @@ def call_tool(
                 return _tool_result(card_payload)
 
             history_room = _required_text(arguments, "history_room", maximum=200)
+            room_filter = None if history_room in {"all", "*"} else history_room
             history_result = history.search_history_contexts(
                 conn,
                 query=query,
-                room=history_room,
+                room=room_filter,
                 limit=_history_limit(arguments),
             )
             contexts = [

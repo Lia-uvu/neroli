@@ -328,13 +328,28 @@ def search_history_contexts(
         for key, found in matched_terms.items()
         if all(term in found for term in terms)
     ]
-    matches.sort(
-        key=lambda item: (
-            item[1]["observed_at"],
-            item[1]["observation_id"],
-        ),
-        reverse=True,
-    )
+    if matches:
+        matches.sort(
+            key=lambda item: (
+                item[1]["observed_at"],
+                item[1]["observation_id"],
+            ),
+            reverse=True,
+        )
+    elif len(terms) > 1:
+        matches = [
+            (key, representative[key])
+            for key, found in matched_terms.items()
+            if found
+        ]
+        matches.sort(
+            key=lambda item: (
+                len(matched_terms[item[0]]),
+                item[1]["observed_at"],
+                item[1]["observation_id"],
+            ),
+            reverse=True,
+        )
     selected = matches[offset:offset + limit]
     items = []
     for key, row in selected:
@@ -418,7 +433,7 @@ def _history_root(
     return current
 
 
-def _history_search_snippet(text: str, terms: list[str], width: int = 140) -> str:
+def _history_search_snippet(text: str, terms: list[str], width: int = 400) -> str:
     normalized = " ".join(text.split())
     folded = normalized.casefold()
     positions = [folded.find(term.casefold()) for term in terms]
