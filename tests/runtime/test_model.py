@@ -21,7 +21,7 @@ class CLIModelSuccessArtifactTest(unittest.TestCase):
             artifact = Path(tmp) / "submission.json"
 
             def run_once(*_args, **_kwargs):
-                artifact.write_text('{"digest":"ok","constants":[]}', encoding="utf-8")
+                artifact.write_text('{"digest":"ok"}', encoding="utf-8")
                 return subprocess.CompletedProcess(["fake"], 0, stdout="", stderr="")
 
             runner = CLIModel("fake", cwd=tmp, success_artifact="submission.json")
@@ -50,7 +50,7 @@ class CLIModelSuccessArtifactTest(unittest.TestCase):
             artifact = Path(tmp) / "submission.json"
 
             def submitted_then_cleanup_failed(*_args, **_kwargs):
-                artifact.write_text('{"digest":"ok","constants":[]}', encoding="utf-8")
+                artifact.write_text('{"digest":"ok"}', encoding="utf-8")
                 return subprocess.CompletedProcess(
                     ["fake"], 1, stdout="", stderr="telemetry cleanup failed"
                 )
@@ -70,7 +70,7 @@ class CLIModelSuccessArtifactTest(unittest.TestCase):
             artifact = Path(tmp) / "submission.json"
 
             def submitted_then_timed_out(*_args, **_kwargs):
-                artifact.write_text('{"digest":"ok","constants":[]}', encoding="utf-8")
+                artifact.write_text('{"digest":"ok"}', encoding="utf-8")
                 raise subprocess.TimeoutExpired(["fake"], 300, output="", stderr="hung after submit")
 
             runner = CLIModel("fake", cwd=tmp, success_artifact="submission.json")

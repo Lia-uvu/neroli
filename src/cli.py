@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import config
-from config import MEMORY, custom_cli_cmd, load_settings, model_provider
+from config import MEMORY, load_settings
 from context import rebuild_context
 from db import (
     DB,
@@ -26,12 +26,18 @@ from db import (
     get_session_ids,
     ingest_conversation_tree,
     ingest_turns,
+    rebuild_conversation_nodes_fts,
     reconcile_deleted_files,
     refresh_session_forks,
+    room_for_session,
+    save_source_cursors,
+    select_changed_files_by_cursor,
+    source_for_session,
 )
 from loaders import load_conversation_tree, load_sources_for_ingest, message_to_dict
-from model import build_model
+from model import build_model, build_model_from_profile
 from pipeline import (
+    _sessions_needing_update_details,
     auto_generate_cards,
     check_card_gen_threshold,
     finalize_card_updates,
@@ -43,12 +49,6 @@ from pipeline import (
 from policy import View, parse_view
 
 SUBCOMMANDS = frozenset({"ingest", "cards", "index", "last24", "curate", "history", "config"})
-
-
-def default_model(settings: dict[str, Any] | None = None) -> str:
-    """Default generation model configured in ``settings.card_gen.model``."""
-    s = settings if settings is not None else load_settings()
-    return str(s.get("card_gen", {}).get("model", "gpt-5.5"))
 
 
 def load_env_file(path: Path) -> None:
@@ -124,26 +124,126 @@ def make_model(provider: str, model_name: str, args: argparse.Namespace):
 
 def _add_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "--profile",
+        default=None,
+        help="Named model profile from settings.json -> model_profiles.",
+    )
+    parser.add_argument(
         "--provider",
         choices=["ollama", "api", "cli"],
         default=None,
-        help="Model provider (default from settings).",
+        help="Override model provider (cli|api|ollama).",
     )
-    parser.add_argument("--model", default=None, help="Model name for the selected provider.")
-    parser.add_argument("--model-cmd", default=None, help="Full command template for --provider cli.")
-    parser.add_argument("--api-base-url", default=None, help="OpenAI-compatible API base URL.")
+    parser.add_argument("--model", default=None, help="Override model name for the selected provider.")
+    parser.add_argument("--model-cmd", default=None, help="Override command template for --provider cli.")
+    parser.add_argument("--api-base-url", default=None, help="Override OpenAI-compatible API base URL.")
     parser.add_argument(
         "--api-key-env",
-        default="CLAUDE_MEMORY_API_KEY",
-        help="Environment variable containing the API key.",
+        default=None,
+        help="Override environment variable containing the API key.",
     )
-    parser.add_argument("--api-temperature", type=float, default=0.0, help="Temperature for API calls.")
-    parser.add_argument("--api-max-tokens", type=int, default=None, help="Optional max_tokens for API calls.")
-    parser.add_argument("--api-timeout", type=float, default=240.0, help="API timeout in seconds.")
+    parser.add_argument("--api-temperature", type=float, default=None, help="Override temperature for API calls.")
+    parser.add_argument("--api-max-tokens", type=int, default=None, help="Override max_tokens for API calls.")
+    parser.add_argument("--api-timeout", type=float, default=None, help="Override timeout in seconds.")
 
 
-def _resolved_provider(args: argparse.Namespace, cfg: config.Config) -> str:
-    return getattr(args, "provider", None) or model_provider(cfg.settings or None)
+def _has_explicit_model_override(args: argparse.Namespace) -> bool:
+    return any(
+        getattr(args, attr, None) is not None
+        for attr in ("profile", "provider", "model", "model_cmd")
+    )
+
+
+def _build_runner_for_profile(
+    profile: config.ModelProfile,
+    args: argparse.Namespace,
+    *,
+    allow_cli_override: bool = True,
+    sandbox: str = "read-only",
+    timeout: float | None = None,
+    cwd: str | None = None,
+    success_artifact: str | None = None,
+):
+    effective_timeout = (
+        getattr(args, "api_timeout", None)
+        if allow_cli_override and getattr(args, "api_timeout", None) is not None
+        else timeout
+    )
+    if not allow_cli_override or not any(
+        getattr(args, attr, None) is not None
+        for attr in (
+            "provider",
+            "model",
+            "model_cmd",
+            "api_base_url",
+            "api_key_env",
+            "api_temperature",
+            "api_max_tokens",
+        )
+    ):
+        return build_model_from_profile(
+            profile,
+            sandbox=sandbox,
+            timeout=effective_timeout,
+            cwd=cwd,
+            success_artifact=success_artifact,
+        )
+
+    merged = config.ModelProfile(
+        name=profile.name,
+        provider=getattr(args, "provider", None) or profile.provider,
+        model=getattr(args, "model", None) or profile.model,
+        cli_cmd=getattr(args, "model_cmd", None)
+        if getattr(args, "model_cmd", None) is not None
+        else profile.cli_cmd,
+        reasoning_effort=profile.reasoning_effort,
+        base_url=getattr(args, "api_base_url", None) or profile.base_url,
+        api_key_env=getattr(args, "api_key_env", None) or profile.api_key_env,
+        temperature=(
+            getattr(args, "api_temperature", None)
+            if getattr(args, "api_temperature", None) is not None
+            else profile.temperature
+        ),
+        max_tokens=(
+            getattr(args, "api_max_tokens", None)
+            if getattr(args, "api_max_tokens", None) is not None
+            else profile.max_tokens
+        ),
+        timeout=effective_timeout if effective_timeout is not None else profile.timeout,
+    )
+    return build_model_from_profile(
+        merged,
+        sandbox=sandbox,
+        timeout=effective_timeout,
+        cwd=cwd,
+        success_artifact=success_artifact,
+    )
+
+
+def _card_model_resolver(args: argparse.Namespace, cfg: config.Config):
+    """Return a (source, room) -> ModelRunner resolver honoring CLI overrides and per-source profiles."""
+    cache: dict[str, Any] = {}
+    explicit_profile_name = getattr(args, "profile", None)
+    has_override = _has_explicit_model_override(args)
+
+    def resolve(source: str | None, room: str | None):
+        if explicit_profile_name:
+            profile = cfg.model_profile(explicit_profile_name)
+            key = f"override:{profile.name}"
+        elif has_override:
+            base_profile = cfg.card_profile_for(source, room)
+            profile = base_profile
+            key = f"override:{base_profile.name}"
+        else:
+            profile = cfg.card_profile_for(source, room)
+            key = profile.name
+        if key not in cache:
+            cache[key] = _build_runner_for_profile(
+                profile, args, allow_cli_override=has_override
+            )
+        return cache[key]
+
+    return resolve
 
 
 # ── Ingest helpers ───────────────────────────────────────────────────────────
@@ -192,6 +292,57 @@ def _collect_claude_trees(
     return trees
 
 
+def _collect_watched_agy_trees(
+    conn,
+    cfg: config.Config,
+    *,
+    scan_mode: bool,
+) -> tuple[list[Any], list[tuple[str, str, dict[str, tuple[float, int]]]], bool]:
+    """Discover and export changed ``agy`` transcripts using ``source_cursors``."""
+    agy_sources = cfg.sources(adapter="agy", watch=True)
+    if not agy_sources:
+        return [], [], False
+
+    from agy_adapter import discover_agy_transcripts, export_agy_tree
+
+    use_incremental = bool(
+        scan_mode
+        and cfg.settings.get("watcher", load_settings().get("watcher", {})).get(
+            "incremental_ingest", True
+        )
+    )
+    trees = []
+    cursor_updates: list[tuple[str, str, dict[str, tuple[float, int]]]] = []
+    for src in agy_sources:
+        if src.path is None or not src.path.expanduser().exists():
+            continue
+        for room_name in src.rooms:
+            room_cfg = cfg.room(room_name)
+            if room_cfg is None:
+                continue
+            convs = discover_agy_transcripts(src.path, room_cfg.dir)
+            if not convs:
+                continue
+            if use_incremental:
+                changed_paths, snapshot = select_changed_files_by_cursor(
+                    conn, src.adapter, room_name, [tpath for _, tpath in convs]
+                )
+                cursor_updates.append((src.adapter, room_name, snapshot))
+                changed_set = set(changed_paths)
+                selected_convs = [(cid, tpath) for cid, tpath in convs if tpath in changed_set]
+            else:
+                selected_convs = convs
+            if not selected_convs:
+                continue
+            envelope = export_agy_tree(selected_convs, room=room_name, source=src.adapter)
+            trees.append(
+                load_conversation_tree(
+                    envelope, Path(f"agy-{room_name}-tree.json"), cfg=cfg
+                )
+            )
+    return trees, cursor_updates, use_incremental
+
+
 def _run_ingest(
     conn,
     cfg: config.Config,
@@ -205,52 +356,79 @@ def _run_ingest(
     all_scan_inputs = list(inputs)
     state_path = None
     new_mtimes = None
-    if scan_mode and inputs:
-        if cfg.settings.get("watcher", load_settings().get("watcher", {})).get(
+    tree_inputs = list(inputs)
+    claude_cursors: list[tuple[str, str, dict[str, tuple[float, int]]]] = []
+    use_incremental = bool(
+        cfg.settings.get("watcher", load_settings().get("watcher", {})).get(
             "incremental_ingest", True
-        ):
-            from incremental import load_state, save_state, select_incremental, state_path_for
+        )
+    )
+    if scan_mode and inputs and use_incremental:
+        from incremental import load_state, save_state, select_incremental, state_path_for
 
-            state_path = state_path_for(db_path)
-            inputs, new_mtimes = select_incremental(conn, inputs, load_state(state_path))
+        state_path = state_path_for(db_path)
+        inputs, new_mtimes = select_incremental(conn, inputs, load_state(state_path))
+        if ingest_claude_tree:
+            by_room: dict[str, list[Path]] = {}
+            for path in all_scan_inputs:
+                room_name = cfg.room_for_source_path(path)
+                if room_name:
+                    by_room.setdefault(room_name, []).append(path)
+            selected_tree: list[Path] = []
+            for room_name, room_paths in sorted(by_room.items()):
+                changed, snapshot = select_changed_files_by_cursor(
+                    conn, "claude-code", room_name, room_paths
+                )
+                claude_cursors.append(("claude-code", room_name, snapshot))
+                selected_tree.extend(changed)
+            tree_inputs = selected_tree
 
     claude_trees = (
-        _collect_claude_trees(all_scan_inputs if scan_mode else list(inputs), cfg)
-        if ingest_claude_tree and inputs
+        _collect_claude_trees(tree_inputs, cfg)
+        if ingest_claude_tree and tree_inputs
         else []
+    )
+    agy_trees, agy_cursors, agy_incremental = (
+        _collect_watched_agy_trees(conn, cfg, scan_mode=scan_mode)
+        if scan_mode
+        else ([], [], False)
     )
 
     new_session_ids: list[str] = []
-    if inputs or claude_trees:
-        loaded = load_sources_for_ingest(inputs, cfg=cfg)
-        all_messages = list(loaded.messages)
-        if all_messages:
-            new_session_ids.extend(ingest_turns(conn, all_messages))
-        all_trees = [*loaded.conversation_trees, *claude_trees]
-        claude_tree_ids = {id(tree) for tree in claude_trees}
+    if inputs or claude_trees or agy_trees:
+        loaded = load_sources_for_ingest(inputs, cfg=cfg) if inputs else None
+        all_messages = list(loaded.messages) if loaded is not None else []
+        turn_messages = [
+            msg
+            for msg in all_messages
+            if (src := cfg.source_for_path(getattr(msg, "source_file", None))) is None
+            or src.cards
+        ]
+        if turn_messages:
+            new_session_ids.extend(ingest_turns(conn, turn_messages))
+        all_trees = [
+            *(loaded.conversation_trees if loaded is not None else []),
+            *claude_trees,
+            *agy_trees,
+        ]
         for tree in all_trees:
-            src_cfg = cfg.source_for(tree.source, tree.room)
-            # Claude Code tree nodes are history-only in Phase 1 to avoid duplicating turns.
-            project_cards = (
-                False
-                if id(tree) in claude_tree_ids
-                else bool(src_cfg and src_cfg.cards)
-            )
             new_session_ids.extend(
-                ingest_conversation_tree(conn, tree, project_cards=project_cards)
+                ingest_conversation_tree(conn, tree, project_cards=False)
             )
         new_session_ids = sorted(set(new_session_ids))
         tree_nodes = sum(len(tree.nodes) for tree in all_trees)
         observations = sum(len(tree.observations) for tree in all_trees)
         print(
             f"loaded {len(all_messages)} messages + {tree_nodes} tree nodes + "
-            f"{observations} observations; sessions with new turns: {len(new_session_ids)}"
+            f"{observations} observations; branches with new nodes: {len(new_session_ids)}"
         )
-    elif new_mtimes is not None:
+    elif new_mtimes is not None or agy_incremental or claude_cursors:
         print("no changed files since last ingest")
 
     if new_mtimes is not None and state_path is not None:
         save_state(state_path, new_mtimes)
+    for adapter_name, room_name, snapshot in (*claude_cursors, *agy_cursors):
+        save_source_cursors(conn, adapter_name, room_name, snapshot, prune_missing=True)
 
     if reconcile_deleted:
         project_dirs = [
@@ -272,7 +450,6 @@ def run_last24_summary(
 ) -> list[dict]:
     """Generate recent per-room last-24 summaries via configured agentic CLI."""
     import last24
-    from model import _build_codex_cmd_with_effort
 
     active_cfg = cfg or config.load()
     settings = active_cfg.settings or load_settings()
@@ -280,28 +457,39 @@ def run_last24_summary(
     if not l24_cfg.get("enabled", True):
         print("last24 summary skipped (settings.last24_summary.enabled=false)")
         return []
-    provider = _resolved_provider(args, active_cfg)
-    if provider != "cli":
-        raise RuntimeError("last24 summary requires provider=cli so recall and ./submit can run")
     direct = bool(getattr(args, "summarize_last24", False) or getattr(args, "summarize", False))
-    model_name = (getattr(args, "model", None) if direct else None) or l24_cfg.get(
-        "model", default_model(settings)
+    explicit_profile = (
+        active_cfg.model_profile(args.profile)
+        if (direct and getattr(args, "profile", None))
+        else None
     )
-    model_cmd = (
-        (getattr(args, "model_cmd", None) if direct else None)
-        or custom_cli_cmd(model_name, settings)
-        or _build_codex_cmd_with_effort(
-            model_name, l24_cfg.get("reasoning_effort", "medium"), sandbox="workspace-write"
-        )
+    default_profile = explicit_profile or active_cfg.profile_for_section(
+        "last24_summary", "model_profile"
     )
+
+    def _profile_for_room(room_name: str | None) -> config.ModelProfile:
+        if explicit_profile is not None or not room_name:
+            return default_profile
+        room_cfg = active_cfg.room(room_name)
+        if room_cfg is not None and room_cfg.last24_model:
+            return active_cfg.model_profile(room_cfg.last24_model)
+        return default_profile
+
+    target_rooms = last24.enabled_rooms(viewer, cfg=active_cfg)
+    check_profiles = [_profile_for_room(r) for r in target_rooms] or [default_profile]
+    for prof in check_profiles:
+        effective_provider = (getattr(args, "provider", None) if direct else None) or prof.provider
+        if effective_provider != "cli":
+            raise RuntimeError("last24 summary requires provider=cli so recall and ./submit can run")
     timeout = float(l24_cfg.get("timeout_seconds", 900))
 
-    def model_factory(cwd: str):
-        return build_model(
-            "cli",
-            model_name,
+    def model_factory(cwd: str, *, room: str | None = None):
+        return _build_runner_for_profile(
+            _profile_for_room(room),
+            args,
+            allow_cli_override=direct,
+            sandbox="workspace-write",
             timeout=timeout,
-            model_cmd=model_cmd,
             cwd=cwd,
             success_artifact="submission.json",
         )
@@ -321,7 +509,14 @@ def run_last24_summary(
 
 def _run_auto_cards(conn, args: argparse.Namespace, cfg: config.Config, *, dry_run: bool) -> int:
     s = (cfg.settings or load_settings()).get("card_gen", {})
-    targets = sessions_needing_update(conn, cfg=cfg)[: s.get("max_sessions_per_trigger", 3)]
+    if dry_run and getattr(args, "compare_turns", False):
+        import pipeline
+
+        cmp_result = pipeline._compare_tree_and_legacy_pending(conn, cfg=cfg)
+        print(json.dumps(cmp_result, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    all_targets = _sessions_needing_update_details(conn, cfg=cfg)
+    targets = all_targets[: s.get("max_sessions_per_trigger", 3)]
     ok, reason = check_card_gen_threshold(conn, cfg=cfg)
     if dry_run:
         if not ok or not targets:
@@ -329,8 +524,13 @@ def _run_auto_cards(conn, args: argparse.Namespace, cfg: config.Config, *, dry_r
             suffix = f"; {len(targets)} pending" if targets and not ok else ""
             print(f"auto-cards dry-run: not triggered ({why}{suffix})")
             return 0
-        for session_id, room in targets:
-            print(f"{session_id} [{room}]")
+        for item in targets:
+            prof = (
+                cfg.model_profile(args.profile)
+                if getattr(args, "profile", None)
+                else cfg.card_profile_for(item.get("source"), item["room"])
+            )
+            print(f"{item['session_id']} [{item['room']}] ({prof.name})")
         print(f"auto-cards dry-run: would update {len(targets)} sessions")
         return 0
     if not ok or not targets:
@@ -338,20 +538,26 @@ def _run_auto_cards(conn, args: argparse.Namespace, cfg: config.Config, *, dry_r
         suffix = f"; {len(targets)} pending" if targets and not ok else ""
         print(f"auto-cards: not triggered ({why}{suffix})")
         return 0
-    provider = _resolved_provider(args, cfg)
-    model_name = args.model or default_model(cfg.settings or None)
-    if provider == "cli" and not args.model_cmd:
-        effort = s.get("reasoning_effort", "low")
-        from model import _build_codex_cmd_with_effort
-
-        args.model_cmd = custom_cli_cmd(model_name, cfg.settings or None) or _build_codex_cmd_with_effort(
-            model_name, effort
+    resolver = _card_model_resolver(args, cfg)
+    profile_names = sorted({
+        (
+            args.profile
+            if getattr(args, "profile", None)
+            else cfg.card_profile_for(item.get("source"), item["room"]).name
         )
-    model = make_model(provider, model_name, args)
-    run_id = create_pipeline_run(conn, model.name, None, [])
-    n = auto_generate_cards(conn, run_id, model, cfg=cfg)
+        for item in targets
+    })
+    run_model_label = (
+        resolver(targets[0].get("source"), targets[0]["room"]).name
+        if len(profile_names) == 1
+        else f"profiles:{','.join(profile_names)}"
+    )
+    run_id = create_pipeline_run(conn, run_model_label, None, [])
+    n = auto_generate_cards(conn, run_id, resolver, cfg=cfg)
     if n:
-        print(f"auto-cards: updated {n} sessions")
+        remaining = max(0, len(all_targets) - n)
+        suffix = f" ({remaining} pending)" if remaining else ""
+        print(f"auto-cards: updated {n} sessions{suffix}")
         run_last24_summary(conn, args, viewer=args.context_room, cfg=cfg)
     return 0
 
@@ -369,14 +575,36 @@ def _run_process_sessions(
     dry_run: bool,
 ) -> int:
     if process_yesterday:
+        import tree_cards
+
+        recent_nodes = {
+            row["node_id"]
+            for row in conn.execute(
+                """
+                SELECT node_id FROM conversation_nodes
+                WHERE kind = 'message' AND substr(occurred_at, 1, 10) >= date('now', '-1 day')
+                """
+            ).fetchall()
+        }
+        tree_sids: list[str] = []
+        if recent_nodes:
+            for branch in tree_cards.decompose_forest(conn).values():
+                src_cfg = cfg.source_for(branch.source, branch.room)
+                if src_cfg is not None and not src_cfg.cards:
+                    continue
+                if branch.owned_node_ids & recent_nodes:
+                    tree_sids.append(branch.session_id)
         rows = conn.execute(
             """
             SELECT DISTINCT t.session_id FROM turns t
             JOIN messages m ON m.source_uuid = t.source_uuid
             WHERE substr(m.timestamp,1,10) >= date('now','-1 day')
+              AND NOT EXISTS (
+                SELECT 1 FROM conversation_card_branches b WHERE b.session_id = t.session_id
+              )
             """
         ).fetchall()
-        session_ids.extend(r["session_id"] for r in rows)
+        session_ids.extend(sorted(set(tree_sids) | {r["session_id"] for r in rows}))
         if not session_ids:
             print("no sessions with turns in the last day; nothing to card")
             return 0
@@ -407,25 +635,20 @@ def _run_process_sessions(
             print(session_id)
         return 0
 
-    settings = cfg.settings or load_settings()
-    s = settings.get("card_gen", {})
-    provider = _resolved_provider(args, cfg)
-    model_name = args.model or default_model(settings)
-    if provider == "cli" and not args.model_cmd:
-        from model import _build_codex_cmd_with_effort
-
-        args.model_cmd = custom_cli_cmd(model_name, settings) or _build_codex_cmd_with_effort(
-            model_name, s.get("reasoning_effort", "low")
-        )
-    model = make_model(provider, model_name, args)
-    run_id = create_pipeline_run(conn, model.name, None, inputs)
+    resolver = _card_model_resolver(args, cfg)
+    first_source = source_for_session(conn, session_ids[0])
+    first_room = room_for_session(conn, session_ids[0], cfg=cfg)
+    run_id = create_pipeline_run(conn, resolver(first_source, first_room).name, None, inputs)
 
     failed = []
     changed = False
     for idx, session_id in enumerate(session_ids, 1):
         try:
+            sess_source = source_for_session(conn, session_id)
+            sess_room = room_for_session(conn, session_id, cfg=cfg)
+            model = resolver(sess_source, sess_room)
             changed = (
-                process_session(conn, run_id, session_id, model, room=args.room, cfg=cfg)
+                process_session(conn, run_id, session_id, model, room=sess_room, cfg=cfg)
                 or changed
             )
             conn.commit()
@@ -470,28 +693,21 @@ def _run_curate_stage(
     night = args.night or treesnap.tonight_night(cfg=cfg)
     if full:
         import curator
-        from model import _build_codex_cmd_with_effort
 
-        provider = _resolved_provider(args, cfg)
-        model_name = args.model or ms.get("model", default_model(settings))
-        model_cmd = args.model_cmd
-        if provider == "cli" and not model_cmd:
-            model_cmd = custom_cli_cmd(model_name, settings) or _build_codex_cmd_with_effort(
-                model_name, ms.get("reasoning_effort", "low"), sandbox="workspace-write"
-            )
+        if getattr(args, "profile", None):
+            profile = cfg.model_profile(args.profile)
+        else:
+            profile = cfg.profile_for_section("midlayer", "model_profile")
         timeout = float(ms.get("timeout_seconds", 900))
         treesnap.snapshot(conn, night=night)
 
         def make_curator_model(cwd: str):
-            return build_model(
-                provider,
-                model_name,
-                api_base_url=args.api_base_url or os.environ.get("CLAUDE_MEMORY_API_BASE_URL"),
-                api_key_env=args.api_key_env,
-                temperature=args.api_temperature,
-                max_tokens=args.api_max_tokens,
+            return _build_runner_for_profile(
+                profile,
+                args,
+                allow_cli_override=True,
+                sandbox="workspace-write",
                 timeout=timeout,
-                model_cmd=model_cmd,
                 cwd=cwd,
                 success_artifact="submission.json",
             )
@@ -504,7 +720,7 @@ def _run_curate_stage(
                 print(f"curate {r['room']}: skipped ({r['skipped']})")
                 continue
             via = "submit" if r.get("submitted") else "stdout-fallback"
-            print(f"curate {r['room']}: digest {r['digest_chars']}字 [{via}], constants {r['constants']}")
+            print(f"curate {r['room']}: digest {r['digest_chars']}字 [{via}]")
         return 0
 
     if snapshot:
@@ -592,7 +808,11 @@ def _exec_rebuild_cards(conn, cfg: config.Config, context_room: str | None) -> i
     return 0
 
 
-def _exec_rebuild_index(conn) -> int:
+def _exec_rebuild_index(conn, *, rebuild_nodes_fts: bool = False) -> int:
+    if rebuild_nodes_fts:
+        n = rebuild_conversation_nodes_fts(conn)
+        print(f"rebuilt conversation_nodes_fts: {n} nodes")
+        return 0
     print(f"rebuilt index: {rebuild_index(conn)}")
     return 0
 
@@ -650,18 +870,20 @@ def _exec_ingest_and_cards(
     if process_yesterday:
         process_existing = True
         skip_processed = True
+    session_ids: list[str] = list(getattr(args, "session_id", None) or [])
+    if getattr(args, "session_file", None):
+        session_ids.extend(read_session_file(args.session_file))
+    explicit_session_filter = bool(session_ids)
+    if explicit_session_filter and not args.inputs:
+        process_existing = True
     inputs = [] if process_existing else (args.inputs or default_inputs(cfg))
     has_explicit_inputs = bool(args.inputs)
     scan_mode = not (
         process_existing
         or args.inputs
-        or getattr(args, "session_id", None)
-        or getattr(args, "session_file", None)
+        or explicit_session_filter
     )
-    session_ids: list[str] = list(getattr(args, "session_id", None) or [])
-    if getattr(args, "session_file", None):
-        session_ids.extend(read_session_file(args.session_file))
-    if inputs:
+    if inputs or (scan_mode and cfg.sources(adapter="agy", watch=True)):
         new_ids = _run_ingest(
             conn,
             cfg,
@@ -674,6 +896,9 @@ def _exec_ingest_and_cards(
         session_ids = (
             new_ids if not session_ids else sorted(set(session_ids) & set(new_ids))
         )
+        if explicit_session_filter and not session_ids:
+            print("no matching sessions after applying --session-id/--session-file filter")
+            return 0
     if ingest_only:
         print(f"wrote {args.db}")
         return 0
@@ -735,9 +960,14 @@ def _cmd_config(args: argparse.Namespace) -> int:
             return 0
         for src in matched:
             path_str = str(src.path) if src.path is not None else "-"
+            extra = (
+                f"\tmin_first_session_turns={src.min_first_session_turns}"
+                if src.min_first_session_turns is not None
+                else ""
+            )
             print(
                 f"{src.adapter}\t{','.join(src.rooms)}\t{path_str}\t"
-                f"watch={str(src.watch).lower()}\tcards={str(src.cards).lower()}"
+                f"watch={str(src.watch).lower()}\tcards={str(src.cards).lower()}{extra}"
             )
         return 0
     if action == "setting":
@@ -804,12 +1034,12 @@ def _run_subcommand(argv: list[str]) -> int:
     _add_model_args(p_cards)
     p_cards.add_argument("--auto", action="store_true")
     p_cards.add_argument("--dry-run", action="store_true")
+    p_cards.add_argument("--compare-turns", action="store_true")
     p_cards.add_argument("--process-existing", action="store_true")
     p_cards.add_argument("--skip-processed", action="store_true")
     p_cards.add_argument("--process-yesterday", action="store_true")
     p_cards.add_argument("--session-id", action="append")
     p_cards.add_argument("--session-file", type=Path)
-    p_cards.add_argument("--room", default=None)
     p_cards.add_argument("--context-room", default=None)
     p_cards.add_argument("--rebuild", action="store_true", help="Rewrite <room>/cards-last-24.md.")
     p_cards.add_argument("--reroom", action="store_true")
@@ -821,6 +1051,7 @@ def _run_subcommand(argv: list[str]) -> int:
     p_idx = sub.add_parser("index", help="Rebuild the Leiden card index.")
     p_idx.add_argument("--db", type=Path, default=DB)
     p_idx.add_argument("--rebuild", action="store_true", default=True)
+    p_idx.add_argument("--rebuild-nodes-fts", action="store_true")
 
     # last24
     p_l24 = sub.add_parser("last24", help="Build cards-last-24 and run/export last24 summaries.")
@@ -914,7 +1145,9 @@ def _run_subcommand(argv: list[str]) -> int:
     conn = connect(args.db)
     try:
         if args.command == "index":
-            return _exec_rebuild_index(conn)
+            return _exec_rebuild_index(
+                conn, rebuild_nodes_fts=getattr(args, "rebuild_nodes_fts", False)
+            )
         if args.command == "last24":
             return _exec_last24(
                 conn,
@@ -972,6 +1205,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-messages", type=int, default=80, help="Tail limit for --dump-json convenience only; use 0 for all.")
     parser.add_argument("--rebuild-cards", "--rebuild-context", dest="rebuild_context", action="store_true", help="Only rewrite <room>/cards-last-24.md.")
     parser.add_argument("--rebuild-index", action="store_true", help="Only rebuild the card index.")
+    parser.add_argument("--rebuild-nodes-fts", action="store_true", help="Rebuild conversation_nodes_fts from conversation_nodes.")
     parser.add_argument("--rebuild-forks", action="store_true", help="Rebuild session fork relationships.")
     parser.add_argument("--reroom-cards", action="store_true", help="Re-derive each card's room and rebuild context.")
     parser.add_argument("--list-forks", action="store_true", help="List session fork relationships.")
@@ -994,6 +1228,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-processed", action="store_true")
     parser.add_argument("--process-yesterday", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--compare-turns", action="store_true")
     parser.add_argument("--viewer", dest="context_room", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--context-room", dest="context_room", default=None)
     parser.add_argument("--room", default=None)
@@ -1043,6 +1278,8 @@ def _run_legacy(argv: list[str] | None) -> int:
             return _exec_rebuild_cards(conn, cfg, args.context_room)
         if args.rebuild_index:
             return _exec_rebuild_index(conn)
+        if args.rebuild_nodes_fts:
+            return _exec_rebuild_index(conn, rebuild_nodes_fts=True)
         if args.rebuild_forks:
             return _exec_rebuild_forks(conn)
         if args.reroom_cards:

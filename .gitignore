@@ -7,6 +7,7 @@ config/rooms.json
 prompts/personas/*.md
 !prompts/personas/*.example.md
 prompts/gen-cards-prompt.md
+prompts/structure.md
 prompts/archive/
 docs/design-leiden.html
 docs/archive/

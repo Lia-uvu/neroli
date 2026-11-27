@@ -45,12 +45,12 @@ def rebuild_context(
         rebuild_context_for(conn, room_cfg.name, cfg=active_cfg)
 
 
-def rebuild_context_for(
+def render_cards_last_24(
     conn: sqlite3.Connection,
     viewer: str,
     *,
     cfg: Config | None = None,
-) -> None:
+) -> str:
     active_cfg = cfg or config.load()
     settings = active_cfg.settings or load_settings()
     s = settings.get("context", {})
@@ -90,9 +90,20 @@ def rebuild_context_for(
         content = row["headline"]
         room_tag = f" [{row['room']}]" if not view.includes(row["room"]) else ""
         lines.append(f"- {time_str} {content}{room_tag} ·{row['card_id']}")
+    return "\n".join(lines) + "\n"
+
+
+def rebuild_context_for(
+    conn: sqlite3.Connection,
+    viewer: str,
+    *,
+    cfg: Config | None = None,
+) -> None:
+    active_cfg = cfg or config.load()
+    text = render_cards_last_24(conn, viewer, cfg=active_cfg)
     path = cards_path_for(viewer, cfg=active_cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.write_text(text, encoding="utf-8")
 
 
 def dedupe_context_rows(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[sqlite3.Row]:

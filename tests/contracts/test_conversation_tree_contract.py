@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 import db  # noqa: E402
 import loaders  # noqa: E402
 import pipeline  # noqa: E402
+import tree_cards  # noqa: E402
 from gen_cards import update_session_cards  # noqa: E402
 from history import (  # noqa: E402
     list_history_contexts,
@@ -101,7 +102,7 @@ class ConversationTreeContractTest(unittest.TestCase):
 
     def revision(self) -> int:
         return self.conn.execute(
-            "SELECT revision FROM change_watermarks WHERE name='turns'"
+            "SELECT revision FROM change_watermarks WHERE name='nodes'"
         ).fetchone()[0]
 
     def test_whole_tree_cards_both_branches_but_cursor_only_changes_rendering(self) -> None:
@@ -112,21 +113,30 @@ class ConversationTreeContractTest(unittest.TestCase):
             self.conn.execute("SELECT COUNT(*) FROM conversation_nodes").fetchone()[0],
             3,
         )
-        self.assertEqual(len(branches), 2)
         self.assertEqual(
-            self.conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0],
-            4,
+            self.conn.execute("SELECT COUNT(*) FROM conversation_nodes_fts").fetchone()[0],
+            3,
         )
-        branch_rows = self.conn.execute(
-            """
-            SELECT t.session_id, n.native_node_id, t.is_context
-            FROM turns t JOIN conversation_nodes n ON n.node_id = t.source_uuid
-            ORDER BY t.session_id, t.line_no
-            """
-        ).fetchall()
+        self.assertEqual(len(branches), 2)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
         self.assertEqual(
-            sorted((row["native_node_id"], row["is_context"]) for row in branch_rows),
-            [("left", 0), ("right", 0), ("root", 0), ("root", 1)],
+            self.conn.execute("SELECT COUNT(*) FROM conversation_card_branches").fetchone()[0],
+            0,
+        )
+        self.assertEqual(self.revision(), 3)
+
+        decomposed = tree_cards.decompose_forest(self.conn)
+        self.assertEqual(set(decomposed), set(branches))
+        branch_pairs = sorted(
+            (nd["native_node_id"], nd["node_id"] in b.owned_node_ids)
+            for b in decomposed.values()
+            for rnd in b.rounds
+            for nd in rnd.nodes
+        )
+        self.assertEqual(
+            branch_pairs,
+            [("left", True), ("right", True), ("root", False), ("root", True)],
         )
 
         before = self.revision()
@@ -160,8 +170,8 @@ class ConversationTreeContractTest(unittest.TestCase):
             self.conn, self.load(envelope()), project_cards=False
         )
 
-        self.assertEqual(branches, [])
-        self.assertEqual(self.revision(), before)
+        self.assertEqual(len(branches), 2)
+        self.assertEqual(self.revision(), before + 3)
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM conversation_nodes").fetchone()[0],
             3,
@@ -200,24 +210,21 @@ class ConversationTreeContractTest(unittest.TestCase):
             self.conn.execute("SELECT COUNT(*) FROM conversation_nodes").fetchone()[0],
             1,
         )
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        decomposed = tree_cards.decompose_forest(self.conn)
+        self.assertEqual(len(decomposed), 1)
+        only_branch = next(iter(decomposed.values()))
+        self.assertEqual(only_branch.rounds, ())
 
         completed = envelope(cursor="left")
         completed["nodes"] = completed["nodes"][:2]
         db.ingest_conversation_tree(self.conn, self.load(completed))
 
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 2)
-        rows = self.conn.execute(
-            """
-            SELECT n.native_node_id, t.round, t.message_seq
-            FROM turns t JOIN conversation_nodes n ON n.node_id = t.source_uuid
-            ORDER BY t.line_no
-            """
-        ).fetchall()
+        decomposed = tree_cards.decompose_forest(self.conn)
+        only_branch = next(iter(decomposed.values()))
+        self.assertEqual(len(only_branch.rounds), 1)
         self.assertEqual(
-            [(row["native_node_id"], row["round"], row["message_seq"]) for row in rows],
-            [("root", 1, 1), ("left", 1, 2)],
+            [(nd["native_node_id"], only_branch.rounds[0].round_no) for nd in only_branch.rounds[0].nodes],
+            [("root", 1), ("left", 1)],
         )
 
     def test_structural_error_does_not_complete_a_user_turn(self) -> None:
@@ -232,8 +239,9 @@ class ConversationTreeContractTest(unittest.TestCase):
         db.ingest_conversation_tree(self.conn, self.load(payload))
 
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM conversation_nodes").fetchone()[0], 2)
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.assertEqual(self.revision(), 1)  # only the user message node bumped nodes watermark
+        decomposed = tree_cards.decompose_forest(self.conn)
+        self.assertEqual(next(iter(decomposed.values())).rounds, ())
 
     def test_completed_history_does_not_admit_a_failed_tail_user(self) -> None:
         payload = envelope(cursor="error")
@@ -259,14 +267,10 @@ class ConversationTreeContractTest(unittest.TestCase):
         ]
         db.ingest_conversation_tree(self.conn, self.load(payload))
 
-        projected = self.conn.execute(
-            """
-            SELECT n.native_node_id
-            FROM turns t JOIN conversation_nodes n ON n.node_id = t.source_uuid
-            ORDER BY t.line_no
-            """
-        ).fetchall()
-        self.assertEqual([row["native_node_id"] for row in projected], ["root", "left"])
+        decomposed = tree_cards.decompose_forest(self.conn)
+        branch = next(iter(decomposed.values()))
+        projected = [nd["native_node_id"] for rnd in branch.rounds for nd in rnd.nodes]
+        self.assertEqual(projected, ["root", "left"])
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM conversation_nodes").fetchone()[0],
             4,
@@ -274,15 +278,14 @@ class ConversationTreeContractTest(unittest.TestCase):
 
     def test_fork_cards_can_both_include_the_shared_ancestor(self) -> None:
         db.ingest_conversation_tree(self.conn, self.load(envelope()))
-        owner_rows = self.conn.execute(
-            """
-            SELECT n.native_node_id, owned.session_id
-            FROM conversation_nodes n
-            JOIN conversation_node_branches owned ON owned.node_id = n.node_id
-            WHERE n.kind = 'message'
-            """
-        ).fetchall()
-        owner = {row["native_node_id"]: row["session_id"] for row in owner_rows}
+        decomposed = tree_cards.decompose_forest(self.conn)
+        owner = {
+            nd["native_node_id"]: sid
+            for sid, br in decomposed.items()
+            for rnd in br.rounds
+            for nd in rnd.nodes
+            if nd["node_id"] in br.owned_node_ids
+        }
         parent_session = owner["root"]
         self.assertEqual(owner["left"], parent_session)
         child_session = owner["right"]
@@ -345,14 +348,9 @@ class ConversationTreeContractTest(unittest.TestCase):
 
     def test_inclusive_card_boundaries_can_repeat_nodes_in_one_session(self) -> None:
         db.ingest_conversation_tree(self.conn, self.load(envelope()))
-        parent_session = self.conn.execute(
-            """
-            SELECT owned.session_id
-            FROM conversation_node_branches owned
-            JOIN conversation_nodes n ON n.node_id = owned.node_id
-            WHERE n.native_node_id = 'root'
-            """
-        ).fetchone()[0]
+        decomposed = tree_cards.decompose_forest(self.conn)
+        parent_branch = next(br for br in decomposed.values() if br.parent_session_id is None)
+        parent_session = parent_branch.session_id
         for index in (1, 2):
             card_id = f"{parent_session[:8]}#overlap-{index}"
             db.insert_card(
@@ -370,7 +368,11 @@ class ConversationTreeContractTest(unittest.TestCase):
                     "raw": "fixture",
                 },
             )
-            db.attach_card_nodes(self.conn, card_id, parent_session, 1, 1)
+            db.attach_card_nodes_direct(
+                self.conn,
+                card_id,
+                tree_cards.branch_node_ids_for_range(parent_branch, 1, 1),
+            )
 
         uses = self.conn.execute(
             """
@@ -399,15 +401,7 @@ class ConversationTreeContractTest(unittest.TestCase):
         }
         with patch.object(pipeline, "load_settings", return_value=settings):
             selected = {sid for sid, _room in pipeline.sessions_needing_update(self.conn)}
-        self.assertEqual(
-            selected,
-            {
-                row["session_id"]
-                for row in self.conn.execute(
-                    "SELECT session_id FROM conversation_card_branches"
-                ).fetchall()
-            },
-        )
+        self.assertEqual(selected, set(tree_cards.decompose_forest(self.conn)))
 
     def test_missing_parent_and_node_mutation_are_hard_failures(self) -> None:
         bad = envelope()
@@ -606,6 +600,261 @@ class ConversationTreeContractTest(unittest.TestCase):
             search_history_contexts(self.conn, View.ALL, query="   ")
         with self.assertRaises(TypeError):
             search_history_contexts(self.conn, "den", query="question")  # type: ignore[arg-type]
+
+        # Chinese jieba FTS5 + substring fallback + zero writes
+        zh_env = {
+            "format": "neroli-conversation-tree-v1",
+            "source": "fake-tree",
+            "room": "den",
+            "nodes": [
+                {
+                    "native_node_id": "zh-u1",
+                    "native_parent_node_id": None,
+                    "occurred_at": "2026-08-03T15:00:00Z",
+                    "kind": "message",
+                    "source_type": "message",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "今天去买生日礼物和梧桐树苗"}],
+                    },
+                },
+                {
+                    "native_node_id": "zh-a1",
+                    "native_parent_node_id": "zh-u1",
+                    "occurred_at": "2026-08-03T15:00:05Z",
+                    "kind": "message",
+                    "source_type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "记得带好花盆"}],
+                    },
+                },
+            ],
+            "observations": [
+                {
+                    "native_context_id": "zh-session",
+                    "kind": "cursor",
+                    "native_node_id": "zh-a1",
+                    "observed_at": "2026-08-03T15:00:06Z",
+                    "payload": {"runtime": "fake"},
+                }
+            ],
+        }
+        db.ingest_conversation_tree(self.conn, self.load(zh_env))
+        before_zh = self.conn.total_changes
+        zh_hits = search_history_contexts(
+            self.conn, parse_view("den"), query="生日礼物 花盆", rooms=["den"]
+        )
+        self.assertEqual([item["native_context_id"] for item in zh_hits["contexts"]], ["zh-session"])
+        # Mid-word substring falls back cleanly when FTS yields 0 rows
+        sub_hits = search_history_contexts(
+            self.conn, parse_view("den"), query="quest", rooms=["den"]
+        )
+        self.assertGreaterEqual(len(sub_hits["contexts"]), 1)
+        self.assertEqual(self.conn.total_changes, before_zh)
+
+    def test_skipped_early_rounds_do_not_retrigger_tree_card_generation(self) -> None:
+        linear_env = {
+            "format": "neroli-conversation-tree-v1",
+            "source": "fake-tree",
+            "room": "den",
+            "nodes": [
+                {
+                    "native_node_id": "u1",
+                    "native_parent_node_id": None,
+                    "occurred_at": "2026-08-03T11:01:00Z",
+                    "kind": "message",
+                    "source_type": "message",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                },
+                {
+                    "native_node_id": "a1",
+                    "native_parent_node_id": "u1",
+                    "occurred_at": "2026-08-03T11:01:05Z",
+                    "kind": "message",
+                    "source_type": "message",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+                },
+                {
+                    "native_node_id": "u2",
+                    "native_parent_node_id": "a1",
+                    "occurred_at": "2026-08-03T11:02:00Z",
+                    "kind": "message",
+                    "source_type": "message",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "topic A"}]},
+                },
+                {
+                    "native_node_id": "a2",
+                    "native_parent_node_id": "u2",
+                    "occurred_at": "2026-08-03T11:02:05Z",
+                    "kind": "message",
+                    "source_type": "message",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "reply A"}]},
+                },
+                {
+                    "native_node_id": "u3",
+                    "native_parent_node_id": "a2",
+                    "occurred_at": "2026-08-03T11:03:00Z",
+                    "kind": "message",
+                    "source_type": "message",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "topic B"}]},
+                },
+                {
+                    "native_node_id": "a3",
+                    "native_parent_node_id": "u3",
+                    "occurred_at": "2026-08-03T11:03:05Z",
+                    "kind": "message",
+                    "source_type": "message",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "reply B"}]},
+                },
+            ],
+            "observations": [
+                {
+                    "native_context_id": "linear-ctx",
+                    "kind": "cursor",
+                    "native_node_id": "a3",
+                    "observed_at": "2026-08-03T11:03:06Z",
+                    "payload": {"runtime": "fake"},
+                }
+            ],
+        }
+        db.ingest_conversation_tree(self.conn, self.load(linear_env))
+        branch = next(iter(tree_cards.decompose_forest(self.conn).values()))
+        session_id = branch.session_id
+
+        card_id = f"{session_id[:8]}#1"
+        db.insert_card(
+            self.conn,
+            {
+                "card_id": card_id,
+                "session_id": session_id,
+                "turns": [2, 3],
+                "headline": "topics A and B",
+                "share": "covered R2-R3",
+                "private": "",
+                "tags": [],
+                "room": "den",
+                "model": "fixture",
+                "raw": "fixture",
+            },
+        )
+        db.attach_card_nodes_direct(
+            self.conn,
+            card_id,
+            tree_cards.branch_node_ids_for_range(branch, 2, 3),
+        )
+        self.conn.commit()
+
+        self.assertFalse(db.tree_session_has_uncovered_nodes(self.conn, session_id))
+        import config
+        cfg = config.from_dicts(
+            rooms_data={
+                "rooms": [{"name": "den", "dir": str(ROOT / "tests")}],
+                "sources": [{"adapter": "fake-tree", "room": "den", "cards": True}],
+            }
+        )
+        with patch.object(pipeline, "load_settings", return_value={"card_gen": {}}):
+            self.assertEqual(pipeline.sessions_needing_update(self.conn, cfg=cfg), [])
+
+        run_id = db.create_pipeline_run(self.conn, "fake:model", None, [])
+        with patch("gen_cards.generate") as gen_mock:
+            res = update_session_cards(self.conn, run_id, session_id, StubModel(), room="den", cfg=cfg)
+        self.assertEqual(res, [])
+        gen_mock.assert_not_called()
+
+        # Append R4 -> now it MUST be detected as uncovered with 1 uncovered round.
+        linear_env["nodes"].extend([
+            {
+                "native_node_id": "u4",
+                "native_parent_node_id": "a3",
+                "occurred_at": "2026-08-03T11:04:00Z",
+                "kind": "message",
+                "source_type": "message",
+                "message": {"role": "user", "content": [{"type": "text", "text": "topic C"}]},
+            },
+            {
+                "native_node_id": "a4",
+                "native_parent_node_id": "u4",
+                "occurred_at": "2026-08-03T11:04:05Z",
+                "kind": "message",
+                "source_type": "message",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "reply C"}]},
+            },
+        ])
+        linear_env["observations"][0]["native_node_id"] = "a4"
+        linear_env["observations"][0]["observed_at"] = "2026-08-03T11:04:06Z"
+        db.ingest_conversation_tree(self.conn, self.load(linear_env))
+
+        self.assertTrue(db.tree_session_has_uncovered_nodes(self.conn, session_id))
+        with patch.object(pipeline, "load_settings", return_value={"card_gen": {}}):
+            details = pipeline._sessions_needing_update_details(self.conn, cfg=cfg)
+        self.assertEqual(len(details), 1)
+        self.assertEqual(details[0]["session_id"], session_id)
+        self.assertEqual(details[0]["uncovered_rounds"], 1)
+
+    def test_tail_rewrite_avoids_card_id_collision_with_gaps(self) -> None:
+        from gen_cards import _plan_tail_rewrite
+
+        linear_env = {
+            "format": "neroli-conversation-tree-v1",
+            "source": "fake-tree",
+            "room": "den",
+            "nodes": [
+                {
+                    "native_node_id": f"n{i}",
+                    "native_parent_node_id": None if i == 1 else f"n{i-1}",
+                    "occurred_at": f"2026-08-03T11:{i:02d}:00Z",
+                    "kind": "message",
+                    "source_type": "message",
+                    "message": {
+                        "role": "user" if i % 2 == 1 else "assistant",
+                        "content": [{"type": "text", "text": f"msg {i}"}],
+                    },
+                }
+                for i in range(1, 9)
+            ],
+            "observations": [
+                {
+                    "native_context_id": "gap-ctx",
+                    "kind": "cursor",
+                    "native_node_id": "n8",
+                    "observed_at": "2026-08-03T11:09:00Z",
+                    "payload": {"runtime": "fake"},
+                }
+            ],
+        }
+        db.ingest_conversation_tree(self.conn, self.load(linear_env))
+        branch = next(iter(tree_cards.decompose_forest(self.conn).values()))
+        session_id = branch.session_id
+        # Insert cards with a gap: #1 (R1), #2 (R2), #6 (R3), #7 (R4)
+        for seq, r in [(1, 1), (2, 2), (6, 3), (7, 4)]:
+            cid = f"{session_id[:8]}#{seq}"
+            db.insert_card(
+                self.conn,
+                {
+                    "card_id": cid,
+                    "session_id": session_id,
+                    "turns": [r, r],
+                    "headline": f"h{seq}",
+                    "share": f"s{seq}",
+                    "private": "",
+                    "tags": [],
+                    "room": "den",
+                    "model": "fixture",
+                    "raw": "fixture",
+                },
+            )
+            db.attach_card_nodes_direct(
+                self.conn,
+                cid,
+                tree_cards.branch_node_ids_for_range(branch, r, r),
+            )
+        self.conn.commit()
+
+        existing = db.get_session_cards(self.conn, session_id)
+        plan = _plan_tail_rewrite(session_id, existing, initial_context_round=1)
+        self.assertEqual(plan.owned_tail_card_id, f"{session_id[:8]}#7")
+        self.assertEqual(plan.next_card_seq, 7)
 
 
 if __name__ == "__main__":

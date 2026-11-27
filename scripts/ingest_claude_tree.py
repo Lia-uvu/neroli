@@ -23,6 +23,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", type=Path, default=db.DB)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
+        "--incremental",
+        action="store_true",
+        help="Skip JSONL files whose (mtime, size) matches source_cursors.",
+    )
+    parser.add_argument(
         "--project-cards",
         action="store_true",
         help="Explicitly project tree messages into Card turns (off for legacy transition).",
@@ -49,23 +54,41 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("history repair is only valid for history-only ingest")
 
     cfg = config.load()
-    batches = []
+    if args.incremental and repair_requested:
+        parser.error("--incremental cannot be combined with history repair")
+
+    cursor_conn = db.connect(args.db) if args.incremental and args.db.exists() else None
+    batches: list[tuple[object, bool, str, dict[str, tuple[float, int]] | None]] = []
     report: dict[str, object] = {"rooms": {}, "project_cards": args.project_cards}
-    for src in cfg.sources(adapter="claude-code"):
-        if src.path is None or len(src.rooms) != 1:
-            continue
-        room, project_dir = src.rooms[0], src.path
-        paths = sorted(project_dir.glob("*.jsonl"), key=str)
-        envelope = export_claude_code_tree(paths, room=room)
-        batch = loaders.load_conversation_tree(
-            envelope, Path(f"claude-code-{room}-tree.json"), cfg=cfg
-        )
-        batches.append(batch)
-        report["rooms"][room] = {
-            "files": len(paths),
-            "nodes": len(batch.nodes),
-            "observations": len(batch.observations),
-        }
+    try:
+        for src in cfg.sources(adapter="claude-code"):
+            if src.path is None or len(src.rooms) != 1:
+                continue
+            room, project_dir = src.rooms[0], src.path
+            all_paths = sorted(project_dir.glob("*.jsonl"), key=str)
+            cursor_snapshot: dict[str, tuple[float, int]] | None = None
+            if cursor_conn is not None:
+                paths, cursor_snapshot = db.select_changed_files_by_cursor(
+                    cursor_conn, "claude-code", room, all_paths
+                )
+            else:
+                paths = all_paths
+            if not paths:
+                report["rooms"][room] = {"files": 0, "skipped_unchanged": len(all_paths), "nodes": 0, "observations": 0}
+                continue
+            envelope = export_claude_code_tree(paths, room=room)
+            batch = loaders.load_conversation_tree(
+                envelope, Path(f"claude-code-{room}-tree.json"), cfg=cfg
+            )
+            batches.append((batch, src.cards, room, cursor_snapshot))
+            report["rooms"][room] = {
+                "files": len(paths),
+                "nodes": len(batch.nodes),
+                "observations": len(batch.observations),
+            }
+    finally:
+        if cursor_conn is not None:
+            cursor_conn.close()
 
     if args.dry_run and not repair_requested:
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
@@ -75,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     if repair_requested:
         report["history_repair"] = _repair_history_only_nodes(
             conn,
-            batches,
+            [batch for batch, _, _, _ in batches],
             apply=not args.dry_run,
             allow_portable_noise=args.repair_portable_noise,
             allow_parent_structure=args.repair_history_structure,
@@ -88,12 +111,14 @@ def main(argv: list[str] | None = None) -> int:
     before_revision = _turn_revision(conn)
     before_model_calls = _count(conn, "model_calls")
     changed_sessions: list[str] = []
-    for batch in batches:
+    for batch, src_cards, room_name, cursor_snapshot in batches:
         changed_sessions.extend(
             db.ingest_conversation_tree(
-                conn, batch, project_cards=args.project_cards
+                conn, batch, project_cards=(args.project_cards and src_cards)
             )
         )
+        if cursor_snapshot is not None:
+            db.save_source_cursors(conn, "claude-code", room_name, cursor_snapshot, prune_missing=True)
     after_revision = _turn_revision(conn)
     after_model_calls = _count(conn, "model_calls")
     report["result"] = {
@@ -274,6 +299,10 @@ def _repair_history_only_nodes(
                         WHERE node_id = ? AND kind = 'message'
                         """,
                         (node.kind, node.node_id),
+                    )
+                    conn.execute(
+                        "DELETE FROM conversation_nodes_fts WHERE node_id = ?",
+                        (node.node_id,),
                     )
             foreign_key_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
             if foreign_key_errors:

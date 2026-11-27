@@ -39,6 +39,55 @@ class ParseCardsTest(unittest.TestCase):
         self.assertEqual(cards[0]["private"], "")
         self.assertEqual(cards[0]["tags"], ["FF14", "休息"])
 
+    def test_parses_strict_json_array_and_fenced_json(self):
+        text = """```json
+[
+  {
+    "turns": "13-20",
+    "headline": "一句话总结。",
+    "share": "",
+    "private": "私密正文。",
+    "tags": "词语/测试/标签"
+  },
+  {
+    "turns": "21",
+    "headline": "第二张卡。",
+    "share": "公开部分。",
+    "private": "",
+    "tags": ["数组标签", "兼容"]
+  }
+]
+```"""
+        cards = parse_cards(text)
+
+        self.assertEqual(len(cards), 2)
+        self.assertEqual(cards[0]["turns"], [13, 20])
+        self.assertEqual(cards[0]["headline"], "一句话总结。")
+        self.assertEqual(cards[0]["share"], "")
+        self.assertEqual(cards[0]["private"], "私密正文。")
+        self.assertEqual(cards[0]["tags"], ["词语", "测试", "标签"])
+        self.assertEqual(cards[1]["turns"], [21, 21])
+        self.assertEqual(cards[1]["tags"], ["数组标签", "兼容"])
+
+    def test_parses_markdown_decorated_card_headers(self):
+        text = (
+            "## 卡片 1\n\n"
+            "**turns: 1-2**\n"
+            "**headline:** 她学会了怎么翻旧账。\n"
+            "**share:** \n"
+            "- **private:** 只写进 private。\n"
+            "**tags:** 翻旧账/日常"
+        )
+
+        cards = parse_cards(text)
+
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["turns"], [1, 2])
+        self.assertEqual(cards[0]["headline"], "她学会了怎么翻旧账。")
+        self.assertEqual(cards[0]["share"], "")
+        self.assertEqual(cards[0]["private"], "只写进 private。")
+        self.assertEqual(cards[0]["tags"], ["翻旧账", "日常"])
+
 
 if __name__ == "__main__":
     unittest.main()

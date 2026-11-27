@@ -4,13 +4,13 @@ Two pieces, both adapted to the harness you identified in preflight.
 
 ## (a) Injection — preference order
 
-1. **`@file` includes** (harness supports them in the instructions file, e.g. Claude Code's `CLAUDE.md`): reference the memory files directly — `@<dir>/digest.md`, `@<dir>/constants.md`. Simplest and survives harness updates.
+1. **`@file` includes** (harness supports them in the instructions file, e.g. Claude Code's `CLAUDE.md`): reference the memory files directly — `@<dir>/digest.md`, `@<dir>/summary-last-24.md`. Simplest and survives harness updates.
 2. **Session-start hook** (no `@file`, but hooks exist): emit only non-empty files — **empty state must not occupy a line:**
 
 ```sh
 #!/usr/bin/env bash
 # neroli session-start hook: emit memory files that have content
-for f in summary-last-24.md digest.md constants.md kept.md todo.md; do
+for f in summary-last-24.md digest.md kept.md todo.md; do
   p="<dir>/$f"
   [ -s "$p" ] && printf '\n== %s ==\n' "$f" && cat "$p"
 done
@@ -26,9 +26,9 @@ Append to the room agent's instructions file (e.g. `CLAUDE.md`), wrapped in mark
 ```markdown
 <!-- yard:tools:begin -->
 ## Memory (Neroli)
-- Search long-term memory (from `<repo-root>`): `python3 src/retrieval.py --viewer <room> "<keyword>"` — also `--top` (topic tree), `--cluster <id>`, `--card <id>`, `--time <start> [<end>]`.
-- Rhythm: short chats aren't kept, new content cards within ~1h, digest/constants update overnight — say so instead of guessing when asked why you don't remember something.
-- not: don't edit cards-last-24.md / summary-last-24.md / digest.md / constants.md (regenerated); digest.md is a bounded projection of the current memory tree, not history — search instead.
+- Search long-term memory: `python3 <repo-root>/bin/recall.py "<keyword>"` (auto-infers `--viewer` inside a configured room dir; outside a room defaults to share-only with a notice, or pass `--viewer <room|*>`) — or use `--top`, `--cluster <id>`, `--card <id>`, `--hours 24`; or connect `<repo-root>/bin/neroli-mcp.py` (`neroli_recall`, `neroli_card`, `neroli_cluster`).
+- Rhythm: short chats aren't kept, new content cards within ~1h, digest updates overnight — say so instead of guessing when asked why you don't remember something.
+- not: don't edit cards-last-24.md / summary-last-24.md / digest.md (regenerated); digest.md is a bounded projection of the current memory tree, not history — search instead.
 <!-- yard:tools:end -->
 ```
 

@@ -23,11 +23,11 @@ You are a coding agent maintaining an existing Neroli install. Start here when t
 | Card Gen | [card-gen.md](card-gen.md) | `bin/cli.py cards`, `--process-existing`, `--auto-cards`, models, prompts |
 | Index | [index.md](index.md) | `bin/cli.py index`, `--rebuild-index`, Leiden, embeddings |
 | Context | [context.md](context.md) | `bin/cli.py last24`, `--rebuild-cards`, `--summarize-last24`, last-24 |
-| Search | [search.md](search.md) | `src/retrieval.py`, retrieval |
+| Search | [search.md](search.md) | `bin/recall.py`, `bin/neroli-mcp.py`, `src/retrieval/` |
 | Midlayer | [midlayer.md](midlayer.md) | `bin/cli.py curate`, `--curate-snapshot`, `--curate-dry-run`, tree snapshots, per-room switches |
 | Cross-module / runtime | [common.md](common.md) | `bin/cli.py config validate`, launchd, `logs/`, migrations, backups, file layout |
 | Health check / incidents | [incidents.md](incidents.md) | `bin/status.sh`, `logs/`, silent failures, 事故复盘 |
-| Schema | [../../schema.md](../../schema.md) | messages / turns / cards / clusters |
+| Schema | [../../schema.md](../../schema.md) | 表分层地图与数据不变量（列名以 `config/schema.sql` 为准） |
 
 ## What to edit
 
@@ -40,9 +40,9 @@ You are a coding agent maintaining an existing Neroli install. Start here when t
 | Add a room or source | `config/rooms.json` + `bin/cli.py config validate` | [common.md](common.md) |
 | Card-generation logic | `src/gen_cards.py` | [card-gen.md](card-gen.md) |
 | Clustering / index behavior | `src/graph.py`, `src/community.py`, etc. | [index.md](index.md) |
-| Search behavior | `src/retrieval.py` | [search.md](search.md) |
+| Search behavior | `src/retrieval/` + `bin/recall.py` + `src/mcp_server.py` | [search.md](search.md) |
 | `cards-last-24.md` / `summary-last-24.md` behavior | `src/context.py` + `src/last24.py` | [context.md](context.md) |
-| Night tree snapshots, digests, constants, outputs | `src/treesnap.py`, `src/curator.py`, `config/rooms.json` (`outputs`) + `config/settings.json` (`midlayer`) | [midlayer.md](midlayer.md) |
+| Night tree snapshots, digests, outputs | `src/treesnap.py`, `src/curator.py`, `config/rooms.json` (`outputs`) + `config/settings.json` (`midlayer`) | [midlayer.md](midlayer.md) |
 | SQLite connections, ingest writes, FTS, audit | `src/db.py` | [common.md](common.md) |
 | Visibility policy (`View`, R1/R2 SQL & Python rules) | `src/policy.py` | [search.md](search.md) |
 

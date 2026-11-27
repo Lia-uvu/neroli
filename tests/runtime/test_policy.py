@@ -31,18 +31,16 @@ class PolicyMatrixAndEquivalenceTest(unittest.TestCase):
             """
         )
         self.rows = [
-            {"id": "den_priv", "room": "den", "share": "", "private": "p_den", "shared": 0},
-            {"id": "den_share", "room": "den", "share": "s_den", "private": "p_den2", "shared": 0},
-            {"id": "loft_priv", "room": "loft", "share": "", "private": "p_loft", "shared": 0},
-            {"id": "loft_share", "room": "loft", "share": "   s_loft ", "private": "p_loft2", "shared": 0},
-            {"id": "loft_blank_share", "room": "loft", "share": "   ", "private": "p_loft3", "shared": 0},
-            {"id": "den_const_priv", "room": "den", "share": "", "private": "", "shared": 0},
-            {"id": "loft_const_shared", "room": "loft", "share": "", "private": "", "shared": 1},
+            {"id": "den_priv", "room": "den", "share": "", "private": "p_den"},
+            {"id": "den_share", "room": "den", "share": "s_den", "private": "p_den2"},
+            {"id": "loft_priv", "room": "loft", "share": "", "private": "p_loft"},
+            {"id": "loft_share", "room": "loft", "share": "   s_loft ", "private": "p_loft2"},
+            {"id": "loft_blank_share", "room": "loft", "share": "   ", "private": "p_loft3"},
         ]
         for row in self.rows:
             self.conn.execute(
-                "INSERT INTO items (id, room, share, private, shared) VALUES (?, ?, ?, ?, ?)",
-                (row["id"], row["room"], row["share"], row["private"], row["shared"]),
+                "INSERT INTO items (id, room, share, private) VALUES (?, ?, ?, ?)",
+                (row["id"], row["room"], row["share"], row["private"]),
             )
         self.conn.commit()
 
@@ -75,6 +73,7 @@ class PolicyMatrixAndEquivalenceTest(unittest.TestCase):
             parse_view(["den", "loft"]),
             parse_view("*"),
             parse_view("unregistered"),
+            View.SHARE_ONLY,
         ]
         fields = [
             Field.HEADLINE,
@@ -82,14 +81,11 @@ class PolicyMatrixAndEquivalenceTest(unittest.TestCase):
             Field.CARD_TAGS,
             Field.ENTITIES,
             Field.CLUSTER_SUMMARY,
-            Field.SHARED_CONSTANT,
             Field.CARD_ROW,
             Field.PRIVATE,
             Field.RAW_NODES,
             Field.HISTORY,
             Field.FULL_VECTOR,
-            Field.PRIVATE_CONSTANT,
-            Field.CONSTANT_ROW,
         ]
         for view in views:
             for field in fields:
@@ -120,25 +116,22 @@ class PolicyMatrixAndEquivalenceTest(unittest.TestCase):
         self.assertTrue(policy.allows(multi_view, Field.CARD_ROW, self.rows[2]))
         self.assertFalse(policy.allows(unknown_view, Field.CARD_ROW, self.rows[0]))
         self.assertTrue(policy.allows(unknown_view, Field.CARD_ROW, self.rows[1]))
+        self.assertFalse(policy.allows(View.SHARE_ONLY, Field.CARD_ROW, self.rows[0]))
+        self.assertTrue(policy.allows(View.SHARE_ONLY, Field.CARD_ROW, self.rows[1]))
 
-        # ROOM-level fields: PRIVATE, RAW_NODES, HISTORY, FULL_VECTOR, PRIVATE_CONSTANT
+        # ROOM-level fields: PRIVATE, RAW_NODES, HISTORY, FULL_VECTOR
         for room_field in (
             Field.PRIVATE,
             Field.RAW_NODES,
             Field.HISTORY,
             Field.FULL_VECTOR,
-            Field.PRIVATE_CONSTANT,
         ):
             self.assertTrue(policy.allows(den_view, room_field, self.rows[1]))
             self.assertFalse(policy.allows(den_view, room_field, self.rows[3]))
             self.assertTrue(policy.allows(multi_view, room_field, self.rows[3]))
             self.assertTrue(policy.allows(View.ALL, room_field, self.rows[3]))
             self.assertFalse(policy.allows(unknown_view, room_field, self.rows[1]))
-
-        # CONSTANT_ROW: shared=1 visible to any room, shared=0 only to owning room
-        self.assertTrue(policy.allows(den_view, Field.CONSTANT_ROW, self.rows[6]))
-        self.assertFalse(policy.allows(den_view, Field.CONSTANT_ROW, self.rows[2]))
-        self.assertTrue(policy.allows(View.ALL, Field.CONSTANT_ROW, self.rows[2]))
+            self.assertFalse(policy.allows(View.SHARE_ONLY, room_field, self.rows[1]))
 
     def test_redact_card_clears_private_for_other_rooms(self) -> None:
         row = {"card_id": "loft#1", "room": "loft", "share": "ok", "private": "secret"}

@@ -8,7 +8,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from entity_resolve import DEFAULT_JUDGE_MODEL, _parse_judge_output  # noqa: E402
+from config import resolve_model_profile  # noqa: E402
+from entity_resolve import _parse_judge_output  # noqa: E402
 
 
 class EntityJudgeParseTest(unittest.TestCase):
@@ -38,12 +39,13 @@ class EntityJudgeParseTest(unittest.TestCase):
                 self.ITEMS,
             )
 
-    def test_default_judge_model_matches_example_config(self):
+    def test_example_config_judge_profile_resolves(self):
         import json
 
         example = json.loads((ROOT / "config" / "settings.example.json").read_text())
-        self.assertEqual(DEFAULT_JUDGE_MODEL, "gpt-5.6-luna")
-        self.assertEqual(example["entity_resolve"]["judge_model"], DEFAULT_JUDGE_MODEL)
+        profile = resolve_model_profile("entity_resolve", key="judge_profile", settings=example)
+        self.assertEqual(profile.name, example["entity_resolve"]["judge_profile"])
+        self.assertEqual(profile.model, "gpt-5.6-luna")
 
 
 if __name__ == "__main__":

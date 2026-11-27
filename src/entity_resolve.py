@@ -25,12 +25,12 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "vendor"))
 
-from config import custom_cli_cmd, load_settings, model_provider
+from config import load_settings, resolve_model_profile
 from db import create_pipeline_run, record_model_call
 from embedding import get_embedding
-from model import _build_codex_cmd_with_effort, build_model, model_attempts
+from model import build_model_from_profile, model_attempts
 
-DEFAULT_JUDGE_MODEL = "gpt-5.6-luna"
+DEFAULT_JUDGE_PROFILE = "default"
 
 
 def _er_settings() -> dict:
@@ -176,8 +176,8 @@ def _new_entity(conn, name: str, backend: str, model: str) -> int:
 
 def resolve_new_tags(conn) -> dict:
     """Resolve df>=2 tags not yet mapped. Idempotent; zero LLM calls when none."""
-    er = _er_settings()
-    judge_model = str(er.get("judge_model", DEFAULT_JUDGE_MODEL))
+    settings = load_settings()
+    er = settings.get("entity_resolve", {})
     cosine_min = float(er.get("cosine_min", 0.6))
     top_k = int(er.get("top_k", 5))
     min_df = int(er.get("min_df", 2))
@@ -217,14 +217,10 @@ def resolve_new_tags(conn) -> dict:
 
     # tags with candidates -> LLM adjudicates, batched
     if pending:
-        # 裁判走全局调用方式（settings.model_access）：cli 默认自建 codex，api/ollama 直连。
-        prov = model_provider()
-        cmd = None
-        if prov == "cli":
-            cmd = custom_cli_cmd(judge_model) or _build_codex_cmd_with_effort(judge_model, "low")
-        judge = build_model(prov, judge_model,
-                            api_base_url=os.environ.get("CLAUDE_MEMORY_API_BASE_URL"),
-                            model_cmd=cmd)
+        profile = resolve_model_profile(
+            "entity_resolve", key="judge_profile", settings=settings
+        )
+        judge = build_model_from_profile(profile)
         run_id = create_pipeline_run(conn, judge.name, None, [])
         for start in range(0, len(pending), batch_size):
             chunk = pending[start:start + batch_size]

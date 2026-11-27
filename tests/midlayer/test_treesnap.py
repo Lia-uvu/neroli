@@ -2,13 +2,14 @@
 
 守四件事：
   1. diff 的叶子层身份匹配能把 new / continued / merged / split 四类事件各自分对。
-  2. render_report 新卡驱动：老叶被重聚类打散、碎片全是旧卡时，报告事件区不得出现这些旧卡，
-     只有含 fresh 卡的线才上报（回归「妈去医院被当新叶摘出」）。
-  3. snapshot 把当前 clusters/cluster_members 原样拷成一夜，并按 keep_nights 清过期夜。
-  4. db.card_visible_clause（可见性谓词下沉后）与历史内联谓词逐字等价，且实际过滤正确。
+  2. snapshot 把当前 clusters/cluster_members 原样拷成一夜，并按 keep_nights 清过期夜。
+  3. policy.where 可见性矩阵与 SQL 过滤保持一致。
+  4. 多尺度海马体全景树渲染：同期共爆中层节点合并、本房亲历 vs 他房共享加权、
+     card_access 取用回暖、远近景深虚化、新卡保底进中印记，以及跨房私密 tag 绝不泄露。
 
 临时库、绝不碰 data/fragments.db。
 """
+import datetime as dt
 import sys
 import tempfile
 import unittest
@@ -48,25 +49,25 @@ class DiffEventsTest(unittest.TestCase):
     def test_four_event_types(self):
         conn, path = _tmp_conn()
         try:
-            # 昨夜 n1
             _put_snapshot(conn, "n1", {
                 "O_cont":   ["c1", "c2", "c3"],
                 "O_merge1": ["c10", "c11"],
                 "O_merge2": ["c12", "c13"],
                 "O_split":  ["c20", "c21", "c22", "c23"],
             })
-            # 今夜 n2
             _put_snapshot(conn, "n2", {
-                "N_cont":   ["c1", "c2", "c3", "c4"],          # O_cont + c4
-                "N_merged": ["c10", "c11", "c12", "c13"],      # O_merge1 + O_merge2
-                "N_a":      ["c20", "c21"],                    # O_split 一半
-                "N_b":      ["c22", "c23"],                    # O_split 另一半
-                "N_new":    ["c30", "c31"],                    # 全新，无 O 落入
+                "N_cont":   ["c1", "c2", "c3", "c4"],
+                "N_merged": ["c10", "c11", "c12", "c13"],
+                "N_a":      ["c20", "c21"],
+                "N_b":      ["c22", "c23"],
+                "N_new":    ["c30", "c31"],
             })
             ev = treesnap.diff(conn, "n2", "n1")
 
-            self.assertTrue(any(e["cluster_id"] == "N_new" for e in ev["new"]),
-                            f"new 未识别: {ev['new']}")
+            self.assertTrue(
+                any(e["cluster_id"] == "N_new" for e in ev["new"]),
+                f"new 未识别: {ev['new']}",
+            )
             cont = [e for e in ev["continued"] if e["from"] == "O_cont"]
             self.assertEqual(len(cont), 1)
             self.assertEqual(cont[0]["cluster_id"], "N_cont")
@@ -77,40 +78,6 @@ class DiffEventsTest(unittest.TestCase):
             split = [e for e in ev["split"] if e["cluster_id"] == "O_split"]
             self.assertEqual(len(split), 1)
             self.assertEqual(set(split[0]["into"]), {"N_a", "N_b"})
-        finally:
-            conn.close()
-            path.unlink(missing_ok=True)
-
-    def test_dissolved_stale_leaf_absent_from_report(self):
-        # 老叶 O（全是一周前的卡）被重聚类打散成 X/Y，另有一张新卡自成叶 Z。
-        # 新卡驱动的报告：只有 Z 上事件区，X/Y 的旧卡 headline 不得出现，打散记一处「拓扑重排」。
-        conn, path = _tmp_conn()
-        try:
-            old_ts, fresh_ts = "2026-06-24T12:00:00+00:00", "2026-07-03T09:00:00+00:00"
-            for cid, ts, headline in [
-                ("o1", old_ts, "妈第一次去医院"),
-                ("o2", old_ts, "妈复诊肾科"),
-                ("o3", old_ts, "陪护排班"),
-                ("o4", old_ts, "医保报销流程"),
-                ("f1", fresh_ts, "FF14 7.4 上线笔记"),
-            ]:
-                conn.execute(
-                    "INSERT INTO cards (card_id, session_id, headline, timestamp, room) VALUES (?, 's', ?, ?, 'room')",
-                    (cid, headline, ts),
-                )
-            _put_snapshot(conn, "2026-06-25", {"O": ["o1", "o2", "o3", "o4"]})
-            _put_snapshot(conn, "2026-07-03", {
-                "X": ["o1", "o2"],   # O 的一半，全旧卡
-                "Y": ["o3", "o4"],   # O 的另一半，全旧卡
-                "Z": ["f1"],         # 今晚唯一的新卡，自成一叶
-            })
-            report = treesnap.render_report(conn, night="2026-07-03")
-
-            self.assertNotIn("医院", report)      # 旧卡 headline 被 fresh 闸挡掉
-            self.assertNotIn("肾科", report)
-            self.assertIn("FF14 7.4 上线笔记", report)  # 唯一有新卡的线，样例是新卡
-            self.assertIn("+1卡", report)
-            self.assertIn("拓扑重排 1 处", report)      # O 打散成 X/Y、去向全无新卡
         finally:
             conn.close()
             path.unlink(missing_ok=True)
@@ -137,7 +104,7 @@ class SnapshotPruneTest(unittest.TestCase):
             treesnap.snapshot(conn, night="2026-01-03", keep_nights=2)
 
             nights = treesnap.snapshot_nights(conn)
-            self.assertEqual(nights, ["2026-01-03", "2026-01-02"])  # 01-01 被 keep_nights=2 清掉
+            self.assertEqual(nights, ["2026-01-03", "2026-01-02"])
             self.assertEqual(treesnap.prev_night(conn, "2026-01-03"), "2026-01-02")
         finally:
             conn.close()
@@ -160,10 +127,10 @@ class VisibleClauseTest(unittest.TestCase):
         conn, path = _tmp_conn()
         try:
             rows = [
-                ("room_own", "room", ""),          # 本房，无 share
-                ("room_shared", "room", "s"),      # 本房，有 share
-                ("other-room_own", "other-room", ""),          # 他房，无 share → room 不可见
-                ("other-room_shared", "other-room", "s"),      # 他房，有 share → room 可见
+                ("room_own", "room", ""),
+                ("room_shared", "room", "s"),
+                ("other-room_own", "other-room", ""),
+                ("other-room_shared", "other-room", "s"),
             ]
             for cid, room, share in rows:
                 conn.execute(
@@ -173,11 +140,182 @@ class VisibleClauseTest(unittest.TestCase):
             conn.commit()
             clause, params = policy.where(parse_view("room"), Field.CARD_ROW, "c")
             visible = {
-                r["card_id"] for r in conn.execute(
+                r["card_id"]
+                for r in conn.execute(
                     f"SELECT card_id FROM cards c WHERE {clause}", params
                 ).fetchall()
             }
             self.assertEqual(visible, {"room_own", "room_shared", "other-room_shared"})
+        finally:
+            conn.close()
+            path.unlink(missing_ok=True)
+
+
+class MultiscaleHippocampusRenderTest(unittest.TestCase):
+    def _seed_cluster(self, conn, cid, parent, level, summary):
+        conn.execute(
+            "INSERT INTO clusters (cluster_id, parent_cluster_id, level, summary) VALUES (?, ?, ?, ?)",
+            (cid, parent, level, summary),
+        )
+
+    def _seed_card(
+        self,
+        conn,
+        card_id,
+        cluster_id,
+        *,
+        ts,
+        room="room",
+        headline="",
+        share="",
+        private="",
+        tags=(),
+        salience=None,
+        is_key=0,
+    ):
+        db.insert_card(
+            conn,
+            {
+                "card_id": card_id,
+                "session_id": f"sess-{card_id}",
+                "turns": [1, 1],
+                "headline": headline or card_id,
+                "share": share,
+                "private": private,
+                "timestamp": ts,
+                "room": room,
+                "tags": list(tags),
+            },
+        )
+        conn.execute(
+            "INSERT INTO cluster_members (card_id, cluster_id, role) VALUES (?, ?, 'primary')",
+            (card_id, cluster_id),
+        )
+        if salience is not None:
+            conn.execute(
+                "INSERT INTO card_salience (card_id, salience, is_key) VALUES (?, ?, ?)",
+                (card_id, salience, is_key),
+            )
+
+    def _link_entities(self, conn):
+        rows = conn.execute("SELECT DISTINCT tag FROM card_tags").fetchall()
+        for idx, r in enumerate(rows, 1):
+            conn.execute(
+                "INSERT OR IGNORE INTO entities (entity_id, canonical_name) VALUES (?, ?)",
+                (idx, r["tag"]),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO tag_entity_map (tag, entity_id) VALUES (?, ?)",
+                (r["tag"], idx),
+            )
+
+    def test_coburst_rollup_blur_access_and_privacy_isolation(self):
+        conn, path = _tmp_conn()
+        now = dt.datetime(2026, 11, 27, 0, 0, tzinfo=dt.UTC)
+        try:
+            # 根1: 半年多前的一场发布大事件（被切碎成 3 个同期共爆子叶），外加一个更老但被 recall 翻热的旧叶
+            self._seed_cluster(conn, "r_proj", None, 1, "项目")
+            self._seed_cluster(conn, "m_launch", "r_proj", 2, "发布(9) 部署(8)")
+            self._seed_cluster(conn, "l_s1", "m_launch", 3, "部署(3)")
+            self._seed_cluster(conn, "l_s2", "m_launch", 3, "回归(3)")
+            self._seed_cluster(conn, "l_s3", "m_launch", 3, "文档(3)")
+            for i in range(4):
+                self._seed_card(
+                    conn, f"h1#{i}", "l_s1",
+                    ts=f"2026-05-2{5+i}T10:00:00+00:00",
+                    headline=f"部署流程 {i}", share=f"部署 {i}",
+                    tags=["部署", "发布"], salience=(2.5 if i == 1 else -2.0), is_key=(1 if i == 1 else 0),
+                )
+                self._seed_card(
+                    conn, f"h2#{i}", "l_s2",
+                    ts=f"2026-05-2{6+i}T10:00:00+00:00",
+                    headline=f"回归测试 {i}", share=f"回归 {i}",
+                    tags=["回归", "发布"], salience=(3.0 if i == 2 else -2.0), is_key=(1 if i == 2 else 0),
+                )
+                self._seed_card(
+                    conn, f"h3#{i}", "l_s3",
+                    ts=f"2026-05-2{7+i}T10:00:00+00:00",
+                    headline=f"文档定稿 {i}", share=f"文档 {i}",
+                    tags=["文档", "发布"], salience=(3.5 if i == 0 else -2.0), is_key=(1 if i == 0 else 0),
+                )
+
+            # 旧叶但近期被 recall 翻热
+            self._seed_cluster(conn, "l_recalled", "r_proj", 2, "旧设计(4)")
+            self._seed_card(
+                conn, "rec#1", "l_recalled",
+                ts="2026-06-01T10:00:00+00:00",
+                headline="六月的旧设计关键卡", share="旧设计",
+                tags=["旧设计"], salience=2.0, is_key=1,
+            )
+            for k in range(3):
+                conn.execute(
+                    "INSERT INTO card_access (card_id, viewer, source, ts) VALUES (?, 'room', 'search', ?)",
+                    ("rec#1", f"2026-11-2{4+k}T10:00:00+00:00"),
+                )
+
+            # 根2: 近期本房强枝 vs 他房私有枝（私密 tag 不得泄漏到 room）
+            self._seed_cluster(conn, "r_tech", None, 1, "技术")
+            self._seed_cluster(conn, "l_room_hot", "r_tech", 2, "neroli(6)")
+            for i in range(6):
+                self._seed_card(
+                    conn, f"dh#{i}", "l_room_hot",
+                    ts=f"2026-11-2{1+i}T10:00:00+00:00",
+                    room="room", headline=f"主线进展 {i}", share=f"主线 {i}",
+                    tags=["neroli", "架构"],
+                    salience=(3.0 if i == 2 else -2.0), is_key=(1 if i == 2 else 0),
+                )
+
+            # 外房私有枝（room 绝不可见其私密 tag 与卡片）
+            self._seed_cluster(conn, "l_other_priv", "r_tech", 2, "机密词(4)")
+            for i in range(4):
+                self._seed_card(
+                    conn, f"lp#{i}", "l_other_priv",
+                    ts=f"2026-11-2{2+i}T10:00:00+00:00",
+                    room="other-room", headline=f"外房私密标题 {i}", share="", private=f"秘密 {i}",
+                    tags=["外房机密tag"], salience=2.0, is_key=1,
+                )
+
+            # 创建许多低峰冷叶来拉开相对分档比例（保证 strong/mid/cold 都有分布）
+            self._seed_cluster(conn, "r_cold", None, 1, "日常杂项")
+            for idx in range(40):
+                cid = f"l_cold_{idx:02d}"
+                self._seed_cluster(conn, cid, "r_cold", 2, f"杂项{idx}(1)")
+                self._seed_card(
+                    conn, f"cold#{idx}", cid,
+                    ts="2026-04-10T10:00:00+00:00",
+                    room="room", headline=f"冷卡 {idx}", share=f"冷卡 {idx}",
+                    tags=[f"日常词{idx}"], salience=-2.0, is_key=0,
+                )
+
+            self._link_entities(conn)
+            conn.commit()
+
+            report_room = treesnap.render_report(
+                conn, night="2026-11-27", viewer=parse_view("room"), now=now
+            )
+            # 1. m_launch 作为同期共爆中层节点合并出现，且远景虚化（🌫 + 高峰2026-05 + 子主题）
+            self.assertIn("🌫 [m_launch]", report_room)
+            self.assertIn("子枝合拢", report_room)
+            self.assertIn("[room] 文档定稿 0", report_room)
+            # 2. 近期强叶 l_room_hot 清晰展开关键卡与折叠过程卡，并附带房间标记
+            self.assertIn("🔥 [l_room_hot]", report_room)
+            self.assertIn("折叠", report_room)
+            self.assertIn("[room] 主线进展 2", report_room)
+            # 3. card_access 翻热卡在顶部与枝条标记出现
+            self.assertIn("近期被 recall 翻热", report_room)
+            self.assertIn("rec#1(↻3) [room]", report_room)
+            # 4. other-room 私有卡及其私密 tag 绝不出现在 room 视角里
+            self.assertNotIn("外房私密标题", report_room)
+            self.assertNotIn("外房机密tag", report_room)
+            self.assertNotIn("l_other_priv", report_room)
+            # 5. 冷枝折叠为 tag
+            self.assertIn("🧊 冷枝", report_room)
+
+            # other-room 视角可以看到自己的私有枝
+            report_other = treesnap.render_report(
+                conn, night="2026-11-27", viewer=parse_view("other-room"), now=now
+            )
+            self.assertIn("外房机密tag", report_other)
         finally:
             conn.close()
             path.unlink(missing_ok=True)

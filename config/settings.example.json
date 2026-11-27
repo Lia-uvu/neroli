@@ -2,10 +2,23 @@
   "_comment": "Copy to settings.json and fill in. Room topology and per-room output toggles live in rooms.json; this file only holds runtime tuning parameters. Changes take effect on next run. Keys marked INSTALL are filled during installation.",
   "timezone": "UTC",
 
-  "model_access": {
-    "_comment": "INSTALL. How the whole pipeline reaches models (card gen / entity judge / night curator / last24 summary share this). provider: cli | api | ollama. 'cli' builds a codex exec command by default; to use another headless CLI (e.g. claude -p), set cli_cmd as a template — {model} is replaced with each call site's model name, prompt is fed via stdin. Note the night curator and last24 summary need an agentic CLI that can run ./recall and ./submit. 'api' uses CLAUDE_MEMORY_API_BASE_URL / CLAUDE_MEMORY_API_KEY from .env.",
-    "provider": "cli",
-    "cli_cmd": ""
+  "model_profiles": {
+    "_comment": "INSTALL. Named model profiles referenced by card_gen.model_profile, rooms.json sources[].card_model, entity_resolve.judge_profile, last24_summary.model_profile, and midlayer.model_profile. provider: cli | api | ollama. 'cli' builds a codex exec command by default; set cli_cmd to use another headless CLI ({model} is replaced with profile.model, prompt via stdin). Note last24_summary and midlayer need an agentic CLI that can run ./recall and ./submit. 'api' reads its key from api_key_env in .env.",
+    "default": {
+      "provider": "cli",
+      "model": "gpt-5.5",
+      "reasoning_effort": "low"
+    },
+    "judge": {
+      "provider": "cli",
+      "model": "gpt-5.6-luna",
+      "reasoning_effort": "low"
+    },
+    "summary": {
+      "provider": "cli",
+      "model": "gpt-5.5",
+      "reasoning_effort": "medium"
+    }
   },
 
   "user": {
@@ -27,15 +40,14 @@
   },
 
   "card_gen": {
-    "_comment": "INSTALL: model. Event-card generation thresholds and model settings.",
+    "_comment": "INSTALL: model_profile. Event-card generation thresholds and default model profile (individual sources in rooms.json may override via card_model).",
     "min_new_turns": 5,
     "min_interval_minutes": 60,
     "min_first_session_turns": 3,
     "min_first_session_turns_exempt_source_globs": [],
     "min_first_session_turns_exempt_sources": [],
     "max_sessions_per_trigger": 10,
-    "model": "gpt-5.5",
-    "reasoning_effort": "low",
+    "model_profile": "default",
     "turn_cap": 1600,
     "init_rounds": 14,
     "grow_rounds": 14
@@ -54,6 +66,7 @@
     "algorithm": "leiden",
     "rebuild_after_cards": true,
     "knn_k": 12,
+    "entity_k": 6,
     "resolve_entities": true,
     "generic_frac": 0.25,
     "w_emb": 1.0,
@@ -66,7 +79,7 @@
 
   "entity_resolve": {
     "_comment": "Online entity dedup (merge new tags into existing entities).",
-    "judge_model": "gpt-5.6-luna",
+    "judge_profile": "judge",
     "cosine_min": 0.6,
     "top_k": 5,
     "min_df": 2,
@@ -94,8 +107,7 @@
     "_comment": "Agent-written short recent context. Per-room toggle lives in config/rooms.json -> outputs.last24_summary.",
     "enabled": false,
     "agent_name": "Assistant",
-    "model": "gpt-5.5",
-    "reasoning_effort": "medium",
+    "model_profile": "summary",
     "timeout_seconds": 900,
     "max_chars": 700
   },
@@ -113,16 +125,23 @@
     "generate_missing_cards": false
   },
 
+  "salience": {
+    "_comment": "Optional offline Jev NONE-sentinel scoring for card_salience. nightly_mode: 'full' (rescore all leaves and prune stale rows after nightly Leiden rebuild) or 'incremental' (missing-only). nightly_limit: 0 means unlimited.",
+    "enabled": false,
+    "python": "",
+    "model": "",
+    "min_cluster_size": 4,
+    "max_rounds": 5,
+    "nightly_mode": "full",
+    "nightly_limit": 0
+  },
+
   "midlayer": {
-    "_comment": "INSTALL: enabled + model. Night curator. Per-room toggle lives in config/rooms.json -> outputs.midlayer.",
+    "_comment": "INSTALL: enabled + model_profile. Night curator (digest.md). Per-room toggle lives in config/rooms.json -> outputs.midlayer.",
     "enabled": true,
-    "model": "gpt-5.5",
-    "reasoning_effort": "low",
+    "model_profile": "default",
     "timeout_seconds": 900,
     "snapshot_keep_nights": 14,
-    "constants_lookback_hours": 24,
-    "constants_max_items": 40,
-    "constants_max_chars": 4000,
     "digest_max_tokens": 1000,
     "home_min": 0.5,
     "split_min": 0.3

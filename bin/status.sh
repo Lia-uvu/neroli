@@ -77,21 +77,21 @@ if [[ -f "$DB" ]]; then
   else
     bad "schema 版本不符: 库=v$actual 代码=v$expected — 有迁移没跑，见 migrations/"
   fi
-  turns_revision=$(sqlite3 "$DB" "SELECT revision FROM change_watermarks WHERE name='turns';" 2>/dev/null)
-  if [[ "$turns_revision" =~ ^[0-9]+$ ]]; then
-    ok "turns DB 水位可读 (revision $turns_revision)"
+  nodes_revision=$(sqlite3 "$DB" "SELECT revision FROM change_watermarks WHERE name='nodes';" 2>/dev/null)
+  if [[ "$nodes_revision" =~ ^[0-9]+$ ]]; then
+    ok "nodes DB 水位可读 (revision $nodes_revision)"
   else
-    bad "turns DB 水位缺失 — schema v10 migration 是否完整？"
+    bad "nodes DB 水位缺失 — schema v18 migration 是否完整？"
   fi
 
-  read -r turns24 cards24 <<< "$(sqlite3 -separator ' ' "$DB" "
+  read -r msgs24 cards24 <<< "$(sqlite3 -separator ' ' "$DB" "
     SELECT
-      (SELECT COUNT(*) FROM messages WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-24 hours')),
-      (SELECT COUNT(*) FROM cards    WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-24 hours'));")"
+      (SELECT COUNT(*) FROM conversation_nodes WHERE kind='message' AND occurred_at >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-24 hours')),
+      (SELECT COUNT(*) FROM cards WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-24 hours'));")"
   if (( cards24 > 0 )); then
-    ok "近24h: ${turns24} 条消息 → ${cards24} 张卡"
-  elif (( turns24 > 0 )); then
-    bad "近24h 有 ${turns24} 条消息但 0 张卡 — 出卡静默失败？查 logs/watch-cards.log / logs/watch-ingest.log 和 codex（common.md 有剧本）"
+    ok "近24h: ${msgs24} 条消息 → ${cards24} 张卡"
+  elif (( msgs24 > 0 )); then
+    bad "近24h 有 ${msgs24} 条消息但 0 张卡 — 出卡静默失败？查 logs/watch-cards.log / logs/watch-ingest.log 和模型配置（common.md 有剧本）"
   else
     note "近24h 没有新消息也没有新卡（安静的一天，或 ingest 断了——若今天明明聊过天，按出卡故障排查）"
   fi
@@ -111,7 +111,7 @@ else
   bad "找不到生产库 $DB"
 fi
 
-# --- share 向量覆盖率（--sem 跨房间匹配的原料，nightly [3/6] 预热）---
+# --- share 向量覆盖率（--sem 跨房间匹配的原料，nightly [3/7] 预热）---
 if [[ -f "$DB" ]]; then
   missing=$(python3 "$PIPELINE/scripts/backfill_share_vecs.py" --dry-run 2>/dev/null | grep -oE '缺 share 向量 [0-9]+' | tr -dc '0-9')
   if [[ -z "$missing" ]]; then
@@ -121,7 +121,7 @@ if [[ -f "$DB" ]]; then
   elif (( missing <= 40 )); then
     note "share 向量缺 ${missing} 张（今天的新卡，等今晚 nightly 补；持续增大才是问题）"
   else
-    bad "share 向量缺 ${missing} 张 — nightly [3/6] 预热断了？--sem 跨房间在漏卡"
+    bad "share 向量缺 ${missing} 张 — nightly [3/7] 预热断了？--sem 跨房间在漏卡"
   fi
 fi
 
@@ -140,10 +140,20 @@ else
   warn "settings.backup.dir 未配置，跳过备份检查"
 fi
 
-# --- 模型 CLI 可达性（出卡/curator 的命脉）---
-provider=$(python3 -c "import json;s=json.load(open('$SETTINGS')).get('model_access',{});print(s.get('provider','cli'))")
-cli_cmd=$(python3 -c "import json;s=json.load(open('$SETTINGS')).get('model_access',{});print(s.get('cli_cmd',''))")
-if [[ "$provider" == "cli" && -z "$cli_cmd" ]]; then
+# --- 模型配置与 CLI 可达性（出卡/curator 的命脉）---
+needs_codex=$(python3 -c "
+import json
+s = json.load(open('$SETTINGS'))
+profiles = {k: v for k, v in s.get('model_profiles', {}).items() if not k.startswith('_') and isinstance(v, dict)}
+print('1' if any(p.get('provider') == 'cli' and not p.get('cli_cmd') for p in profiles.values()) else '0')
+" 2>/dev/null || echo "0")
+profile_summary=$(python3 -c "
+import json
+s = json.load(open('$SETTINGS'))
+profiles = {k: v for k, v in s.get('model_profiles', {}).items() if not k.startswith('_') and isinstance(v, dict)}
+print(', '.join(f'{k}={v.get(\"provider\")}:{v.get(\"model\")}' for k, v in profiles.items()))
+" 2>/dev/null || echo "")
+if [[ "$needs_codex" == "1" ]]; then
   codex_path=$(python3 -c "
 import sys; sys.path.insert(0, '$PIPELINE/src')
 try:
@@ -153,11 +163,10 @@ except Exception as e:
   if [[ -n "$codex_path" && -x "$codex_path" || "$codex_path" == "codex" ]]; then
     ok "codex 可达: $codex_path"
   else
-    bad "codex 找不到 — App 更新常改内置路径；出卡/curator 会静默失败（common.md '运行时依赖'）"
+    bad "codex 找不到 — App 更新常改内置路径；使用 codex profile 的任务会失败（common.md '运行时依赖'）"
   fi
-else
-  note "model_access: provider=$provider${cli_cmd:+, cli_cmd=$cli_cmd}（未做可达性探测）"
 fi
+note "model_profiles: ${profile_summary:-<empty>}（未做可达性探测）"
 
 # --- 信息行 ---
 for wf in watch-cards.log watch-ingest.log; do

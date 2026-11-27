@@ -372,20 +372,7 @@ def search_history_contexts(
         "n.role IN ('user', 'assistant')",
         "TRIM(COALESCE(n.text, '')) != ''",
     ])
-    term_clauses = []
-    for term in terms:
-        term_clauses.append("INSTR(LOWER(n.text), LOWER(?)) > 0")
-        params.append(term)
-    clauses.append(f"({' OR '.join(term_clauses)})")
-    matching_nodes = conn.execute(
-        f"""
-        SELECT n.node_id, n.text, n.occurred_at
-        FROM conversation_nodes n
-        WHERE {' AND '.join(clauses)}
-        ORDER BY COALESCE(n.occurred_at, '') DESC, n.node_id DESC
-        """,
-        params,
-    ).fetchall()
+    matching_nodes = _fetch_history_matching_nodes(conn, terms, clauses, params)
 
     matched_terms: dict[tuple[str, str, str], set[str]] = {}
     snippets: dict[tuple[str, str, str], tuple[int, str]] = {}
@@ -471,6 +458,63 @@ def search_history_contexts(
         "has_more": offset + limit < len(matches),
         "contexts": items,
     }
+
+
+def _history_fts_expr(terms: list[str]) -> str:
+    """Build an OR-union FTS5 MATCH expression across normalized query terms."""
+    import db
+
+    per_term: list[str] = []
+    for term in terms:
+        exprs, flat = db._jieba_query_exprs(term)
+        if not exprs:
+            return ""
+        if len(exprs) == 1 and flat:
+            tok = db._quote_fts(flat[0])
+            per_term.append(f"({exprs[0]} OR {tok}*)")
+        else:
+            per_term.append("(" + " AND ".join(exprs) + ")")
+    return " OR ".join(per_term)
+
+
+def _fetch_history_matching_nodes(
+    conn: sqlite3.Connection,
+    terms: list[str],
+    base_clauses: list[str],
+    base_params: list[Any],
+) -> list[sqlite3.Row]:
+    """Use ``conversation_nodes_fts`` when available, falling back to substring scan."""
+    fts_expr = _history_fts_expr(terms)
+    if fts_expr:
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT n.node_id, n.text, n.occurred_at
+                FROM conversation_nodes_fts f
+                JOIN conversation_nodes n ON n.node_id = f.node_id
+                WHERE f.text MATCH ?
+                  AND {' AND '.join(base_clauses)}
+                ORDER BY COALESCE(n.occurred_at, '') DESC, n.node_id DESC
+                """,
+                [fts_expr, *base_params],
+            ).fetchall()
+            if rows:
+                return rows
+        except sqlite3.OperationalError:
+            pass
+
+    term_clauses = ["INSTR(LOWER(n.text), LOWER(?)) > 0" for _ in terms]
+    clauses = [*base_clauses, f"({' OR '.join(term_clauses)})"]
+    params = [*base_params, *terms]
+    return conn.execute(
+        f"""
+        SELECT n.node_id, n.text, n.occurred_at
+        FROM conversation_nodes n
+        WHERE {' AND '.join(clauses)}
+        ORDER BY COALESCE(n.occurred_at, '') DESC, n.node_id DESC
+        """,
+        params,
+    ).fetchall()
 
 
 def _history_search_terms(query: str) -> list[str]:

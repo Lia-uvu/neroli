@@ -20,6 +20,7 @@ class View:
     rooms: frozenset[str] = frozenset()
 
     ALL: ClassVar[View]  # assigned below class definition
+    SHARE_ONLY: ClassVar[View]  # assigned below class definition
 
     def includes(self, room: str | None) -> bool:
         if self.all_rooms:
@@ -39,10 +40,13 @@ class View:
     def label(self) -> str:
         if self.all_rooms:
             return "*"
+        if not self.rooms:
+            return "share-only"
         return ",".join(sorted(self.rooms))
 
 
 View.ALL = View(all_rooms=True, rooms=frozenset())
+View.SHARE_ONLY = View(all_rooms=False, rooms=frozenset())
 
 
 def parse_view(raw: Any) -> View:
@@ -89,14 +93,11 @@ class Field(str, Enum):
     CARD_TAGS = "card_tags"
     ENTITIES = "entities"
     CLUSTER_SUMMARY = "cluster_summary"
-    SHARED_CONSTANT = "shared_constant"
     CARD_ROW = "card_row"
     PRIVATE = "private"
     RAW_NODES = "raw_nodes"
     HISTORY = "history"
     FULL_VECTOR = "full_vector"
-    PRIVATE_CONSTANT = "private_constant"
-    CONSTANT_ROW = "constant_row"
     CARD = "card"
 
 
@@ -104,7 +105,6 @@ class Level(str, Enum):
     PUBLIC = "public"
     SHARED_OR_ROOM = "shared_or_room"
     ROOM = "room"
-    SHARED_CONSTANT_OR_ROOM = "shared_constant_or_room"
 
 
 FIELDS: dict[Field, Level] = {
@@ -113,14 +113,11 @@ FIELDS: dict[Field, Level] = {
     Field.CARD_TAGS: Level.PUBLIC,
     Field.ENTITIES: Level.PUBLIC,
     Field.CLUSTER_SUMMARY: Level.PUBLIC,
-    Field.SHARED_CONSTANT: Level.PUBLIC,
     Field.CARD_ROW: Level.SHARED_OR_ROOM,
     Field.PRIVATE: Level.ROOM,
     Field.RAW_NODES: Level.ROOM,
     Field.HISTORY: Level.ROOM,
     Field.FULL_VECTOR: Level.ROOM,
-    Field.PRIVATE_CONSTANT: Level.ROOM,
-    Field.CONSTANT_ROW: Level.SHARED_CONSTANT_OR_ROOM,
     Field.CARD: Level.ROOM,
 }
 
@@ -151,6 +148,8 @@ def _prefix(alias: str) -> str:
 def _room_in_view_sql(view: View, alias: str) -> tuple[str, list[Any]]:
     pfx = _prefix(alias)
     rooms = sorted(view.rooms)
+    if not rooms:
+        return "0=1", []
     if len(rooms) == 1:
         return f"{pfx}room = ?", [rooms[0]]
     placeholders = ", ".join("?" for _ in rooms)
@@ -176,14 +175,6 @@ def _room_where(view: View, alias: str) -> tuple[str, list[Any]]:
     return _room_in_view_sql(view, alias)
 
 
-def _shared_constant_or_room_where(view: View, alias: str) -> tuple[str, list[Any]]:
-    if view.all_rooms:
-        return "1=1", []
-    pfx = _prefix(alias)
-    room_sql, params = _room_in_view_sql(view, alias)
-    return f"({pfx}shared = 1 OR {room_sql})", params
-
-
 RULES: dict[Level, Rule] = {
     Level.PUBLIC: Rule(
         allows_py=lambda _view, _row: True,
@@ -196,10 +187,6 @@ RULES: dict[Level, Rule] = {
     Level.ROOM: Rule(
         allows_py=lambda view, row: view.includes(_row_get(row, "room")),
         where_sql=_room_where,
-    ),
-    Level.SHARED_CONSTANT_OR_ROOM: Rule(
-        allows_py=lambda view, row: bool(_row_get(row, "shared", 0)) or view.includes(_row_get(row, "room")),
-        where_sql=_shared_constant_or_room_where,
     ),
 }
 

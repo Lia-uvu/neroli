@@ -18,7 +18,7 @@ python3 bin/cli.py config setting user.name
 
 validates the topology, source authorizations, persona paths, and prints your room summary and the user's name. A non-zero exit here means malformed JSON, a missing `dir`/`persona` required by an enabled output, or a source referencing an unknown room — fix before continuing.
 
-If an external tree adapter (such as Porch) will push `neroli-conversation-tree-v1`, declare an explicit `(adapter, rooms)` entry in `config/rooms.json -> sources` before sending batches. See `docs/conversation-tree-adapter-contract.md`.
+If an external tree adapter (such as Porch) will push `neroli-conversation-tree-v1`, declare an explicit `(adapter, rooms)` entry in `config/rooms.json -> sources` before sending batches. See `docs/conversation-tree-contract.md`.
 
 ## Secrets
 
@@ -28,7 +28,7 @@ If anything needs an API key, write `.env` at the repo root (auto-loaded by the 
 CLAUDE_MEMORY_API_BASE_URL=https://…        # OpenAI-compatible base URL (embeddings and/or chat)
 CLAUDE_MEMORY_API_KEY=sk-…
 # CLAUDE_MEMORY_CODEX_BIN=/path/to/codex     # only if codex is not on PATH (launchd jobs often need this)
-# (non-codex CLIs are configured in settings.model_access.cli_cmd, not here)
+# (non-codex CLIs are configured in settings.model_profiles.<name>.cli_cmd, not here)
 ```
 
 `chmod 600 .env`. Confirm `.env` is in `.gitignore`.

@@ -75,29 +75,3 @@ class ConversationTreeBatch:
 class IngestLoad:
     messages: tuple[Message, ...]
     conversation_trees: tuple[ConversationTreeBatch, ...]
-
-
-@dataclass
-class SegmentSpec:
-    start_round: int
-    end_round: int
-    label: str
-
-
-@dataclass
-class ConstantFact:
-    module: str
-    content: str
-
-
-@dataclass
-class Fact:
-    content: str
-    audience: str = "shared"
-
-
-@dataclass
-class CombinedResult:
-    segment: SegmentSpec
-    facts: list[Fact]
-    constants: list[ConstantFact]

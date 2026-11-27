@@ -2,12 +2,15 @@
 
 Nodes = event cards. Edge weight blends two signals, both living in the weight:
 
-  - Embedding kNN cosine: mean-centered card-text cosine. Provides connectivity
-    -- two semantically close cards link even with no shared entity. Backbone.
+  - Embedding kNN cosine: mean-centered card-text cosine (clamped at 0). Provides
+    connectivity -- two semantically close cards link even with no shared entity.
   - Entity co-occurrence: IDF-weighted sum over shared canonical entities
-    (rare entity weighs more: 文竹 > 植物). Provides topic separation. Resolved
-    through tag_entity_map so only df>=2 canonical entities count; very generic
-    entities (df > GENERIC_FRAC*N, e.g. the user's name) are dropped like STOP words.
+    (rare entity weighs more: 文竹 > 植物), capped at intra-entity semantic
+    top-`entity_k` neighbors (with cos >= 0) so broad/affect entities stay linear
+    instead of forming O(m^2) cliques. Co-occurrence weights are normalized by
+    the 95th percentile so single rare-entity pairs cannot squash normal edges.
+    Resolved through tag_entity_map so only df>=2 canonical entities count; very
+    generic entities (df > GENERIC_FRAC*N, e.g. the user's name) are dropped.
 
 Output is generic -- (card_ids, edges) with edges as (i, j, weight) on node
 indices -- so Stage 4 can build igraph/networkx without this module caring which.
@@ -88,10 +91,13 @@ def build_graph(
     k: int | None = None,
     w_emb: float | None = None,
     w_cooc: float | None = None,
+    entity_k: int | None = None,
 ) -> tuple[list[str], list[tuple[int, int, float]]]:
     idx_cfg = _index_settings()
     if k is None:
         k = int(idx_cfg.get("knn_k", 12))
+    if entity_k is None:
+        entity_k = int(idx_cfg.get("entity_k", 6))
     if w_emb is None:
         w_emb = float(idx_cfg.get("w_emb", 1.0))
     if w_cooc is None:
@@ -124,7 +130,7 @@ def build_graph(
         for j in nbrs:
             cand.add((min(i, int(j)), max(i, int(j))))
 
-    # --- entity co-occurrence candidate edges + weights ---
+    # --- entity co-occurrence candidate edges + weights (intra-entity semantic top-k) ---
     card_ents, idf = load_card_entities(conn, n, generic_frac=generic_frac)
     ent_cards: dict[str, list[int]] = defaultdict(list)
     for cid, ents in card_ents.items():
@@ -133,26 +139,41 @@ def build_graph(
     cooc: dict[tuple[int, int], float] = defaultdict(float)
     for e, members in ent_cards.items():
         w = idf.get(e, 0.0)
-        if w <= 0:
+        if w <= 0 or len(members) < 2:
             continue
-        members = sorted(members)
-        for a in range(len(members)):
-            for b in range(a + 1, len(members)):
-                cooc[(members[a], members[b])] += w
+        members_s = sorted(members)
+        pair_set: set[tuple[int, int]] = set()
+        if entity_k <= 0 or len(members_s) <= entity_k + 1:
+            for a in range(len(members_s)):
+                for b in range(a + 1, len(members_s)):
+                    u, v = members_s[a], members_s[b]
+                    if cos[u, v] >= 0.0:
+                        pair_set.add((u, v))
+        else:
+            m_arr = np.array(members_s, dtype=np.int64)
+            sub_cos = cos[np.ix_(m_arr, m_arr)].copy()
+            np.fill_diagonal(sub_cos, -np.inf)
+            for li in range(len(m_arr)):
+                row = sub_cos[li]
+                # Stable sort keeps tie-breaking deterministic without O(N^2) blowup.
+                top_pos = np.argsort(-row, kind="stable")[:entity_k]
+                u = int(m_arr[li])
+                for p in top_pos:
+                    if row[p] >= 0.0:
+                        v = int(m_arr[p])
+                        pair_set.add((min(u, v), max(u, v)))
+        for pair in pair_set:
+            cooc[pair] += w
     cand |= set(cooc.keys())
 
-    # --- blend signals into one weight per candidate edge ---
-    emb_vals = {(i, j): float(cos[i, j]) for (i, j) in cand}
-    e_lo, e_hi = min(emb_vals.values()), max(emb_vals.values())
-    c_hi = max(cooc.values()) if cooc else 1.0
-
-    def norm(v, lo, hi):
-        return (v - lo) / (hi - lo) if hi > lo else 0.0
+    # --- blend signals: clamped cosine + p95-capped co-occurrence ---
+    pos_cooc = sorted(cooc.values())
+    c_cap = pos_cooc[min(len(pos_cooc) - 1, int(len(pos_cooc) * 0.95))] if pos_cooc else 1.0
 
     edges: list[tuple[int, int, float]] = []
-    for (i, j) in cand:
-        e_n = norm(emb_vals[(i, j)], e_lo, e_hi)
-        c_n = cooc.get((i, j), 0.0) / c_hi if c_hi else 0.0
+    for (i, j) in sorted(cand):
+        e_n = max(0.0, float(cos[i, j]))
+        c_n = min(1.0, cooc.get((i, j), 0.0) / c_cap) if c_cap > 0 else 0.0
         weight = w_emb * e_n + w_cooc * c_n
         if weight > 0:
             edges.append((i, j, weight))

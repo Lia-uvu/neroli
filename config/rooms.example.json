@@ -1,5 +1,5 @@
 {
-  "_comment": "Single source of truth for rooms and source allowlists. Copy to rooms.json and fill in. A 'room' is an identity name plus optional physical directory, persona (defaults to prompts/personas/<name>.md), and per-room output toggles (all default false). Pure reader rooms only need 'name'. Sources declare which (adapter, room) combinations are authorized and where file-based journals live.",
+  "_comment": "Single source of truth for rooms and source allowlists. Copy to rooms.json and fill in. A 'room' is an identity name plus optional physical directory, persona (defaults to prompts/personas/<name>.md), optional last24_max_chars (overrides settings.last24_summary.max_chars), and per-room output toggles (all default false). Pure reader rooms only need 'name'. Sources declare which (adapter, room) combinations are authorized, where file-based journals live, optional per-source card_model (profile name from settings.json -> model_profiles), and optional min_first_session_turns (overrides settings.card_gen.min_first_session_turns; 0 = no minimum).",
   "rooms": [
     {
       "name": "main",
@@ -21,7 +21,8 @@
       "room": "main",
       "path": "/ABSOLUTE/PATH/to/session-logs",
       "watch": true,
-      "cards": true
+      "cards": true,
+      "min_first_session_turns": 3
     }
   ]
 }

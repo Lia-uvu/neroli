@@ -1,81 +1,119 @@
-# Neroli 架构
+# Neroli 系统设计
 
-## 模块地图
+Neroli 是一套本地运行的 AI 长期记忆系统。
 
-**接口契约 = SQLite schema + 唯一策略层 `policy.py`。** 模块之间不互相 import，只通过数据库表交换数据；
-顶层编排层（`cli` / `pipeline`）负责把模块串起来。任一模块可被替换或停用，
-其余照常运作（`cards` 是核心记忆数据，不可省略，但实现可换）。
+它的出发点很简单：**没必要让模型真的“忘掉”什么事。** 原则上所有经历都可以留在库里，真正要解决的问题是——在上下文窗口和模型注意力都有限的前提下，**什么时候把哪一块信息、以什么清晰度递给模型**。
 
-### 分层
-
-| 层 | 文件 | 职责 |
-|----|------|------|
-| 叶子工具 | `outputs/__init__.py` `config.py` `policy.py` `memory_types.py` `model.py` `timefmt.py` `workbench.py` | 无业务模块依赖，只管拓扑配置、唯一权限判定、模型接口与只读工作台封装 |
-| 存储 | `db.py` | 纯 SQLite：连接、ingest 写入、卡增删查、FTS、审计、`card_nodes` 绑定 |
-| 模块 | 见下表 | 各自只读写自己负责的表，所有可见性统一经过 `policy` |
-| 编排 | `cli.py` `pipeline.py` | 解析子命令与兼容参数 / 串联各模块 |
-
-### 七个模块
-
-| 模块 | 文件 | 读 | 写 | 需要模型 | 运维 |
-|------|------|----|----|---------|------|
-| **Ingest** | `loaders.py` + `claude_code_adapter.py` + `claude_ai_adapter.py` | 外部对话文件 / Porch tree JSON | `messages` `turns` `conversation_nodes` `conversation_observations` + tree Card 投影 | 否 | [ops/ingest](skills/ops/ingest.md) |
-| **Card Gen** | `gen_cards.py` (+`model.py`) | `turns` `messages` `conversation_nodes` | `cards` `card_tags` `card_raw` `cards_fts` `card_nodes` `*_runs/calls` | 是 | [ops/card-gen](skills/ops/card-gen.md) |
-| **History** | `history.py` | `conversation_nodes` `conversation_observations` | source-neutral 视角过滤 JSON 投影 | 否 | [ops/ingest](skills/ops/ingest.md) |
-| **Index** | `graph.py` `community.py` `embedding.py` `cooccur.py` `entity_resolve.py` | `cards` `card_tags` | `clusters` `cluster_members` `entities` `tag_entity_map` | embedding 需 API/Ollama；实体裁判 LLM judge 可选（软降级） | [ops/index](skills/ops/index.md) |
-| **Context** | `context.py` `tempo.py` | `cards` `turns` | `<room.dir>/cards-last-24.md`（文件） | 否 | [ops/context](skills/ops/context.md) |
-| **Search** | `retrieval.py` (+`mcp_server.py`) | 所有表（只读）；按 `View` + `card_nodes` 统一检索全来源池、展开原文节点与最小树轨迹 | CLI `--card` 非 `--readonly` 时写 `card_access`；库函数与 MCP 纯只读 | keyword 否；semantic/auto 需 query embedding | [ops/search](skills/ops/search.md) |
-| **Midlayer** | `last24.py` `summarycheck.py` `treesnap.py` `curator.py` `submitcheck.py` | `clusters` `cluster_members` `cards` `card_tags` `tag_entity_map` `entities` | `<room.dir>/summary-last-24.md` `digest.md` `constants.md` + `tree_snapshots` `tree_snapshot_members` `digests` `constants` | last24/curator agent 是；treesnap 否 | [ops/midlayer](skills/ops/midlayer.md) |
-
-### 数据流与白天触发设计
-
-```text
-外部对话 (Porch tree / Claude JSONL / Claude.ai archive)
-  → Ingest 写入 conversation_nodes / observations + messages / turns（触发 change_watermarks.turns）
-  → watch-cards.sh 轮询水位，按 1 小时窗口攒批调用 cli.py cards --auto（兼容 --auto-cards）
-  → 整批候选出卡并强制绑定 card_nodes → 重建 Index + 按 outputs.cards_last24 刷新 cards-last-24.md
-  → 批处理收尾处按 outputs.last24_summary 一次性触发 summary-last-24.md
-```
-
-1. **配置拓扑与零副作用启动（`config.py` + `outputs/`）**
-   `config/rooms.json` 是房间与来源授权的唯一事实源（`rooms` 配 `dir` / `persona` / `outputs`，`sources` 配 `adapter` / `rooms` / `path` / `watch` / `cards`）；`config/settings.json` 只放全局调参、不存房间名。`config.load()` 纯函数读盘并校验，不设模块级缓存或 import 期副作用。
-2. **统一权限层（`policy.py`）**
-   所有可读权限与跨房隔离统一收口到 `policy.py` 的 `View` 与 `Field → Level → Rule`（Python + SQL 双实现）：`CARD_ROW` / `card_siblings` 走 R1（归属房或跨房 `share` 非空），`PRIVATE` / `RAW_NODES` / `HISTORY` / `FULL_VECTOR` / `PRIVATE_CONSTANT` 走 R2（仅 `view.includes(room)`）。其余模块一律通过 `policy.allows` / `policy.where` / `policy.redact` 判定，禁止散落手写可见性 SQL。
-3. **白天 1 小时攒批出卡与失败安全（Card Gen）**
-   一旦库里多了新 `turns` 就应该出卡，但为控制模型调用成本、避免把正在进行的对话切碎，按 **1 小时窗口攒批处理**：全局未处理轮数 ≥ `min_new_turns`（默认 5）且距上次尝试 ≥ `min_interval_minutes`（默认 60 分钟）时，一次处理最多 `max_sessions_per_trigger` 个 session；冷却期内或末尾不足门槛时，`watch-cards.sh` 保留旧水位不推进，待冷却/静置期满统一出卡并收尾。每次物理调用独立审计提交，空输出或解析失败绝不删除旧尾卡。
-4. **整批出完卡后统一拉起 `last24 summary` 与无 `view.db` 工作台（Midlayer）**
-   `last24` 与 `curator` 严格按 `config.rooms_with(...)` 执行。工作台（`workbench.py`）**不再拷贝第二份 `view.db`**，只写入当次原始材料、`./submit` 门禁与 3 行只读 `./recall --db <main.db> --viewer <room> --readonly` 包装脚本；`curator` 直接查询主库 + `policy.where` 渲染 mainline paths，消除历史 cluster ID 错位。
-
-### 边界规则
-
-- **依赖方向**：模块只能依赖存储层（`db`）、叶子工具（`config`/`policy`/`outputs`/`workbench`/`timefmt`/`memory_types`/`model`）与本模块内部文件，模块之间不互相 import（唯一历史特例：`retrieval.history_search` 复用 `history.search_history_contexts`，`curator` 复用同属 Midlayer 的 `treesnap`）。只有编排层（`cli`/`pipeline`）串联模块。
-- **统一来源池**：`retrieval.py`、`mcp_server.py` 与 `workbench.py` 禁止出现 `if source == ...` 分支。`porch`、`claude-code`、`phone` 与 `legacy` 全部通过 `card_nodes` 连回 `conversation_nodes`，共享 `search`（含可插拔 `RETRIEVERS`）、`card`（`include_raw` / `raw_context_turns`）、`card_siblings`、`trajectory`、`communities`、`wander` 与 `recent`。
-- **`mcp_server.py` 薄壳**：启动时 `main()` 加载一次 `Config`（用于未知 viewer 与切视角提示），以 SQLite `mode=ro` + `PRAGMA query_only=ON` 只读打开总库，不写业务 SQL。所有工具统一接受 `viewer: str | list[str]`（含 `"*"`），`neroli_recall` 与卡片检索共享同一 `view`，不再提供绕过视角的 `history_room`。
-- **Ingest 解耦**：`--ingest-only` 与 `cli.py ingest` 写入完成后退出，不再顺带执行 `reconcile_deleted_files`（删文件清理仅作显式 opt-in）。
-
-### 测试地图
-
-```text
-tests/
-├── ingest/       adapter、loader、增量扫描与老卡 card_nodes 回填
-├── card_gen/     出卡解析、失败安全、session eligibility 与写卡不变量
-├── index/        图索引与实体解析
-├── search/       view-first 检索、trajectory/siblings/raw、与 read-only MCP schema 快照
-├── midlayer/     last24、tree snapshot、curator、workbench、shared constants 与预算限制
-├── runtime/      config fail-fast、policy 矩阵与 SQL lint、cli 子命令与兼容、timefmt
-└── contracts/    unified pool 跨源契约、tree/observation 契约、turns 水位与 smoke contract
-```
-
-完整测试：
-
-```sh
-python3 -m unittest discover -s tests -v
-```
+这篇文档只描述**当前系统**的整体结构和背后的工程取舍，不抄代码里一眼能看到的表字段、默认参数或脚本细节，也不混入过往设计演变。
 
 ---
 
-运维速查 → Markdown（按模块拆分，查啥读啥）：
+## 1. 应用场景与核心边界
 
-- **[skills/ops/SKILL.md](skills/ops/SKILL.md)** — 运维 Skill：按模块导航 + 「改哪里」表
-- **[skills/ops/](skills/ops/)** — 各模块运维 Skill：ingest / card-gen / index / context / search / midlayer / common / incidents
-- **[schema.md](schema.md)** — SQLite v15 表结构（conversation tree + observations + overlapping `card_nodes` + Card source provenance + 派生索引）
+目前 Neroli 面向的是**个人本地多 AI 场景**：同一个人的几套 AI 助手（在配置里叫不同 `room`，各自管不同的事）共用一份本地记忆库。因为本质上都在为同一个人服务，彼此查看大部分记忆完全没问题，不需要像多租户服务那样引入复杂的权限体系。
+
+基于这个场景，系统在权限和隔离上做了很务实的取舍：
+
+- **只分两档可见性**：事件卡拆成 `share`（跨房间可见）和 `private`（仅归属房间可见）；原始对话和历史浏览只对归属房间可见。
+- **权限收口在一处**：所有可见性判断统一写在 `src/policy.py` 里，其他模块只传当前视角（`View`），避免过滤条件散落在各个查询里漏改。
+- **全库合建一棵树**：索引和聚类不按房间拆开，方便把不同房间里相关的事情串成同一条线索；查的时候再按视角过滤。
+
+---
+
+## 2. 整体分层：稳定的底层，可替换的上层
+
+```text
+外部对话来源 (adapters)
+  └──► 对话树 (conversation_nodes + observations)   ── 稳定存储层
+         └──► 事件卡 (cards + card_nodes)            ── 稳定存储层
+                ├──► 索引与打分 (FTS / 实体 / 聚类树 / salience)   ── 可重建派生层
+                └──► 消费与产出 (last-24 / midlayer / recall & MCP) ── 视图与接口层
+```
+
+这套结构里，底层存储定下来之后尽量不动；**架构本身一直不变，平时迭代替换的都是挂在上面的算法**（实体归并、聚类方法、显著度打分、摘要方式、检索排序）。
+
+- **对话树只存结构，不管 UI 状态**：`conversation_nodes` 只记录原始消息节点和单父边，不记录某个客户端里的“主分支 / 已放弃 / 当前选中位置”。这是很标准的存储层和表现层解耦——底层数据不该和具体客户端的界面状态绑死。客户端的光标之类信息单独记在 `conversation_observations` 里，只给历史浏览渲染用。
+- **模块之间不互相 `import`**：各业务模块（入库、出卡、历史、索引、短期上下文、检索、中期整理）各自只读写自己负责的 SQLite 表，由顶层的 `src/cli.py` 和 `src/pipeline.py` 串联起来。换掉或停掉任何一个上层算法，都不会影响已经存下来的对话和事件卡。
+
+---
+
+## 3. 配置里的四个概念
+
+读 `config/rooms.json` 和 `config/settings.json` 时，区分这四个各自独立的概念就行：
+
+- **Room**：一个 AI 角色/视角（名称、可选的工作目录、persona 文件，以及开了哪些衍生文件产出）。房间本身不等于数据来源。
+- **Source**：外部对话的接入规则（由哪个 adapter 读、归属哪个 room、是否监听文件、是否出卡，以及按来源覆盖的模型或出卡门槛）。不同成本和信噪比的来源因此可以分开配。
+- **Output**：按房间开关的产出文件（`cards_last24`、`last24_summary`、`midlayer`），开了哪项才要求对应的目录和 persona。
+- **ModelProfile**：统一定义模型名称与调用通道（CLI / API / Ollama），出卡、摘要、实体裁判、夜间整理各自按名字选用，换模型不用改业务代码。
+
+---
+
+## 4. 数据怎么变成可用的记忆
+
+### 4.1 原文入库
+
+不同客户端的原始日志通过各自的 adapter 转成统一的对话树结构入库。下游的出卡、聚类、检索和原文回溯都只面对这层统一结构，不关心对话最初来自哪个工具。
+
+### 4.2 事件卡生成
+
+直接拿原始聊天记录做检索太长太碎，按固定轮数硬切又容易把同一件事拦腰截断。所以系统用大模型把对话整理成**贴合自然话题边界的事件卡**，通过 `card_nodes` 关联回原始对话节点。
+
+两个很实际的设计点：
+
+- **按房间 persona 来写**：出卡（以及后面的短期摘要和夜间整理）都不是让模型装成“客观第三方”，而是带着对应房间的 persona 来写。同一段对话，对日常陪伴型助手和写代码型助手来说，值得记住的重点完全不一样。
+- **有调用开销，尽量一次出好且防写坏**：调大模型有成本，出坏了返工麻烦。所以按时间窗口攒批处理，前面已经稳定的旧卡冻结不动，只把最后一张尾卡连同交界处的新增对话重新喂给模型更新边界。每次物理调用先留原始记录，只有新结果完整解析通过后才会替换旧尾卡，避免模型异常输出把原有卡片删掉。
+
+### 4.3 聚类树与显著度（Salience）
+
+- **全库递归 Leiden 聚类**：把每张卡当成一个节点，结合语义向量近邻和稀有实体共现构图，再递归跑 Leiden——只有局部划分显著强于随机重连基线时才继续往下拆，这样紧密的小主题保持浅层，庞杂的大话题自然长出更细的分支。
+- **为什么每次从头重聚，不做增量热启动**：不是因为算得便宜，而是**不想每次增量更新都在旧划分的偏差里越钻越深**。每次从当前数据重算，系统自带自愈能力，旧记忆也能随新经历自然重新归类，后面不用打一堆修补补丁，代码也简单得多。
+- **为什么做 `salience` 打分**：一条事件线时间一长，里面混着真正的关键转折和大量日常流水账。系统用本地小模型把同一叶簇里的卡片和一个“无明显关键转折”的哨兵选项放在一起竞争剥离，算出每张卡的相对重要度（存进 `card_salience`，按 `card_id` 存，不绑在会重编的 `cluster_id` 上），供检索时区分重点和过程细节。
+
+### 4.4 失败处理
+
+原则很朴素：凡是要改写持久化或对外结果的模型调用（出卡、实体合并、摘要提交），解析失败或格式不完整就直接放弃本次写入、保留原状；外层流程则尽量允许非关键模块降级跳过（比如实体裁判出错不挡索引重建，向量不可用时检索自动退回关键词和标签）。
+
+---
+
+## 5. 记忆怎么给模型用：常驻摘要与 `recall` 配合
+
+记忆不是只靠单一检索或单一摘要，而是把**直接进上下文的摘要文件**和**随时可查的 `recall`** 配合着来：
+
+- **最近 24 小时（短期记忆）**：
+  - `cards-last-24.md` 按时间列出最近一天的所有可见卡片，作为完整底表；
+  - `summary-last-24.md` 在这之上再整理一层简短摘要。多加这一层纯粹是从实际使用里总结出来的：**小模型在带着自己的设定文档读长上下文时，直接扫一堆零散卡片很容易注意力溜走、抓不住重点；先整理成一层摘要喂进去，可读性和注意力效果好得多。**
+- **中长期背景（按房间开关的 `midlayer`）**：
+  - `digest.md` 在每次唤醒时提供长期背景与近期主线的纵深视图，每晚结合本房 `persona`、多尺度海马体全景树（本房亲历加权 + 幂律时间衰减 + 7 日局部高峰核 + 同期共爆树割 + `card_access` 取用回暖 + 远近景深虚化）以及 `./recall` 检索**从头重写**，不回喂旧版，避免越改越僵、错误一路继承下去。
+- **按需检索（`bin/recall.py` 与 MCP 共享一套核心与紧凑输出）**：
+  - 需要查更早或更细的事情时，模型或用户通过同一套检索逻辑和紧凑文本格式（`neroli_recall` / `neroli_card` / `neroli_cluster` 以及对齐的 CLI）按主题、时间段、分支或房间去翻。
+  - 搜索结合词法信号和当次全库语义 Z-score 校准，按相关性动态选出真正相关的聚类枝条（不强行凑满 3 枝），集中展开主枝关键卡正文并按 `salience` 折叠低重要度过程卡；真要核对逐字原话时再按需展开。展开或单读卡片时会顺手记录 `card_access` 访问热度（工作台只读 `--readonly` 不记）。
+- **摘要由 agent harness 配合 `recall` 写出来**：
+  - 记忆摘要和整理涉及不少推理，带 agent 能力的模型通过 harness 跑起来，比单次裸 API 调用主动得多。因此 `summary-last-24` 和夜间 `curator` 基本都接 agent harness，而不是裸 API。
+  - 运行时为它们开一个临时只读工作台，放好当次材料、一个直连主库的只读 `./recall` 脚本和一个提交校验脚本：agent 拿不准前因后果时可以主动调 `./recall` 翻旧卡查证，但不能直接改主库或覆盖线上文件，校验通过后才由主进程落盘。
+
+---
+
+## 6. 白天与夜间的运行节奏
+
+后台任务完全按资源开销和使用体验分成两班（具体轮询、水位和锁的实现直接看 `bin/` 下的脚本和运维笔记）：
+
+- **白天**：只跑轻量的增量活——收新对话、按窗口攒批出卡、更新索引和最近 24 小时的卡片与摘要，让当天发生的事很快就能被看到、搜到。
+- **夜里**：统一跑重活——全树重聚类、补齐跨房向量、全树重跑 `salience`、刷新摘要和夜间整理。
+
+把 `salience` 放夜里跑主要有两个原因：一是本地模型算起来慢、占内存，白天动不动刷一下效率太低、拖累机器体验；二是最近 24 小时的卡本来就有 `last-24` 兜底，而且检索对尚未打分的新卡默认保留展示，近期记忆稍微详细一点完全没关系。`salience` 推理阶段也不占写库锁，避免跑久了卡住白天的入库和出卡。
+
+---
+
+## 7. 当前的过渡状态
+
+Phase 2 的前两步已落地：出卡（`src/tree_cards.py` + `src/gen_cards.py` + `src/pipeline.py`）、`watch-cards.sh` 水位（`change_watermarks('nodes')`）、`history_search`（`conversation_nodes_fts`）以及文件增量游标（`source_cursors`）均已切至 `conversation_nodes` 原生对话树。早期的 `turns` / `messages` / `session_forks` / 分支桥表暂时保留供约一周观察与极早期纯 `turns` 历史兼容，稳定后将在 Step 3 统一移除（见 [docs/roadmap.md](docs/roadmap.md)）。
+
+---
+
+## 相关文档
+
+- **表结构**：[schema.md](schema.md)（精确字段与索引以 [config/schema.sql](config/schema.sql) 为准）
+- **外部接入契约**：[docs/conversation-tree-contract.md](docs/conversation-tree-contract.md)
+- **运维、脚本与事故记录**：[skills/ops/SKILL.md](skills/ops/SKILL.md)
+- **未来计划**：[docs/roadmap.md](docs/roadmap.md)
+- **过往设计演变与实验记录**：[DESIGN-HISTORY/README.md](DESIGN-HISTORY/README.md)

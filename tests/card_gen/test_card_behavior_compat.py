@@ -269,6 +269,27 @@ class CardBehaviorCompatibilityTest(unittest.TestCase):
         self.assertIn("round 6", model.prompts[1])
         self.assertEqual([card["headline"] for card in cards], ["a", "c"])
 
+    def test_phone_card_attaches_claude_code_tree_nodes(self) -> None:
+        session_id = "phone000-session"
+        phone_file = str(self.proj_dir / "phone-20260816-0435-abcd1234.jsonl")
+        self._ingest_with_nodes(messages(session_id, range(1, 3), source_file=phone_file))
+        raw = "turns:1-2\nheadline:phone call\nshare:phone share\nprivate:phone priv\ntags:phone"
+        model = FakeModel([raw])
+        run_id = db.create_pipeline_run(self.conn, model.name, None, [])
+
+        gen_cards.process_session_cards(
+            self.conn, run_id, session_id, model, room="den", cfg=self.cfg
+        )
+
+        card = self.conn.execute("SELECT card_id, source FROM cards WHERE session_id = ?", (session_id,)).fetchone()
+        self.assertIsNotNone(card)
+        self.assertEqual(card["source"], "phone")
+        attached = self.conn.execute(
+            "SELECT node_id FROM card_nodes WHERE card_id = ? ORDER BY position",
+            (card["card_id"],),
+        ).fetchall()
+        self.assertEqual([r["node_id"] for r in attached], [f"{session_id}-1", f"{session_id}-2"])
+
 
 if __name__ == "__main__":
     unittest.main()

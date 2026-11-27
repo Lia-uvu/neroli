@@ -61,30 +61,35 @@ class SessionEligibilityTest(unittest.TestCase):
         db.ingest_turns(self.conn, messages)
 
     def _ingest_tree_branch(self, session_id: str, source: str, room: str) -> None:
-        node_id = f"node:{session_id}"
+        user_id = f"node:{session_id}"
+        asst_id = f"node:{session_id}:a"
         self.conn.execute(
             """
             INSERT INTO conversation_nodes
             (node_id, source, room, native_node_id, parent_node_id,
              occurred_at, kind, source_type, role, text, message_json)
             VALUES (?, ?, ?, ?, NULL, '2026-08-03T12:00:00Z',
-                    'message', 'message', 'user', 'hi', '{}')
+                    'message', 'message', 'user', 'hi', '{}'),
+                   (?, ?, ?, ?, ?, '2026-08-03T12:00:01Z',
+                    'message', 'message', 'assistant', 'hello', '{}')
             """,
-            (node_id, source, room, node_id),
+            (user_id, source, room, user_id, asst_id, source, room, asst_id, user_id),
         )
         self.conn.execute(
             """
             INSERT INTO messages (source_uuid, role, speaker, text, timestamp, source)
-            VALUES (?, 'user', 'User', 'hi', '2026-08-03T12:00:00Z', ?)
+            VALUES (?, 'user', 'User', 'hi', '2026-08-03T12:00:00Z', ?),
+                   (?, 'assistant', 'Assistant', 'hello', '2026-08-03T12:00:01Z', ?)
             """,
-            (node_id, source),
+            (user_id, source, asst_id, source),
         )
         self.conn.execute(
             """
             INSERT INTO turns (session_id, source_uuid, round, message_seq, source_file, line_no, is_context)
-            VALUES (?, ?, 1, 1, NULL, 1, 0)
+            VALUES (?, ?, 1, 1, NULL, 1, 0),
+                   (?, ?, 1, 2, NULL, 2, 0)
             """,
-            (session_id, node_id),
+            (session_id, user_id, session_id, asst_id),
         )
         self.conn.execute(
             """
@@ -92,7 +97,7 @@ class SessionEligibilityTest(unittest.TestCase):
             (session_id, source, room, anchor_node_id)
             VALUES (?, ?, ?, ?)
             """,
-            (session_id, source, room, node_id),
+            (session_id, source, room, user_id),
         )
         self.conn.commit()
 
@@ -149,6 +154,58 @@ class SessionEligibilityTest(unittest.TestCase):
             }
         self.assertIn("porch-short", selected)
         self.assertNotIn("claude-short", selected)
+
+    def test_source_config_min_first_session_turns_overrides_global(self) -> None:
+        self._ingest_tree_branch("porch-short", "porch", "den")
+        self._ingest("claude-short", 2, str(self.proj_dir / "short.jsonl"))
+        cfg = config.from_dicts(
+            {
+                "rooms": [{"name": "den", "persona": str(self.root / "den.md")}],
+                "sources": [
+                    {
+                        "adapter": "porch",
+                        "rooms": ["den"],
+                        "cards": True,
+                        "min_first_session_turns": 0,
+                    },
+                    {
+                        "adapter": "claude-code",
+                        "room": "den",
+                        "path": str(self.proj_dir),
+                        "watch": False,
+                        "cards": True,
+                        "min_first_session_turns": 3,
+                    },
+                ],
+            },
+            settings_data={"card_gen": {"min_first_session_turns": 3}},
+            base_dir=self.root,
+        )
+        selected = {sid for sid, _room in pipeline.sessions_needing_update(self.conn, cfg=cfg)}
+        self.assertIn("porch-short", selected)
+        self.assertNotIn("claude-short", selected)
+
+    def test_file_source_min_first_session_turns_zero_bypasses_sql_floor(self) -> None:
+        self._ingest("claude-one", 1, str(self.proj_dir / "one.jsonl"))
+        cfg = config.from_dicts(
+            {
+                "rooms": [{"name": "den", "persona": str(self.root / "den.md")}],
+                "sources": [
+                    {
+                        "adapter": "claude-code",
+                        "room": "den",
+                        "path": str(self.proj_dir),
+                        "watch": False,
+                        "cards": True,
+                        "min_first_session_turns": 0,
+                    },
+                ],
+            },
+            settings_data={"card_gen": {"min_first_session_turns": 3}},
+            base_dir=self.root,
+        )
+        selected = {sid for sid, _room in pipeline.sessions_needing_update(self.conn, cfg=cfg)}
+        self.assertEqual(selected, {"claude-one"})
 
     def test_source_round_gates_are_independent(self) -> None:
         self._ingest_tree_branch("porch-one", "porch", "den")
@@ -231,6 +288,59 @@ class SessionEligibilityTest(unittest.TestCase):
             return_value={"card_gen": {"min_first_session_turns": 3}},
         ), self.assertRaisesRegex(ValueError, "cannot resolve room"):
             pipeline.sessions_needing_update(self.conn, cfg=self.cfg)
+
+    def test_sessions_needing_update_orders_by_message_timestamp_not_ingest_time(self) -> None:
+        # Both legacy JSONL and tree branch sessions should rank newer conversation timestamps first,
+        # even when an older conversation was ingested later (newer turns.created_at).
+        self._ingest_tree_branch("tree-newer", "porch", "den")
+        self._ingest_tree_branch("tree-older", "porch", "den")
+        self._ingest("file-newer", 3, str(self.proj_dir / "newer.jsonl"))
+        self._ingest("file-older", 3, str(self.proj_dir / "older.jsonl"))
+
+        # Give *-newer earlier created_at (ingested first) and later occurred_at/timestamp.
+        self.conn.execute(
+            "UPDATE conversation_nodes SET occurred_at = '2026-11-21T20:00:00Z', created_at = '2026-11-22 01:00:00' WHERE node_id LIKE 'node:tree-newer%'"
+        )
+        self.conn.execute(
+            "UPDATE conversation_nodes SET occurred_at = '2026-09-01T10:00:00Z', created_at = '2026-11-22 01:05:00' WHERE node_id LIKE 'node:tree-older%'"
+        )
+        self.conn.execute(
+            "UPDATE messages SET timestamp = '2026-11-21T20:00:00Z' WHERE source_uuid LIKE 'node:tree-newer%' OR source_uuid LIKE 'file-newer-%'"
+        )
+        self.conn.execute(
+            "UPDATE messages SET timestamp = '2026-09-01T10:00:00Z' WHERE source_uuid LIKE 'node:tree-older%' OR source_uuid LIKE 'file-older-%'"
+        )
+        self.conn.execute(
+            "UPDATE turns SET created_at = '2026-11-22 01:00:00' WHERE session_id IN ('tree-newer', 'file-newer')"
+        )
+        self.conn.execute(
+            "UPDATE turns SET created_at = '2026-11-22 01:05:00' WHERE session_id IN ('tree-older', 'file-older')"
+        )
+        self.conn.commit()
+
+        cfg = config.from_dicts(
+            {
+                "rooms": [{"name": "den", "persona": str(self.root / "den.md")}],
+                "sources": [
+                    {"adapter": "porch", "rooms": ["den"], "cards": True, "min_first_session_turns": 0},
+                    {
+                        "adapter": "claude-code",
+                        "room": "den",
+                        "path": str(self.proj_dir),
+                        "watch": False,
+                        "cards": True,
+                        "min_first_session_turns": 3,
+                    },
+                ],
+            },
+            settings_data={"card_gen": {"min_first_session_turns": 3}},
+            base_dir=self.root,
+        )
+        ordered = [sid for sid, _room in pipeline.sessions_needing_update(self.conn, cfg=cfg)]
+        self.assertEqual(set(ordered), {"tree-newer", "file-newer", "tree-older", "file-older"})
+        self.assertLess(ordered.index("tree-newer"), ordered.index("tree-older"))
+        self.assertLess(ordered.index("file-newer"), ordered.index("file-older"))
+        self.assertEqual(set(ordered[:2]), {"tree-newer", "file-newer"})
 
 
 if __name__ == "__main__":

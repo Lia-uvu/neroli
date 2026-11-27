@@ -20,12 +20,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import db as dbm
 from config import load_settings
-from embedding import _cache_key, get_embedding
-
-
-def share_text(c) -> str:
-    """跨房间匹配用的文本。必须和 retrieval.semantic_search 里的构造完全一致。"""
-    return "\n".join(p for p in [c["headline"] or "", c["share"] or ""] if p).strip()
+from embedding import _cache_key, get_embedding, pack_vector_index, share_text
 
 
 def main() -> None:
@@ -56,7 +51,8 @@ def main() -> None:
         if i % 100 == 0:
             print(f"  {i}/{len(todo)}")
         time.sleep(0.05)
-    print(f"done: ok={ok} fail={fail}")
+    packed = pack_vector_index(conn, backend=backend, model=model)
+    print(f"done: ok={ok} fail={fail} | packed full={packed['full_count']} share={packed['share_count']}")
 
 
 if __name__ == "__main__":

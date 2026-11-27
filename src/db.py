@@ -7,6 +7,7 @@ import re
 import sqlite3
 import sys
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ import jieba  # type: ignore
 if hasattr(jieba, "setLogLevel"):  # 工作台的 jieba 兜底 mock 没有这方法
     jieba.setLogLevel(60)  # 静音 "Building prefix dict..."——检索是 agent 在用，噪音会混进每次输出
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 18
 
 DB = MEMORY / "data" / "fragments.db"
 SCHEMA = MEMORY / "config" / "schema.sql"
@@ -153,19 +154,24 @@ def ingest_conversation_tree(
     conn: sqlite3.Connection,
     batch: ConversationTreeBatch,
     *,
-    project_cards: bool = True,
+    project_cards: bool = False,
 ) -> list[str]:
-    """Persist one additive tree batch and refresh its Card-only branch projection.
+    """Persist one additive tree batch and optionally project legacy Card turns.
 
     Cursor/head observations are inserted after the immutable nodes and never
-    create turns. Only portable message nodes participate in the Card projection.
+    create turns or trigger Card watermarks. When ``project_cards=False``
+    (the Phase 2 native default), writes only ``conversation_nodes`` (plus
+    ``conversation_nodes_fts``) and ``conversation_observations`` and returns
+    the branch session IDs owning newly inserted nodes.
     """
     ordered = _validate_and_order_tree_batch(conn, batch)
     changed_branches: set[str] = set()
+    inserted_node_ids: list[str] = []
     conn.execute("SAVEPOINT ingest_conversation_tree")
     try:
         for node in ordered:
-            _insert_or_assert_tree_node(conn, node)
+            if _insert_or_assert_tree_node(conn, node):
+                inserted_node_ids.append(node.node_id)
         if project_cards:
             for node in ordered:
                 branch_id, newly_assigned = _assign_tree_branch(conn, node)
@@ -204,6 +210,15 @@ def ingest_conversation_tree(
             )
         if project_cards:
             refresh_session_forks(conn)
+        elif inserted_node_ids:
+            import tree_cards
+
+            owner = tree_cards.branch_node_owner_map(
+                conn, source=batch.source, room=batch.room
+            )
+            for nid in inserted_node_ids:
+                if nid in owner:
+                    changed_branches.add(owner[nid])
         conn.execute("RELEASE SAVEPOINT ingest_conversation_tree")
         conn.commit()
     except Exception:
@@ -272,7 +287,7 @@ def _validate_and_order_tree_batch(
 
 def _insert_or_assert_tree_node(
     conn: sqlite3.Connection, node: ConversationNode
-) -> None:
+) -> bool:
     existing = conn.execute(
         "SELECT * FROM conversation_nodes WHERE node_id = ?", (node.node_id,)
     ).fetchone()
@@ -298,7 +313,7 @@ def _insert_or_assert_tree_node(
                 f"immutable conversation node conflict for {node.native_node_id!r}: "
                 + ", ".join(conflicts)
             )
-        return
+        return False
     conn.execute(
         """
         INSERT INTO conversation_nodes
@@ -314,6 +329,105 @@ def _insert_or_assert_tree_node(
             node.message_json, node.provider, node.model,
         ),
     )
+    if node.kind == "message" and (node.text or "").strip():
+        conn.execute(
+            "INSERT INTO conversation_nodes_fts (node_id, room, text) VALUES (?, ?, ?)",
+            (node.node_id, node.room, _jieba_seg(node.text or "")),
+        )
+    return True
+
+
+def rebuild_conversation_nodes_fts(conn: sqlite3.Connection) -> int:
+    """Rebuild ``conversation_nodes_fts`` from canonical portable messages."""
+    rows = conn.execute(
+        """
+        SELECT node_id, room, text
+        FROM conversation_nodes
+        WHERE kind = 'message' AND TRIM(COALESCE(text, '')) != ''
+        ORDER BY node_id
+        """
+    ).fetchall()
+    conn.execute("DELETE FROM conversation_nodes_fts")
+    batch = [
+        (row["node_id"], row["room"], _jieba_seg(row["text"]))
+        for row in rows
+    ]
+    if batch:
+        conn.executemany(
+            "INSERT INTO conversation_nodes_fts (node_id, room, text) VALUES (?, ?, ?)",
+            batch,
+        )
+    conn.commit()
+    return len(batch)
+
+
+def load_source_cursors(
+    conn: sqlite3.Connection, adapter: str, room: str
+) -> dict[str, tuple[float, int]]:
+    """Load persisted ``(mtime, size)`` cursors keyed by ``locator``."""
+    rows = conn.execute(
+        "SELECT locator, mtime, size FROM source_cursors WHERE adapter = ? AND room = ?",
+        (adapter, room),
+    ).fetchall()
+    return {row["locator"]: (float(row["mtime"]), int(row["size"])) for row in rows}
+
+
+def save_source_cursors(
+    conn: sqlite3.Connection,
+    adapter: str,
+    room: str,
+    cursors: dict[str, tuple[float, int]],
+    *,
+    prune_missing: bool = False,
+) -> None:
+    """Persist ``(mtime, size)`` cursors for ``(adapter, room)``."""
+    if prune_missing:
+        existing = set(load_source_cursors(conn, adapter, room))
+        stale = existing - set(cursors)
+        for loc in stale:
+            conn.execute(
+                "DELETE FROM source_cursors WHERE adapter = ? AND room = ? AND locator = ?",
+                (adapter, room, loc),
+            )
+    if cursors:
+        conn.executemany(
+            """
+            INSERT INTO source_cursors (adapter, room, locator, mtime, size, updated_at)
+            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(adapter, room, locator) DO UPDATE SET
+              mtime = excluded.mtime,
+              size = excluded.size,
+              updated_at = CURRENT_TIMESTAMP
+            """,
+            [
+                (adapter, room, locator, float(mtime), int(size))
+                for locator, (mtime, size) in cursors.items()
+            ],
+        )
+    conn.commit()
+
+
+def select_changed_files_by_cursor(
+    conn: sqlite3.Connection,
+    adapter: str,
+    room: str,
+    paths: Sequence[Path],
+) -> tuple[list[Path], dict[str, tuple[float, int]]]:
+    """Return ``(changed_paths, current_snapshot)`` using ``source_cursors``."""
+    stored = load_source_cursors(conn, adapter, room)
+    changed: list[Path] = []
+    snapshot: dict[str, tuple[float, int]] = {}
+    for path in paths:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        key = str(path)
+        sig = (float(st.st_mtime), int(st.st_size))
+        snapshot[key] = sig
+        if stored.get(key) != sig:
+            changed.append(path)
+    return changed, snapshot
 
 
 def _tree_branch_id(node_id: str) -> str:
@@ -753,7 +867,11 @@ def reconcile_deleted_files(
 
 
 def get_session_ids(conn: sqlite3.Connection) -> list[str]:
-    return [row["session_id"] for row in conn.execute("SELECT DISTINCT session_id FROM turns ORDER BY session_id").fetchall()]
+    import tree_cards
+
+    ids = set(tree_cards.tree_session_ids(conn))
+    ids.update(row["session_id"] for row in conn.execute("SELECT DISTINCT session_id FROM turns").fetchall())
+    return sorted(ids)
 
 
 def room_for_session(
@@ -768,6 +886,12 @@ def room_for_session(
     exports or fixtures). Never falls back to a default room.
     """
     active_cfg = cfg or config.load()
+    card_row = conn.execute(
+        "SELECT room FROM cards WHERE session_id = ? LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    if card_row and active_cfg.room(card_row["room"]) is not None:
+        return card_row["room"]
     tree_room = conn.execute(
         "SELECT room FROM conversation_card_branches WHERE session_id = ?",
         (session_id,),
@@ -778,18 +902,36 @@ def room_for_session(
         "SELECT source_file, COUNT(*) AS n FROM turns WHERE session_id = ? GROUP BY source_file",
         (session_id,),
     ).fetchall()
-    tally: dict[str, int] = {}
-    for r in rows:
-        room = active_cfg.room_for_source_path(r["source_file"])
-        if room:
-            tally[room] = tally.get(room, 0) + r["n"]
-    if not tally:
+    if rows:
+        tally: dict[str, int] = {}
+        for r in rows:
+            room = active_cfg.room_for_source_path(r["source_file"])
+            if room:
+                tally[room] = tally.get(room, 0) + r["n"]
+        if tally:
+            return max(tally, key=tally.get)
         return None
-    return max(tally, key=tally.get)
+    import tree_cards
+
+    branch, _ = tree_cards.resolve_tree_branch(conn, session_id)
+    if branch is not None and active_cfg.room(branch.room) is not None:
+        return branch.room
+    return None
 
 
-def source_for_session(conn: sqlite3.Connection, session_id: str) -> str:
+def source_for_session(
+    conn: sqlite3.Connection,
+    session_id: str,
+    *,
+    cfg: Config | None = None,
+) -> str:
     """Return stable adapter provenance for Card policy and persistence."""
+    card_row = conn.execute(
+        "SELECT source FROM cards WHERE session_id = ? AND source IS NOT NULL LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    if card_row and card_row["source"]:
+        return card_row["source"]
     tree = conn.execute(
         "SELECT source FROM conversation_card_branches WHERE session_id = ?",
         (session_id,),
@@ -800,14 +942,33 @@ def source_for_session(conn: sqlite3.Connection, session_id: str) -> str:
         "SELECT source_file FROM turns WHERE session_id = ? AND source_file IS NOT NULL",
         (session_id,),
     ).fetchall()
-    if any(Path(row["source_file"]).match("phone-*.jsonl") for row in rows):
-        return "phone"
-    if any("/.claude/projects/" in row["source_file"] for row in rows):
-        return "claude-code"
+    if rows:
+        if any(Path(row["source_file"]).match("phone-*.jsonl") for row in rows):
+            return "phone"
+        active_cfg = cfg or config.load()
+        for row in rows:
+            src = active_cfg.source_for_path(row["source_file"])
+            if src is not None:
+                return src.adapter
+        if any("/.claude/projects/" in row["source_file"] for row in rows):
+            return "claude-code"
+        return "legacy"
+    if conn.execute("SELECT 1 FROM turns WHERE session_id = ? LIMIT 1", (session_id,)).fetchone():
+        return "legacy"
+    import tree_cards
+
+    branch, _ = tree_cards.resolve_tree_branch(conn, session_id)
+    if branch is not None:
+        return branch.source
     return "legacy"
 
 
 def is_tree_card_session(conn: sqlite3.Connection, session_id: str) -> bool:
+    import tree_cards
+
+    branch, _ = tree_cards.resolve_tree_branch(conn, session_id)
+    if branch is not None:
+        return True
     return conn.execute(
         "SELECT 1 FROM conversation_card_branches WHERE session_id = ?",
         (session_id,),
@@ -817,12 +978,23 @@ def is_tree_card_session(conn: sqlite3.Connection, session_id: str) -> bool:
 def tree_session_has_uncovered_nodes(
     conn: sqlite3.Connection, session_id: str
 ) -> bool:
+    import tree_cards
+
+    branch, _ = tree_cards.resolve_tree_branch(conn, session_id)
+    if branch is not None:
+        return bool(tree_cards.branch_uncovered_rounds(conn, branch))
     return conn.execute(
         """
         SELECT 1
         FROM turns t
         JOIN conversation_nodes n ON n.node_id = t.source_uuid
         WHERE t.session_id = ? AND t.is_context = 0
+          AND t.round >= COALESCE(
+            (SELECT MAX(COALESCE(c.turn_end, c.turn_start, 0))
+             FROM cards c
+             WHERE c.session_id = t.session_id),
+            0
+          )
           AND NOT EXISTS (
             SELECT 1
             FROM card_nodes covered
@@ -834,6 +1006,22 @@ def tree_session_has_uncovered_nodes(
         """,
         (session_id,),
     ).fetchone() is not None
+
+
+def attach_card_nodes_direct(
+    conn: sqlite3.Connection, card_id: str, node_ids: Sequence[str]
+) -> None:
+    """Attach canonical ``conversation_nodes`` IDs directly to ``card_nodes``."""
+    resolved = list(dict.fromkeys(nid for nid in node_ids if nid))
+    if not resolved:
+        raise ValueError(
+            f"write-card invariant violated: card {card_id!r} resolved 0 conversation_nodes"
+        )
+    for position, node_id in enumerate(resolved, start=1):
+        conn.execute(
+            "INSERT OR IGNORE INTO card_nodes (card_id, node_id, position) VALUES (?, ?, ?)",
+            (card_id, node_id, position),
+        )
 
 
 def attach_card_nodes(
@@ -859,9 +1047,17 @@ def attach_card_nodes(
                COALESCE(nd.node_id, nr.node_id) AS node_id
         FROM turns t
         JOIN cards c ON c.card_id = ?
-        LEFT JOIN conversation_nodes nd ON nd.node_id = t.source_uuid
+        LEFT JOIN conversation_nodes nd
+          ON nd.node_id = t.source_uuid AND nd.room = c.room
         LEFT JOIN conversation_nodes nr
-          ON nr.room = c.room AND nr.native_node_id = t.source_uuid
+          ON nr.room = c.room
+         AND nr.native_node_id = t.source_uuid
+         AND (
+           c.source IS NULL
+           OR c.source = 'legacy'
+           OR nr.source = c.source
+           OR (c.source = 'phone' AND nr.source = 'claude-code')
+         )
         WHERE t.session_id = ?
           AND t.round BETWEEN ? AND ?
         ORDER BY t.round, t.message_seq, t.line_no

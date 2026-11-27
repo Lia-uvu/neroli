@@ -1,42 +1,19 @@
-# 运维 · Index（Leiden 索引）
+# 运维 · Index（Leiden 索引与显著度）
 
-> 模块文件：`src/graph.py` `src/community.py` `src/embedding.py` `src/cooccur.py` `src/entity_resolve.py`。读 `cards`/`card_tags`，写 `clusters`/`cluster_members`/`entities`/`tag_entity_map`。
-> 模块全貌见 [ARCHITECTURE.md](../../ARCHITECTURE.md)。
+> 模块：`src/graph.py`、`src/community.py`、`src/embedding.py`、`src/entity_resolve.py`、`src/salience.py`。参数见 `config/settings.example.json`（`index` / `embedding`）。
 
 ## 命令
 
 ```sh
-# 从已有 cards 重建派生索引（实体折叠 → 建图 → 递归 Leiden → 存层次）
-bin/cli.py --rebuild-index
+bin/cli.py --rebuild-index                              # 从 cards 重建实体、图、递归 Leiden、.npz 向量矩阵
+<llm2jev-python> scripts/score_salience.py --force      # 全树重剥本地 Jev NONE-哨兵竞争并清理陈旧卡（默认 nightly_mode=full）
 ```
 
-出卡后默认自动重建（见 `index.rebuild_after_cards`）。
+- 出卡后默认按 `index.rebuild_after_cards` 自动重建索引。
+- `--rebuild-index` 收尾会零模型调用自动执行 `embedding.pack_vector_index()`，把 `.emb_cache/*.json` 打包成单份归一化 `float32` `.npz` 矩阵，供检索 `--mode auto/semantic` 点积加速。
 
-## 调参（config/settings.json → `index`）
+## 关键行为与失败语义
 
-| 参数 | 默认 | 说明 |
-|------|------|------|
-| `enabled` | true | 是否启用派生索引重建 |
-| `algorithm` | leiden | 当前唯一正式索引算法 |
-| `rebuild_after_cards` | true | 出卡后是否自动重建索引 |
-| `knn_k` | 12 | card embedding kNN 候选边数量 |
-| `resolve_entities` | true | 建图前是否把新 tag 折进规范实体（LLM judge，失败软降级） |
-
-实体裁判模型由 `entity_resolve.judge_model` 配置，默认 `gpt-5.6-luna`；它只处理 cosine
-初筛后的短 batch，调用固定使用 low reasoning。
-
-## 调参（config/settings.json → `embedding`）
-
-embedding 服务于建图的 kNN 边，属于本模块的外部依赖。
-
-| 参数 | 默认 | 说明 |
-|------|------|------|
-| `backend` | api | embedding 后端（api / ollama） |
-| `model` | BAAI/bge-m3 | embedding 模型（api: BAAI/bge-m3 via SiliconFlow; ollama: nomic-embed-text） |
-
-embedding 必需走 API（或 ollama）；实体判定的 LLM judge 可选，不可用时新 tag 留在实体边之外，不阻断索引重建。
-
-实体 judge 按 batch 要求**完整回覆每个 tag**；缺项、重复 tag、非法候选或畸形 JSON 都是
-硬失败，本批不写 `tag_entity_map`，由索引层软降级后下次重试，不能再把“没解析到 verdict”
-静默当成新实体。每次物理调用以 `model_calls.step=entity_resolve_attempt` 留 prompt/raw/退出
-状态，失败为 `entity_resolve_attempt_error`。
+- **全库合建一棵树**：图构建（`knn_k` 语义近邻 + 实体内 `entity_k` top-k 近邻，边序确定性排序）与递归 Leiden 对全库统一计算、每次从头重聚，不按房间拆图（设计与实测背景见 [ARCHITECTURE.md](../../ARCHITECTURE.md) 与 [DESIGN-HISTORY/experiments-and-audits.md](../../DESIGN-HISTORY/experiments-and-audits.md)）。
+- **实体裁判 fail-closed、索引软降级**：`entity_resolve.py` 要求模型完整回复批内每个 tag；缺项、重复或畸形 JSON 一律整批硬失败（不写 `tag_entity_map`），每次物理调用按 `entity_resolve_attempt*` 审计，索引本身仍照常完成而不阻塞出卡。
+- **显著度夜间全树重剥**：`card_salience` 按 `card_id` 存储相对 `NONE` 哨兵的对数优势比与 `is_key`；未打分的刚入库新卡（`salience IS NULL`）在检索拼盘中受保底展示而不被折叠。`nightly.sh` 按 `salience.nightly_mode`（默认 `"full"`）在重聚类后跑一次全树 `--force` 重剥；`score_clusters` 开场一次性快照目标叶子并逐簇短事务提交，推理期间不持有 `ingest.lock.d`，全量完成后再原子清理已跌出有效叶簇的陈旧行。

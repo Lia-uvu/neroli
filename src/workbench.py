@@ -21,13 +21,13 @@ def write_recall_wrapper(dest: Path, db_path: Path, room: str) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
     # Remove any legacy view.db sandbox copy from prior versions.
     (dest / "view.db").unlink(missing_ok=True)
-    retrieval_py = shlex.quote(str((SRC_DIR / "retrieval.py").resolve()))
+    recall_py = shlex.quote(str((SRC_DIR.parent / "bin" / "recall.py").resolve()))
     db_arg = shlex.quote(str(db_path.resolve()))
     viewer_arg = shlex.quote(room)
     script = (
         "#!/usr/bin/env sh\n"
         "set -eu\n"
-        f'exec python3 {retrieval_py} --db {db_arg} --viewer {viewer_arg} --readonly "$@"\n'
+        f'exec python3 {recall_py} --db {db_arg} --viewer {viewer_arg} --readonly "$@"\n'
     )
     tool = dest / "recall"
     tool.write_text(script, encoding="utf-8")
@@ -40,7 +40,7 @@ _CURATOR_SUBMIT_TEMPLATE = '''#!/usr/bin/env python3
 
 用法：./submit result.json   或   cat result.json | ./submit
 校验通过打印 PASS 并落 submission.json（重复提交覆盖）；不过打印 REJECTED
-和逐条原因，改完重交。token 预算、字段、constant_id 都在这里审，交到 PASS 为止。
+和逐条原因，改完重交。token 预算和字段都在这里审，交到 PASS 为止。
 """
 import json
 import sys
@@ -61,12 +61,7 @@ def main():
     except ValueError as e:
         print(f"REJECTED: 不是合法 JSON（{{e}}）")
         return 1
-    try:
-        basket = json.loads((HERE / "constants.json").read_text(encoding="utf-8"))
-        known_ids = {{c.get("constant_id") for c in basket}}
-    except (OSError, ValueError):
-        known_ids = None
-    errors = submitcheck.check(data, known_ids, max_tokens={max_tokens})
+    errors = submitcheck.check(data, max_tokens={max_tokens})
     if errors:
         print("REJECTED:")
         for e in errors:

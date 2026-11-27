@@ -46,7 +46,7 @@ class ConfigValidationTest(unittest.TestCase):
                         "outputs": {"cards_last24": True},
                     },
                     {"name": "workshop"},
-                    {"name": "greenhouse"},
+                    {"name": "studio"},
                 ],
                 "sources": [
                     {"adapter": "porch", "rooms": ["den", "loft"], "cards": True},
@@ -62,7 +62,7 @@ class ConfigValidationTest(unittest.TestCase):
             },
             base_dir=self.root,
         )
-        self.assertEqual(cfg.room_names, ("den", "loft", "workshop", "greenhouse"))
+        self.assertEqual(cfg.room_names, ("den", "loft", "workshop", "studio"))
         self.assertEqual([r.name for r in cfg.rooms_with("cards_last24")], ["den", "loft"])
         self.assertEqual([r.name for r in cfg.rooms_with("last24_summary")], ["den"])
         self.assertEqual([r.name for r in cfg.rooms_with("midlayer")], ["den"])
@@ -177,6 +177,138 @@ class ConfigValidationTest(unittest.TestCase):
             cfg.validate_source_room("porch", "workshop")
         with self.assertRaisesRegex(ValueError, "unknown room"):
             cfg.validate_source_room("porch", "nope")
+
+    def test_source_min_first_session_turns_parsing_and_validation(self) -> None:
+        cfg = config.from_dicts(
+            {
+                "rooms": [{"name": "den"}],
+                "sources": [
+                    {
+                        "adapter": "porch",
+                        "rooms": ["den"],
+                        "cards": True,
+                        "min_first_session_turns": 0,
+                    },
+                    {
+                        "adapter": "claude-code",
+                        "room": "den",
+                        "path": str(self.proj_den),
+                        "cards": True,
+                        "min_first_session_turns": 3,
+                    },
+                    {
+                        "adapter": "claude-ai",
+                        "room": "den",
+                        "cards": False,
+                    },
+                ],
+            },
+            base_dir=self.root,
+        )
+        self.assertEqual(cfg.source_for("porch", "den").min_first_session_turns, 0)
+        self.assertEqual(cfg.source_for("claude-code", "den").min_first_session_turns, 3)
+        self.assertIsNone(cfg.source_for("claude-ai", "den").min_first_session_turns)
+
+        for bad_value in (-1, True, False, "3"):
+            with self.subTest(bad_value=bad_value), self.assertRaisesRegex(
+                ValueError, "non-negative integer"
+            ):
+                config.from_dicts(
+                    {
+                        "rooms": [{"name": "den"}],
+                        "sources": [
+                            {
+                                "adapter": "porch",
+                                "rooms": ["den"],
+                                "cards": False,
+                                "min_first_session_turns": bad_value,
+                            }
+                        ],
+                    },
+                    base_dir=self.root,
+                )
+
+    def test_model_profiles_and_per_source_card_model_routing(self) -> None:
+        settings = {
+            "model_profiles": {
+                "_comment": "ignored comment entry",
+                "cli-default": {
+                    "provider": "cli",
+                    "cli_cmd": "agy --model {model} -p",
+                    "model": "example-cli-model",
+                    "reasoning_effort": "medium",
+                },
+                "deepseek-api": {
+                    "provider": "api",
+                    "base_url": "https://api.deepseek.com/v1",
+                    "api_key_env": "DEEPSEEK_API_KEY",
+                    "model": "deepseek-chat",
+                    "temperature": 0.0,
+                    "timeout": 120,
+                },
+            },
+            "card_gen": {"model_profile": "cli-default"},
+            "entity_resolve": {"judge_profile": "cli-default"},
+            "last24_summary": {"model_profile": "cli-default"},
+            "midlayer": {"model_profile": "cli-default"},
+        }
+        cfg = config.from_dicts(
+            {
+                "rooms": [{"name": "den"}, {"name": "loft"}],
+                "sources": [
+                    {
+                        "adapter": "pi",
+                        "rooms": ["den"],
+                        "cards": True,
+                        "card_model": "cli-default",
+                    },
+                    {
+                        "adapter": "agy",
+                        "room": "loft",
+                        "cards": True,
+                        "card_model": "deepseek-api",
+                    },
+                    {
+                        "adapter": "phone",
+                        "rooms": ["den"],
+                        "cards": True,
+                    },
+                ],
+            },
+            settings,
+            base_dir=self.root,
+        )
+        self.assertEqual(cfg.card_profile_for("pi", "den").name, "cli-default")
+        self.assertEqual(cfg.card_profile_for("agy", "loft").name, "deepseek-api")
+        self.assertEqual(cfg.card_profile_for("phone", "den").name, "cli-default")
+        self.assertEqual(cfg.profile_for_section("entity_resolve", "judge_profile").name, "cli-default")
+
+        with self.assertRaisesRegex(ValueError, "unknown model profile"):
+            config.from_dicts(
+                {
+                    "rooms": [{"name": "den"}],
+                    "sources": [
+                        {
+                            "adapter": "pi",
+                            "rooms": ["den"],
+                            "cards": True,
+                            "card_model": "missing-profile",
+                        }
+                    ],
+                },
+                settings,
+                base_dir=self.root,
+            )
+
+        with self.assertRaisesRegex(ValueError, "unknown model profile"):
+            config.from_dicts(
+                {"rooms": [{"name": "den"}]},
+                {
+                    "model_profiles": settings["model_profiles"],
+                    "card_gen": {"model_profile": "no-such-profile"},
+                },
+                base_dir=self.root,
+            )
 
     def test_modules_have_no_import_time_config_reads(self) -> None:
         code = (

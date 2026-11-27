@@ -1,3 +1,6 @@
+-- schema v18（2026-11-27，Phase 2 Step 1：清理 source_sessions，新增 source_cursors / nodes 水位 / conversation_nodes_fts / card_nodes_node_idx）
+-- schema v17（2026-11-27，移除 constants 篮子，midlayer 收敛为纯 digest）
+-- schema v16（2026-11-26，卡片信息密度/转折显著度 card_salience）
 -- schema v15（2026-08-10，phone 与 claude-code 来源纠正）
 -- schema v14（2026-08-10，Card adapter/source provenance）
 -- schema v13（2026-08-03，恢复 Card inclusive/fork overlap 的 node membership）
@@ -23,10 +26,10 @@
 --   实体层     = card_tags 是实体提取粗稿；entities/tag_entity_map 是去重后的规范实体（v2 索引层）。
 --   层级       = clusters 支持层次（parent_cluster_id/level），叶社区落 cluster_members（v2）。
 --
--- 暂未含（待设计）：profile 画像注入层；embedding 向量索引。（constant 篮子已在 v7 落表）
+-- 暂未含（待设计）：profile 画像注入层；embedding 向量索引。
 
 PRAGMA journal_mode = WAL;
-PRAGMA user_version = 15;
+PRAGMA user_version = 18;
 
 CREATE TABLE IF NOT EXISTS pipeline_runs (
   id TEXT PRIMARY KEY,
@@ -47,24 +50,6 @@ CREATE TABLE IF NOT EXISTS model_calls (
   parsed_json TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-
--- adapter session provenance。adapter 只声明来源事实；room 是本机私有
--- ingest.source_routes policy 的解析结果，不能由公开 export 直接指定。
--- 旧 Claude Code / Claude.ai / legacy normalized session 继续由 source_file 派生房间，
--- 因而不要求在此表中补造记录。
-CREATE TABLE IF NOT EXISTS source_sessions (
-  session_id               TEXT PRIMARY KEY,
-  source                   TEXT NOT NULL,
-  native_session_id        TEXT NOT NULL,
-  native_parent_session_id TEXT,
-  parent_session_id        TEXT,
-  source_route             TEXT NOT NULL,
-  room                     TEXT NOT NULL,
-  created_at               TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at               TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(source, native_session_id)
-);
-CREATE INDEX IF NOT EXISTS source_sessions_parent_idx ON source_sessions(parent_session_id);
 
 -- 原始层·正文：去重后的规范内容。一条消息一行，source_uuid 为全局去重键。
 -- 内容不可变：同一 uuid 多处出现（跨会话/跨文件/跨导出）只存一份，首次写入即定。
@@ -135,6 +120,24 @@ CREATE INDEX IF NOT EXISTS conversation_observations_context_idx
 CREATE INDEX IF NOT EXISTS conversation_observations_node_idx
   ON conversation_observations(node_id);
 
+-- 文件型 adapter 增量游标（mtime + size），替代分散的本地 JSON 状态文件。
+CREATE TABLE IF NOT EXISTS source_cursors (
+  adapter    TEXT NOT NULL,
+  room       TEXT NOT NULL,
+  locator    TEXT NOT NULL,
+  mtime      REAL NOT NULL,
+  size       INTEGER NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (adapter, room, locator)
+);
+
+-- conversation_nodes 全文索引（standalone，jieba 分词写入），供 history_search 使用。
+CREATE VIRTUAL TABLE IF NOT EXISTS conversation_nodes_fts USING fts5(
+  node_id UNINDEXED,
+  room UNINDEXED,
+  text
+);
+
 -- Card-only derived stream decomposition. It records coverage/ownership, not a
 -- canonical main/active/preferred branch.
 CREATE TABLE IF NOT EXISTS conversation_card_branches (
@@ -182,6 +185,40 @@ CREATE TABLE IF NOT EXISTS change_watermarks (
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 INSERT OR IGNORE INTO change_watermarks (name, revision) VALUES ('turns', 0);
+INSERT OR IGNORE INTO change_watermarks (name, revision) VALUES ('nodes', 0);
+
+CREATE TRIGGER IF NOT EXISTS nodes_watermark_after_insert
+AFTER INSERT ON conversation_nodes
+WHEN NEW.kind = 'message'
+BEGIN
+  UPDATE change_watermarks
+  SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP
+  WHERE name = 'nodes';
+END;
+
+CREATE TRIGGER IF NOT EXISTS nodes_watermark_after_update
+AFTER UPDATE ON conversation_nodes
+WHEN (OLD.kind = 'message' OR NEW.kind = 'message')
+  AND (
+    OLD.parent_node_id IS NOT NEW.parent_node_id
+    OR OLD.kind IS NOT NEW.kind
+    OR OLD.role IS NOT NEW.role
+    OR OLD.text IS NOT NEW.text
+  )
+BEGIN
+  UPDATE change_watermarks
+  SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP
+  WHERE name = 'nodes';
+END;
+
+CREATE TRIGGER IF NOT EXISTS nodes_watermark_after_delete
+AFTER DELETE ON conversation_nodes
+WHEN OLD.kind = 'message'
+BEGIN
+  UPDATE change_watermarks
+  SET revision = revision + 1, updated_at = CURRENT_TIMESTAMP
+  WHERE name = 'nodes';
+END;
 
 CREATE TRIGGER IF NOT EXISTS turns_watermark_after_insert
 AFTER INSERT ON turns
@@ -258,6 +295,7 @@ CREATE TABLE IF NOT EXISTS card_nodes (
   PRIMARY KEY(card_id, node_id)
 );
 CREATE INDEX IF NOT EXISTS card_nodes_card_idx ON card_nodes(card_id, position);
+CREATE INDEX IF NOT EXISTS card_nodes_node_idx ON card_nodes(node_id);
 
 -- 卡片标签：entity overlap + 二阶共现的源
 CREATE TABLE IF NOT EXISTS card_tags (
@@ -322,8 +360,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts5(
   headline, share, private
 );
 
--- 中期层（馆员 / Midlayer，v7 2026-07-02）：夜间树快照 + 近况总结 + constant 篮子。
--- 设计见 docs/proposal-20260702-midlayer-tree-privacy.md。四表互不牵动现有五模块。
+-- 中期层（馆员 / Midlayer）：夜间树快照 + 近况总结。
+-- 互不牵动现有五模块。
 
 -- 夜间树快照：每晚把当前 clusters/cluster_members 原样拷进来，供叶子层身份匹配与 diff。
 -- night 为本地日期字符串（如 2026-07-03）。
@@ -359,20 +397,6 @@ CREATE TABLE IF NOT EXISTS digests (
   PRIMARY KEY (night, room)
 );
 
--- constant 篮子：只说过一次但永久有效的事实。shared=1 全院可见，否则仅 room 可见。
-CREATE TABLE IF NOT EXISTS constants (
-  constant_id    TEXT PRIMARY KEY,
-  room           TEXT NOT NULL,
-  shared         INTEGER NOT NULL DEFAULT 0,
-  content        TEXT NOT NULL,
-  source_card_id TEXT,
-  status         TEXT NOT NULL DEFAULT 'active',
-  first_seen     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX IF NOT EXISTS constants_room_idx   ON constants(room, status);
-CREATE INDEX IF NOT EXISTS constants_shared_idx ON constants(shared, status);
-
 -- 卡片取用日志（v8）：--card 展开时记一笔，treesnap 聚合成取用热喂 curator。
 -- ts 由写入方给 UTC ISO（与 cards.timestamp 可比）；DEFAULT 只是兜底。
 CREATE TABLE IF NOT EXISTS card_access (
@@ -383,3 +407,17 @@ CREATE TABLE IF NOT EXISTS card_access (
 );
 CREATE INDEX IF NOT EXISTS card_access_ts_idx   ON card_access(ts);
 CREATE INDEX IF NOT EXISTS card_access_card_idx ON card_access(card_id, ts);
+
+-- 卡片显著度/信息密度（v16）：离线 Jev NONE-哨兵竞争剥离得到的连续 log-odds 标尺。
+-- salience = log(P(card)/P(NONE))，is_key=1 表示该卡在事件线里赢过 NONE；
+-- 供 neroli_recall 拼盘自动分层（正文 / headline / 折叠）与未来树压缩做骨架参考。
+CREATE TABLE IF NOT EXISTS card_salience (
+  card_id      TEXT PRIMARY KEY REFERENCES cards(card_id) ON DELETE CASCADE,
+  salience     REAL NOT NULL,
+  is_key       INTEGER NOT NULL DEFAULT 0 CHECK(is_key IN (0, 1)),
+  pick_round   INTEGER,
+  cluster_size INTEGER NOT NULL DEFAULT 1,
+  model        TEXT NOT NULL DEFAULT '',
+  updated_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS card_salience_key_idx ON card_salience(is_key, salience DESC);

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import datetime as dt
 import sqlite3
+from collections.abc import Callable
 
 import config
+import tree_cards
 from config import Config, load_settings
 from context import rebuild_context
 from db import get_session_cards, room_for_session, source_for_session
@@ -25,7 +27,12 @@ def process_session(
     if existing:
         return False
     active_cfg = cfg or config.load()
-    resolved = room or room_for_session(conn, session_id, cfg=active_cfg)
+    inferred = room_for_session(conn, session_id, cfg=active_cfg)
+    if inferred and room and inferred != room:
+        raise ValueError(
+            f"session {session_id!r} belongs to room {inferred!r}; cannot override with {room!r}"
+        )
+    resolved = inferred or room
     if not resolved:
         raise ValueError(
             f"cannot resolve room for session {session_id!r}; refusing default-room fallback"
@@ -71,7 +78,12 @@ def rebuild_index(conn: sqlite3.Connection) -> dict:
     ids, edges = build_graph(conn, k=s.get("knn_k", 12))
     forest = build_hierarchy(ids, edges)
     stats = store_hierarchy(conn, ids, forest, edges)
-    return {"status": "rebuilt", "resolve": resolve_stats, **stats}
+    try:
+        import embedding
+        vec_stats = embedding.pack_vector_index(conn)
+    except Exception as e:  # noqa: BLE001 -- packed cache failure must not fail rebuild
+        vec_stats = {"status": "pack_failed", "error": str(e)[:200]}
+    return {"status": "rebuilt", "resolve": resolve_stats, "vector_index": vec_stats, **stats}
 
 
 def finalize_card_updates(
@@ -133,6 +145,22 @@ def _card_policy(source: str, cfg: Config | None = None) -> dict:
     return base
 
 
+def _effective_min_first_session_turns(
+    source: str,
+    room: str | None,
+    *,
+    policy: dict,
+    default_min: int,
+    cfg: Config,
+) -> int:
+    """Resolve first-card minimum turns: source registration overrides settings policy."""
+    if room:
+        src_cfg = cfg.source_for(source, room)
+        if src_cfg is not None and src_cfg.min_first_session_turns is not None:
+            return src_cfg.min_first_session_turns
+    return policy.get("min_first_session_turns", default_min)
+
+
 def _minutes_since(ts: str | None) -> float:
     if not ts:
         return float("inf")
@@ -179,6 +207,7 @@ def check_card_gen_threshold(
     cfg: Config | None = None,
 ) -> tuple[bool, str]:
     """Check new-round and cooldown gates globally or for one adapter source."""
+    active_cfg = cfg or config.load()
     s = _card_policy(source, cfg) if source else _card_gen_settings(cfg)
     if source and not s.get("enabled", True):
         return False, f"source {source} disabled"
@@ -199,31 +228,35 @@ def check_card_gen_threshold(
         ("gen_cards", "gen_cards_update"),
         source=source,
     )
-    if not source:
-        new_since_success = conn.execute(
-            """
-            SELECT COUNT(*) AS n FROM (
-                SELECT DISTINCT session_id, round
-                FROM turns
-                WHERE is_context = 0 AND (? IS NULL OR created_at > ?)
-            )
-            """,
-            (last_success, last_success),
-        ).fetchone()["n"]
-    else:
-        turn_rows = conn.execute(
-            """
-            SELECT DISTINCT session_id, round
-            FROM turns WHERE is_context = 0
-              AND (? IS NULL OR created_at > ?)
-            """,
-            (last_success, last_success),
-        ).fetchall()
-        new_since_success = len({
-            (row["session_id"], row["round"])
-            for row in turn_rows
-            if source_for_session(conn, row["session_id"]) == source
-        })
+    new_rounds: set[tuple[str, int]] = set()
+    eligible_pairs = tree_cards.eligible_source_rooms(conn, cfg=active_cfg)
+    for branch in tree_cards.decompose_forest(conn, source_rooms=eligible_pairs).values():
+        if source and branch.source != source:
+            continue
+        policy = _card_policy(branch.source, cfg)
+        if not policy.get("enabled", True):
+            continue
+        for rnd in branch.rounds:
+            if rnd.is_owned and (last_success is None or rnd.created_at > last_success):
+                new_rounds.add((branch.session_id, rnd.round_no))
+
+    legacy_rows = conn.execute(
+        """
+        SELECT DISTINCT t.session_id, t.round
+        FROM turns t
+        WHERE t.is_context = 0
+          AND NOT EXISTS (
+            SELECT 1 FROM conversation_card_branches b WHERE b.session_id = t.session_id
+          )
+          AND (? IS NULL OR t.created_at > ?)
+        """,
+        (last_success, last_success),
+    ).fetchall()
+    for row in legacy_rows:
+        if source and source_for_session(conn, row["session_id"], cfg=active_cfg) != source:
+            continue
+        new_rounds.add((row["session_id"], row["round"]))
+    new_since_success = len(new_rounds)
 
     details = _sessions_needing_update_details(conn, cfg=cfg)
     if source:
@@ -246,10 +279,72 @@ def check_card_gen_threshold(
     return False, f"only {new_count} new rounds (need {min_rounds})"
 
 
-def _sessions_needing_update_details(
+def _tree_sessions_needing_update_details(
     conn: sqlite3.Connection, *, cfg: Config | None = None
 ) -> list[dict]:
-    """找出有未覆盖新 turns 的候选 session 及其未覆盖轮数与最后活跃时间。"""
+    """Find native ``conversation_nodes`` branches with uncovered owned rounds."""
+    active_cfg = cfg or config.load()
+    s = _card_gen_settings(cfg)
+    min_first_session_turns = s.get("min_first_session_turns", 3)
+    raw_exempt_sources = s.get("min_first_session_turns_exempt_sources", [])
+    if isinstance(raw_exempt_sources, str):
+        raw_exempt_sources = [raw_exempt_sources]
+    exempt_sources = {
+        source for source in raw_exempt_sources
+        if isinstance(source, str) and source
+    } if isinstance(raw_exempt_sources, list) else set()
+
+    results: list[dict] = []
+    eligible_pairs = tree_cards.eligible_source_rooms(conn, cfg=active_cfg)
+    for branch in tree_cards.decompose_forest(conn, source_rooms=eligible_pairs).values():
+        policy = _card_policy(branch.source, cfg)
+        if not policy.get("enabled", True):
+            continue
+        owned_rounds = [rnd for rnd in branch.rounds if rnd.is_owned]
+        if not owned_rounds:
+            continue
+        uncov = tree_cards.branch_uncovered_rounds(conn, branch)
+        if not uncov:
+            continue
+        card_count = conn.execute(
+            "SELECT COUNT(*) FROM cards WHERE session_id = ?",
+            (branch.session_id,),
+        ).fetchone()[0]
+        effective_min = _effective_min_first_session_turns(
+            branch.source,
+            branch.room,
+            policy=policy,
+            default_min=min_first_session_turns,
+            cfg=active_cfg,
+        )
+        if not (
+            card_count > 0
+            or len(owned_rounds) >= effective_min
+            or branch.source in exempt_sources
+        ):
+            continue
+        results.append({
+            "session_id": branch.session_id,
+            "room": branch.room,
+            "source": branch.source,
+            "last_activity": max(rnd.created_at for rnd in owned_rounds),
+            "last_occurred_at": max((rnd.occurred_at or rnd.created_at) for rnd in owned_rounds),
+            "uncovered_rounds": len(uncov),
+        })
+    results.sort(
+        key=lambda item: (item["last_occurred_at"], item["last_activity"], item["session_id"]),
+        reverse=True,
+    )
+    return results
+
+
+def _legacy_turns_sessions_needing_update_details(
+    conn: sqlite3.Connection,
+    *,
+    cfg: Config | None = None,
+    include_tree_branches: bool = False,
+) -> list[dict]:
+    """Find legacy ``turns``-backed sessions (or compare tree branches via ``turns``)."""
     active_cfg = cfg or config.load()
     s = _card_gen_settings(cfg)
     min_first_session_turns = s.get("min_first_session_turns", 3)
@@ -259,7 +354,12 @@ def _sessions_needing_update_details(
         for policy in policies.values()
         if isinstance(policy, dict) and policy.get("enabled", True)
     ] if isinstance(policies, dict) else []
-    query_min_first = min([min_first_session_turns, *policy_minima])
+    source_minima = [
+        src.min_first_session_turns
+        for src in active_cfg.source_configs
+        if src.cards and src.min_first_session_turns is not None
+    ]
+    query_min_first = min([min_first_session_turns, *policy_minima, *source_minima])
     raw_exempt_globs = s.get("min_first_session_turns_exempt_source_globs", [])
     if isinstance(raw_exempt_globs, str):
         raw_exempt_globs = [raw_exempt_globs]
@@ -288,13 +388,15 @@ def _sessions_needing_update_details(
 
     rows = conn.execute(f"""
         WITH turn_stats AS (
-            SELECT session_id,
-                   MAX(round) as max_round,
+            SELECT t.session_id,
+                   MAX(t.round) as max_round,
                    COUNT(*) as turn_count,
-                   COUNT(DISTINCT round) as round_count,
-                   MAX(created_at) as last_activity
-            FROM turns
-            GROUP BY session_id
+                   COUNT(DISTINCT t.round) as round_count,
+                   MAX(t.created_at) as last_activity,
+                   MAX(COALESCE(NULLIF(m.timestamp, ''), t.created_at)) as last_occurred_at
+            FROM turns t
+            JOIN messages m ON m.source_uuid = t.source_uuid
+            GROUP BY t.session_id
         ),
         card_stats AS (
             SELECT session_id,
@@ -314,6 +416,7 @@ def _sessions_needing_update_details(
             GROUP BY t.session_id
         )
         SELECT t.session_id, t.max_round, t.turn_count, t.last_activity,
+               t.last_occurred_at,
                c.last_card_end,
                COALESCE(c.card_room, pc.card_room) as card_room,
                COALESCE(c.card_count, 0) as card_count,
@@ -355,21 +458,30 @@ def _sessions_needing_update_details(
     """, (query_min_first, *exempt_globs)).fetchall()
     ranked_results: list[dict] = []
     for r in rows:
-        source = source_for_session(conn, r["session_id"])
+        source = source_for_session(conn, r["session_id"], cfg=active_cfg)
         policy = _card_policy(source, cfg)
         if not policy.get("enabled", True):
             continue
+        room = room_for_session(conn, r["session_id"], cfg=active_cfg) or (
+            r["card_room"] if r["card_room"] and active_cfg.room(r["card_room"]) is not None else None
+        )
+        src_cfg = active_cfg.source_for(source, room) if room else None
+        if src_cfg is not None and not src_cfg.cards:
+            continue
+        effective_min = _effective_min_first_session_turns(
+            source,
+            room,
+            policy=policy,
+            default_min=min_first_session_turns,
+            cfg=active_cfg,
+        )
         if (r["card_count"] == 0
-                and r["effective_round_count"] < policy.get(
-                    "min_first_session_turns", min_first_session_turns)
+                and r["effective_round_count"] < effective_min
                 and not any(conn.execute(
                     "SELECT 1 FROM turns WHERE session_id=? AND source_file GLOB ? LIMIT 1",
                     (r["session_id"], pattern),
                 ).fetchone() for pattern in exempt_globs)):
             continue
-        room = room_for_session(conn, r["session_id"], cfg=active_cfg) or (
-            r["card_room"] if r["card_room"] and active_cfg.room(r["card_room"]) is not None else None
-        )
         if not room:
             raise ValueError(
                 f"cannot resolve room for session {r['session_id']!r}; refusing default-room fallback"
@@ -391,63 +503,132 @@ def _sessions_needing_update_details(
             "room": room,
             "source": source,
             "last_activity": r["last_activity"] or "",
+            "last_occurred_at": r["last_occurred_at"] or "",
             "uncovered_rounds": int(uncovered_rounds or 0),
         })
 
-    tree_rows = conn.execute(
-        """
-        SELECT branch.session_id, branch.room, branch.source,
-               COUNT(DISTINCT CASE WHEN t.is_context = 0 THEN t.round END) AS owned_rounds,
-               (
-                 SELECT COUNT(*) FROM cards own_card
-                 WHERE own_card.session_id = branch.session_id
-               ) AS card_count,
-               MAX(t.created_at) AS last_activity,
-               SUM(CASE WHEN t.is_context = 0 AND NOT EXISTS (
-                 SELECT 1
-                 FROM card_nodes covered
-                 JOIN cards covering_card ON covering_card.card_id = covered.card_id
-                 WHERE covered.node_id = t.source_uuid
-                   AND covering_card.session_id = branch.session_id
-               ) THEN 1 ELSE 0 END)
-                 AS uncovered_nodes,
-               COUNT(DISTINCT CASE WHEN t.is_context = 0 AND NOT EXISTS (
-                 SELECT 1
-                 FROM card_nodes covered
-                 JOIN cards covering_card ON covering_card.card_id = covered.card_id
-                 WHERE covered.node_id = t.source_uuid
-                   AND covering_card.session_id = branch.session_id
-               ) THEN t.round END)
-                 AS uncovered_rounds
-        FROM conversation_card_branches branch
-        JOIN turns t ON t.session_id = branch.session_id
-        GROUP BY branch.session_id, branch.room, branch.source
-        HAVING uncovered_nodes > 0
-        """
-    ).fetchall()
-    for row in tree_rows:
-        policy = _card_policy(row["source"], cfg)
-        if not policy.get("enabled", True):
-            continue
-        if (
-            row["card_count"] > 0
-            or row["owned_rounds"] >= policy.get(
-                "min_first_session_turns", min_first_session_turns)
-            or row["source"] in exempt_sources
-        ):
-            ranked_results.append({
-                "session_id": row["session_id"],
-                "room": row["room"],
-                "source": row["source"],
-                "last_activity": row["last_activity"] or "",
-                "uncovered_rounds": int(row["uncovered_rounds"] or 0),
-            })
+    if include_tree_branches:
+        tree_rows = conn.execute(
+            """
+            SELECT branch.session_id, branch.room, branch.source,
+                   COUNT(DISTINCT CASE WHEN t.is_context = 0 THEN t.round END) AS owned_rounds,
+                   (
+                     SELECT COUNT(*) FROM cards own_card
+                     WHERE own_card.session_id = branch.session_id
+                   ) AS card_count,
+                   MAX(t.created_at) AS last_activity,
+                   MAX(COALESCE(NULLIF(m.timestamp, ''), t.created_at)) AS last_occurred_at,
+                   SUM(CASE WHEN t.is_context = 0
+                     AND t.round >= COALESCE((
+                       SELECT MAX(COALESCE(c.turn_end, c.turn_start, 0))
+                       FROM cards c
+                       WHERE c.session_id = branch.session_id
+                     ), 0)
+                     AND NOT EXISTS (
+                     SELECT 1
+                     FROM card_nodes covered
+                     JOIN cards covering_card ON covering_card.card_id = covered.card_id
+                     WHERE covered.node_id = t.source_uuid
+                       AND covering_card.session_id = branch.session_id
+                   ) THEN 1 ELSE 0 END)
+                     AS uncovered_nodes,
+                   COUNT(DISTINCT CASE WHEN t.is_context = 0
+                     AND t.round >= COALESCE((
+                       SELECT MAX(COALESCE(c.turn_end, c.turn_start, 0))
+                       FROM cards c
+                       WHERE c.session_id = branch.session_id
+                     ), 0)
+                     AND NOT EXISTS (
+                     SELECT 1
+                     FROM card_nodes covered
+                     JOIN cards covering_card ON covering_card.card_id = covered.card_id
+                     WHERE covered.node_id = t.source_uuid
+                       AND covering_card.session_id = branch.session_id
+                   ) THEN t.round END)
+                     AS uncovered_rounds
+            FROM conversation_card_branches branch
+            JOIN turns t ON t.session_id = branch.session_id
+            JOIN messages m ON m.source_uuid = t.source_uuid
+            GROUP BY branch.session_id, branch.room, branch.source
+            HAVING uncovered_nodes > 0
+            """
+        ).fetchall()
+        for row in tree_rows:
+            policy = _card_policy(row["source"], cfg)
+            if not policy.get("enabled", True):
+                continue
+            src_cfg = active_cfg.source_for(row["source"], row["room"])
+            if src_cfg is not None and not src_cfg.cards:
+                continue
+            effective_min = _effective_min_first_session_turns(
+                row["source"],
+                row["room"],
+                policy=policy,
+                default_min=min_first_session_turns,
+                cfg=active_cfg,
+            )
+            if (
+                row["card_count"] > 0
+                or row["owned_rounds"] >= effective_min
+                or row["source"] in exempt_sources
+            ):
+                ranked_results.append({
+                    "session_id": row["session_id"],
+                    "room": row["room"],
+                    "source": row["source"],
+                    "last_activity": row["last_activity"] or "",
+                    "last_occurred_at": row["last_occurred_at"] or "",
+                    "uncovered_rounds": int(row["uncovered_rounds"] or 0),
+                })
 
     ranked_results.sort(
-        key=lambda item: (item["last_activity"], item["session_id"]),
+        key=lambda item: (item["last_occurred_at"], item["last_activity"], item["session_id"]),
         reverse=True,
     )
     return ranked_results
+
+
+def _sessions_needing_update_details(
+    conn: sqlite3.Connection, *, cfg: Config | None = None
+) -> list[dict]:
+    """Find candidate sessions/branches with uncovered rounds, native tree first."""
+    tree_items = _tree_sessions_needing_update_details(conn, cfg=cfg)
+    by_session = {item["session_id"]: item for item in tree_items}
+    for item in _legacy_turns_sessions_needing_update_details(
+        conn, cfg=cfg, include_tree_branches=False
+    ):
+        by_session.setdefault(item["session_id"], item)
+    merged = list(by_session.values())
+    merged.sort(
+        key=lambda item: (item["last_occurred_at"], item["last_activity"], item["session_id"]),
+        reverse=True,
+    )
+    return merged
+
+
+def _compare_tree_and_legacy_pending(
+    conn: sqlite3.Connection, *, cfg: Config | None = None
+) -> dict[str, object]:
+    """Compare native ``conversation_nodes`` pending branches with legacy ``turns``."""
+    native = _sessions_needing_update_details(conn, cfg=cfg)
+    legacy = _legacy_turns_sessions_needing_update_details(
+        conn, cfg=cfg, include_tree_branches=True
+    )
+    native_keys = [
+        (d["session_id"], d["room"], d["source"], d["uncovered_rounds"])
+        for d in native
+    ]
+    legacy_keys = [
+        (d["session_id"], d["room"], d["source"], d["uncovered_rounds"])
+        for d in legacy
+    ]
+    return {
+        "native": native,
+        "legacy": legacy,
+        "only_native": sorted(set(native_keys) - set(legacy_keys)),
+        "only_legacy": sorted(set(legacy_keys) - set(native_keys)),
+        "parity": set(native_keys) == set(legacy_keys),
+    }
 
 
 def sessions_needing_update(
@@ -463,7 +644,7 @@ def sessions_needing_update(
 def auto_generate_cards(
     conn: sqlite3.Connection,
     run_id: str,
-    model: ModelRunner,
+    model: ModelRunner | Callable[[str | None, str], ModelRunner],
     *,
     cfg: Config | None = None,
 ) -> int:
@@ -472,7 +653,7 @@ def auto_generate_cards(
     s = _card_gen_settings(cfg)
     max_per_trigger = s.get("max_sessions_per_trigger", 3)
 
-    targets = sessions_needing_update(conn, cfg=active_cfg)
+    targets = _sessions_needing_update_details(conn, cfg=active_cfg)
     if not targets:
         return 0
 
@@ -484,9 +665,13 @@ def auto_generate_cards(
 
     count = 0
     failures: list[tuple[str, Exception]] = []
-    for session_id, room in targets:
+    for item in targets:
+        session_id = item["session_id"]
+        room = item["room"]
+        source = item.get("source")
         try:
-            update_session_cards(conn, run_id, session_id, model, room=room, cfg=active_cfg)
+            runner = model(source, room) if callable(model) else model
+            update_session_cards(conn, run_id, session_id, runner, room=room, cfg=active_cfg)
             count += 1
         except Exception as exc:
             conn.rollback()

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-# 白天 Card Gen watcher：轮询 SQLite turns 变更水位，来源无关地唤醒 --auto-cards。
-# ingest / adapter 只负责写 messages/turns；nightly 仍是独立的冷 session 补漏流程。
+# 白天 Card Gen watcher：轮询 SQLite nodes 变更水位，来源无关地唤醒 --auto-cards。
+# ingest / adapter 只负责写 conversation_nodes；nightly 仍是独立的冷 session 补漏流程。
 #
 # 用法：
 #   watch-cards.sh          # launchd KeepAlive 常驻
@@ -25,9 +25,11 @@ elif [[ $# -gt 0 ]]; then
   exit 2
 fi
 
+WATERMARK_NAME="${CARD_WATCH_WATERMARK:-nodes}"
+
 read_revision() {
   [[ -f "$DB" ]] || return 1
-  sqlite3 "$DB" "SELECT revision FROM change_watermarks WHERE name='turns';" 2>/dev/null
+  sqlite3 "$DB" "SELECT revision FROM change_watermarks WHERE name='$WATERMARK_NAME';" 2>/dev/null
 }
 
 read_setting() {
@@ -56,24 +58,30 @@ write_state() {
   mv "$tmp" "$STATE"
 }
 
-LAST_DEFERRED_REV=""
+LAST_DEFERRED_SIG=""
+
+_deferred_sig() {
+  local rev="$1" rc="$2" text="$3" norm
+  norm="$(printf '%s' "$text" | sed -E 's/too soon \([0-9]+min < [0-9]+min\)/too soon/g; s/held=[0-9]+s/held=*/g')"
+  printf '%s|%s|%s' "$rev" "$rc" "$norm"
+}
 
 poll_once() {
-  local revision previous enabled out rc
+  local revision previous enabled out rc sig
   revision="$(read_revision)" || {
-    echo "[card-watch] $(date '+%F %T') DB/turns 水位不可读（是否尚未迁移 schema v10？）: $DB" >&2
+    echo "[card-watch] $(date '+%F %T') DB/${WATERMARK_NAME} 水位不可读（是否尚未迁移 schema v18？）: $DB" >&2
     return 1
   }
   [[ "$revision" =~ ^[0-9]+$ ]] || {
-    echo "[card-watch] 非法 turns revision: ${revision:-<empty>}" >&2
+    echo "[card-watch] 非法 ${WATERMARK_NAME} revision: ${revision:-<empty>}" >&2
     return 1
   }
 
   previous="$(cat "$STATE" 2>/dev/null || true)"
   if [[ ! "$previous" =~ ^[0-9]+$ ]] || (( previous > revision )); then
     write_state "$revision"
-    LAST_DEFERRED_REV=""
-    echo "[card-watch] $(date '+%F %T') 建立 turns 水位基线: $revision"
+    LAST_DEFERRED_SIG=""
+    echo "[card-watch] $(date '+%F %T') 建立 ${WATERMARK_NAME} 水位基线: $revision"
     return 0
   fi
   (( revision == previous )) && return 0
@@ -81,38 +89,39 @@ poll_once() {
   enabled="$(read_setting auto_cards false)"
   if [[ "$enabled" != "1" ]]; then
     write_state "$revision"
-    LAST_DEFERRED_REV=""
-    echo "[card-watch] $(date '+%F %T') turns ${previous}->${revision}；auto_cards=false，跳过"
+    LAST_DEFERRED_SIG=""
+    echo "[card-watch] $(date '+%F %T') ${WATERMARK_NAME} ${previous}->${revision}；auto_cards=false，跳过"
     return 0
   fi
 
   out="$(with_lock python3 "$CLI" --db "$DB" --auto-cards 2>&1)"
   rc=$?
+  sig="$(_deferred_sig "$revision" "$rc" "$out")"
   if (( rc != 0 )); then
-    if [[ "$revision" != "$LAST_DEFERRED_REV" ]]; then
-      echo "[card-watch] $(date '+%F %T') turns ${previous}->${revision}；检查白天出卡阈值"
+    if grep -q 'updated ' <<<"$out" || [[ "$sig" != "$LAST_DEFERRED_SIG" ]]; then
+      echo "[card-watch] $(date '+%F %T') ${WATERMARK_NAME} ${previous}->${revision}；检查白天出卡阈值"
       printf '%s\n' "$out" | sed 's/^/  [auto] /'
       echo "[card-watch] 本次 auto-cards 失败；保持水位待冷却后重试" >&2
-      LAST_DEFERRED_REV="$revision"
+      LAST_DEFERRED_SIG="$sig"
     fi
     return 1
   fi
 
   if grep -q 'pending)' <<<"$out"; then
     # 有待出卡会话在 1 小时窗口内攒批等待：不推进 watermark，等冷却到期自动批处理；
-    # 同一 revision 只打一次日志避免刷屏。
-    if [[ "$revision" != "$LAST_DEFERRED_REV" ]]; then
-      echo "[card-watch] $(date '+%F %T') turns ${previous}->${revision}；检查白天出卡阈值"
+    # 同一等待状态只打一次日志避免刷屏，但实际有出卡更新时必须记日志。
+    if grep -q 'updated ' <<<"$out" || [[ "$sig" != "$LAST_DEFERRED_SIG" ]]; then
+      echo "[card-watch] $(date '+%F %T') ${WATERMARK_NAME} ${previous}->${revision}；检查白天出卡阈值"
       printf '%s\n' "$out" | sed 's/^/  [auto] /'
-      LAST_DEFERRED_REV="$revision"
+      LAST_DEFERRED_SIG="$sig"
     fi
     return 0
   fi
 
-  echo "[card-watch] $(date '+%F %T') turns ${previous}->${revision}；检查白天出卡阈值"
+  echo "[card-watch] $(date '+%F %T') ${WATERMARK_NAME} ${previous}->${revision}；检查白天出卡阈值"
   printf '%s\n' "$out" | sed 's/^/  [auto] /'
   write_state "$revision"
-  LAST_DEFERRED_REV=""
+  LAST_DEFERRED_SIG=""
   return 0
 }
 

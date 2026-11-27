@@ -45,9 +45,9 @@ else
 fi
 
 if command -v codex >/dev/null; then
-  ok "codex on PATH (the tested default for model_access.provider=cli)"
+  ok "codex on PATH (default when model_profiles.<name>.provider=\"cli\" omits cli_cmd)"
 else
-  note "codex not on PATH — fine with another CLI (model_access.cli_cmd) or provider=api; the night curator needs an agentic CLI either way"
+  note "codex not on PATH — fine with another CLI (model_profiles.<name>.cli_cmd) or provider=api; the night curator needs an agentic CLI either way"
 fi
 
 exit "$fail"

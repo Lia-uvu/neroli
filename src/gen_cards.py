@@ -9,24 +9,25 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import config
+import tree_cards
 from config import MEMORY, Config, agent_name, default_persona_path, fill_username, load_settings, user_name
 from db import (
     attach_card_nodes,
+    attach_card_nodes_direct,
     delete_card,
     get_session_cards,
     get_session_fork,
     insert_card,
-    is_tree_card_session,
     load_turns_from_round,
     record_model_call,
     source_for_session,
-    tree_session_has_uncovered_nodes,
 )
 from memory_types import Message
 from model import ModelRunner, model_attempts
@@ -34,7 +35,9 @@ from model import ModelRunner, model_attempts
 PROMPTS_DIR = MEMORY / "prompts"
 PROMPT_FILE = PROMPTS_DIR / "gen-cards-prompt.md"
 
-CARD_RE = re.compile(r"turns?\s*[:：]\s*R?([0-9]+)\s*[-–]?\s*R?([0-9]*)", re.I)
+CARD_RE = re.compile(
+    r"turns?\s*[:：]\s*(?:[*_]{1,2})?\s*R?([0-9]+)\s*[-–]?\s*R?([0-9]*)", re.I
+)
 ModelCallObserver = Callable[
     [str, str, list[dict], Exception | None, list[dict[str, object]]], None
 ]
@@ -48,6 +51,7 @@ class _TailRewritePlan:
     context_start_round: int
     owned_tail_card_id: str | None
     owned_prefix_count: int
+    next_card_seq: int
 
 
 def _settings_card_gen() -> dict:
@@ -104,8 +108,94 @@ def _ordered_rounds(messages: list[Message]) -> list[int]:
     return seen
 
 
-def parse_cards(text: str) -> list[dict]:
-    idxs = [m.start() for m in re.finditer(r"(?mi)^\s*turns?\s*[:：]\s*R?[0-9]+", text)]
+_MD_PREFIX = r"[ \t]*(?:[-*•][ \t]+|[*_]{1,2})*"
+_KEY_SEP = r"[ \t]*(?:[*_]{1,2})?[ \t]*[:：][ \t]*(?:[*_]{1,2})?[ \t]*"
+_TURNS_RANGE_RE = re.compile(r"R?([0-9]+)\s*[-–]?\s*R?([0-9]*)", re.I)
+
+
+def _parse_turns_value(val: object) -> list[int | None]:
+    if isinstance(val, (list, tuple)) and val:
+        lo = int(val[0]) if val[0] is not None else None
+        hi = int(val[1]) if len(val) > 1 and val[1] is not None else lo
+        return [lo, hi]
+    if isinstance(val, int) and not isinstance(val, bool):
+        return [val, val]
+    if isinstance(val, str):
+        m = _TURNS_RANGE_RE.search(val)
+        if m:
+            lo = int(m.group(1))
+            hi = int(m.group(2)) if m.group(2) else lo
+            return [lo, hi]
+    return [None, None]
+
+
+def _parse_tags_value(val: object) -> list[str]:
+    if isinstance(val, list):
+        return [str(t).strip() for t in val if str(t).strip()]
+    if isinstance(val, str):
+        return [t for t in re.split(r"[/、,，\s]+", val.strip()) if t]
+    return []
+
+
+def _extract_json_payload(text: str) -> object | None:
+    stripped = text.strip()
+    if not stripped:
+        return None
+    candidates = [stripped]
+    fenced = re.search(r"```(?:json)?\s*\n(.*?)\n```", stripped, re.S | re.I)
+    if fenced:
+        candidates.insert(0, fenced.group(1).strip())
+    decoder = json.JSONDecoder()
+    for cand in candidates:
+        try:
+            return json.loads(cand)
+        except json.JSONDecodeError:
+            pass
+        for idx, ch in enumerate(cand):
+            if ch in "[{":
+                try:
+                    obj, _ = decoder.raw_decode(cand, idx)
+                    return obj
+                except json.JSONDecodeError:
+                    continue
+    return None
+
+
+def _parse_cards_json(text: str) -> list[dict]:
+    payload = _extract_json_payload(text)
+    if payload is None:
+        return []
+    if isinstance(payload, dict):
+        if isinstance(payload.get("cards"), list):
+            items = payload["cards"]
+        else:
+            items = [payload]
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        return []
+
+    card_keys = {"turns", "headline", "share", "private", "tags"}
+    cards: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict) or not (card_keys & item.keys()):
+            continue
+        cards.append({
+            "turns": _parse_turns_value(item.get("turns")),
+            "headline": str(item.get("headline") or "").strip(),
+            "share": str(item.get("share") or "").strip(),
+            "private": str(item.get("private") or "").strip(),
+            "tags": _parse_tags_value(item.get("tags")),
+            "raw": json.dumps(item, ensure_ascii=False),
+        })
+    return cards
+
+
+def _parse_cards_text(text: str) -> list[dict]:
+    idxs = [
+        m.start()
+        for m in re.finditer(rf"(?mi)^{_MD_PREFIX}turns?{_KEY_SEP}R?[0-9]+", text)
+    ]
     if not idxs:
         return []
     idxs.append(len(text))
@@ -118,7 +208,7 @@ def parse_cards(text: str) -> list[dict]:
 
         def field(name, blk=block):
             mm = re.search(
-                rf"(?mi)^[ \t]*{name}[ \t]*[:：][ \t]*(.*?)(?=\n[ \t]*(?:headline|share|private|tags|turns?)[ \t]*[:：]|\Z)",
+                rf"(?mi)^{_MD_PREFIX}{name}{_KEY_SEP}(.*?)(?=\n{_MD_PREFIX}(?:headline|share|private|tags|turns?){_KEY_SEP}|\Z)",
                 blk, re.S,
             )
             return mm.group(1).strip() if mm else ""
@@ -128,10 +218,15 @@ def parse_cards(text: str) -> list[dict]:
             "headline": field("headline"),
             "share": field("share"),
             "private": field("private"),
-            "tags": [t for t in re.split(r"[/、,，\s]+", field("tags")) if t],
+            "tags": _parse_tags_value(field("tags")),
             "raw": block,
         })
     return cards
+
+
+def parse_cards(text: str) -> list[dict]:
+    """Parse card blocks from strict JSON (preferred) or Markdown/text fallback."""
+    return _parse_cards_json(text) or _parse_cards_text(text)
 
 
 def _card_memory_text(card: dict) -> str:
@@ -277,33 +372,50 @@ def _rewrite_session_tail(
     if not room or not room.strip():
         raise ValueError(f"room is required for session {session_id!r}")
     own_cards = get_session_cards(conn, session_id)
-    effective_cards = _effective_existing_cards(conn, session_id, own_cards)
-    all_messages = load_turns_from_round(conn, session_id, 1)
-    if not all_messages:
-        return []
-
-    max_round = max(m.round for m in all_messages)
-    last_effective_card = effective_cards[-1] if effective_cards else None
-    covered_round = _covered_round_for(session_id, last_effective_card)
-    if allow_noop:
-        if is_tree_card_session(conn, session_id):
-            if not tree_session_has_uncovered_nodes(conn, session_id):
-                return []
-        elif covered_round and covered_round >= max_round:
+    branch, branches_by_id = tree_cards.resolve_tree_branch(conn, session_id)
+    if branch is not None:
+        if not branch.rounds:
+            return []
+        if allow_noop and not tree_cards.branch_uncovered_rounds(conn, branch):
+            return []
+        effective_cards = tree_cards.effective_tree_cards(
+            conn, branch, own_cards, branches_by_id
+        )
+        initial_context_round = branch.owned_round_start or 1
+        plan = _plan_tail_rewrite(
+            session_id, effective_cards, initial_context_round=initial_context_round
+        )
+        frozen_dicts = _rows_to_card_dicts(conn, plan.context_cards)
+        prior_summary = _cards_to_summary(frozen_dicts) if frozen_dicts else ""
+        messages = tree_cards.branch_messages_from_round(branch, plan.context_start_round)
+        if not messages:
+            return []
+        card_source = branch.source
+    else:
+        effective_cards = _effective_existing_cards(conn, session_id, own_cards)
+        all_messages = load_turns_from_round(conn, session_id, 1)
+        if not all_messages:
             return []
 
-    fork = get_session_fork(conn, session_id)
-    initial_context_round = fork["delta_start_round"] if fork else 1
-    plan = _plan_tail_rewrite(
-        session_id, effective_cards, initial_context_round=initial_context_round
-    )
+        max_round = max(m.round for m in all_messages)
+        last_effective_card = effective_cards[-1] if effective_cards else None
+        covered_round = _covered_round_for(session_id, last_effective_card)
+        if allow_noop and covered_round and covered_round >= max_round:
+            return []
 
-    frozen_dicts = _rows_to_card_dicts(conn, plan.context_cards)
-    prior_summary = _cards_to_summary(frozen_dicts) if frozen_dicts else ""
+        fork = get_session_fork(conn, session_id)
+        initial_context_round = fork["delta_start_round"] if fork else 1
+        plan = _plan_tail_rewrite(
+            session_id, effective_cards, initial_context_round=initial_context_round
+        )
 
-    messages = load_turns_from_round(conn, session_id, plan.context_start_round)
-    if not messages:
-        return []
+        frozen_dicts = _rows_to_card_dicts(conn, plan.context_cards)
+        prior_summary = _cards_to_summary(frozen_dicts) if frozen_dicts else ""
+
+        messages = load_turns_from_round(conn, session_id, plan.context_start_round)
+        if not messages:
+            return []
+        card_source = source_for_session(conn, session_id, cfg=cfg)
 
     window_no = 0
 
@@ -350,18 +462,21 @@ def _rewrite_session_tail(
     for i, c in enumerate(new_cards):
         c["session_id"] = session_id
         c["timestamp"] = _timestamp_for_card(messages, c)
-        c["card_id"] = f"{session_id[:8]}#{plan.owned_prefix_count + i + 1}"
+        c["card_id"] = f"{session_id[:8]}#{plan.next_card_seq + i}"
         c["room"] = room
         c["model"] = model.name
-        c["source"] = source_for_session(conn, session_id)
+        c["source"] = card_source
         insert_card(conn, c, label="pipeline", source_file="")
-        attach_card_nodes(
-            conn,
-            c["card_id"],
-            session_id,
-            c.get("turns", [None, None])[0],
-            c.get("turns", [None, None])[1],
-        )
+        lo, hi = c.get("turns", [None, None])[0], c.get("turns", [None, None])[1]
+        if branch is not None:
+            if lo is not None:
+                attach_card_nodes_direct(
+                    conn,
+                    c["card_id"],
+                    tree_cards.branch_node_ids_for_range(branch, lo, hi),
+                )
+        else:
+            attach_card_nodes(conn, c["card_id"], session_id, lo, hi)
 
     rewrote_own_card = plan.owned_tail_card_id is not None
     step = "gen_cards_update" if rewrote_own_card else "gen_cards"
@@ -372,6 +487,13 @@ def _rewrite_session_tail(
     )
     conn.commit()
     return new_cards
+
+
+def _card_seq_num(card_id: str) -> int:
+    if "#" not in card_id:
+        return 0
+    suffix = card_id.rsplit("#", 1)[1]
+    return int(suffix) if suffix.isdigit() else 0
 
 
 def _plan_tail_rewrite(
@@ -394,14 +516,21 @@ def _plan_tail_rewrite(
         if effective_tail is not None and effective_tail["session_id"] == session_id
         else None
     )
-    owned_prefix_count = sum(
-        1 for row in context_cards if row["session_id"] == session_id
+    owned_prefix_cards = [
+        row for row in context_cards if row["session_id"] == session_id
+    ]
+    owned_prefix_count = len(owned_prefix_cards)
+    max_prefix_seq = max(
+        (_card_seq_num(row["card_id"]) for row in owned_prefix_cards),
+        default=0,
     )
+    next_card_seq = max(owned_prefix_count, max_prefix_seq) + 1
     return _TailRewritePlan(
         context_cards=context_cards,
         context_start_round=context_start_round,
         owned_tail_card_id=owned_tail_card_id,
         owned_prefix_count=owned_prefix_count,
+        next_card_seq=next_card_seq,
     )
 
 

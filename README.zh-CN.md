@@ -2,94 +2,46 @@
 
 [English](README.md) | 中文
 
-**面向 AI Agent 的本地优先长期记忆引擎**
+**本地运行的 AI 长期记忆系统**
 
-Neroli 将多个来源的对话转换成持久、带时间锚点的事件卡，让 AI Agent 无需在每次会话中重新载入全部聊天记录，也能延续跨会话上下文。这是一个已经实际运行的系统工程项目，重点处理可靠的记忆管线、多分辨率检索、明确的隐私边界，以及可替换的模块结构。
+Neroli 把不同来源的对话整理成事件卡存进本地 SQLite，再在上面挂可重建的索引、近期摘要和只读检索工具。出发点很直接：没必要让模型真的忘掉什么事，关键是在需要的时候把合适清晰度的记忆递给它。
 
-## 系统结构
+## 整体分层
 
 ```text
-source adapters
-  -> 不可变对话树 + observations
-  -> messages / 有序 turns
-  -> 事件卡（headline、叙事、时间、来源、可见性）
-       |-> FTS + 时间线检索
-       |-> 规范实体
-       |-> 带权 Card 图
-       |-> 自适应递归 Leiden 层次
-       |-> 近期与长期上下文投影
-  -> viewer-bound CLI / 只读 MCP consumer
+外部对话来源 (adapters)
+  -> 对话树 (conversation_nodes + observations)   # 稳定存储层
+       -> 事件卡 (cards + card_nodes)             # 稳定存储层
+            |-> 索引与打分 (FTS / 实体 / Leiden 聚类树 / salience)
+            |-> 消费与产出 (last-24 / 可选 midlayer / recall CLI & MCP)
 ```
 
-事件卡是持久记忆层。FTS 表、实体映射、图社区和生成的上下文文件都是可重建的派生视图。存储与索引分离，因此索引实验即使失败、漂移或被整体替换，也不会破坏叙事记忆本身。
+- **底层稳定，上层可换**：原始对话树和事件卡长期稳定；聚类、显著度打分、摘要和检索都在上层，随时可以重算或替换算法。
+- **模块解耦**：各业务模块不互相 `import`，只通过同一个 SQLite schema 交互；可见性过滤统一收口在 `src/policy.py`。
+- **面向个人本地多 AI 场景**：同一个人的几个 AI（不同 `room`）共用一套记忆库，按 `share` / `private` 区分共享与私有内容。
 
-canonical store 是一个 SQLite 数据库。模块之间通过持久化 schema 交换数据而不是互相 import；只有顶层编排层负责组合它们。
+## 文档导航
 
-## 几个关键设计判断
+当前系统（平时干活只看这里）：
 
-### 让事件卡沿对话话题切分
+- [系统设计](ARCHITECTURE.md) — 整体架构、数据流与工程取舍
+- [SQLite Schema](schema.md) — 表分层地图（精确字段以 `config/schema.sql` 为准）
+- [外部接入契约](docs/conversation-tree-contract.md) — `neroli-conversation-tree-v1` 与 History 渲染契约
+- [运维手册](skills/ops/SKILL.md) — 各模块常用命令、运行环境与事故记录
 
-长对话经常在话题之间跳转，按固定轮数切块很容易把一段讨论拦腰截断。Neroli 会冻结已经稳定的事件卡，但在后续 turns 到来时重喂尾部的重叠原文，改写最新一张卡。这样卡片边界就能随着话题的展开或切换而调整，尽量让每张卡覆盖一段完整、连贯的话题，而不是机械地服从窗口长度。
+未来计划（尚未实现）：
 
-### 接收不同来源，也允许自行扩展 adapter
+- [Roadmap](docs/roadmap.md) — Phase 2 过渡表清理与后续事件树压缩蓝图
 
-Neroli 可以直接摄入已经支持来源的原始 JSON/JSONL 文件，不要求先把历史整理成统一格式。要接入新的聊天平台或 agent runtime，可以实现自己的 source adapter，将原始记录翻译成 Neroli 的公开 conversation-tree contract（`neroli-conversation-tree-v1`）；后续出卡、索引、检索和上下文生成不需要跟着改写。
+过往思路与实验记录（仅作回溯，不是当前规格）：
 
-### 图的深度由局部结构决定
+- [设计历史与实验记录](DESIGN-HISTORY/README.md) — v1、v2 演变及实测/审计记录
 
-每张事件卡是一个图节点。边同时使用 mean-centered embedding 近邻和稀有实体共现。Leiden 在每个社区内部递归运行，只有当局部 modularity 超过 degree-preserving null model 的基线时才接受继续分裂。连贯区域可以保持宽泛，混杂区域则自然长出更深层级。
+## 安装与测试
 
-### 唯一策略层与只读工作台封装
+安装通过 coding agent 引导完成：把 [`skills/install/SKILL.md`](skills/install/SKILL.md) 交给 agent，它会完成环境检查、私有配置填写和分阶段验收。所有产生模型开销的开关默认关闭，需显式开启。
 
-每张卡属于明确配置的房间，并区分 `share` 与 `private` 文本。所有房间与共享可见性规则收口在唯一策略层（`src/policy.py`），统一覆盖关键词/语义检索、原文历史、对话轨迹、近期上下文、树快照、只读 MCP 工具，以及直接只读连接主库的 3 行工作台 `./recall` 封装。
-
-## 工程亮点
-
-- **持久的多来源记忆。** Source adapter 将不同 runtime 的日志归一成不可变对话树和有序 turns；滚动生成管线进一步将它们转化为带时间、来源、标签和 viewer 级 shared/private 内容的叙事事件卡，并通过 `card_nodes` 连回原文节点池，按自然事件线组织完整脉络。
-- **双轴检索。** 全文搜索与时间上下文组成一条轴；由 embedding、实体共现和递归 Leiden 社区发现生成的层次事件图组成另一条轴。Agent 可以按关键词、语义或时间横向寻找，也可以从顶层社区与树轨迹一路下钻到原始节点。
-- **容错的 LLM 管线。** 模型输出先暂存并通过结构校验，再原子替换既有记忆；每次物理调用都单独留审计记录。格式错误或空响应不会覆盖上一份有效结果。
-- **解耦、可验证的架构。** 七个模块通过带版本的 SQLite contract 交换数据，后台处理与来源解耦；可见性过滤集中在 `src/policy.py`，MCP 只做无业务 SQL 的薄只读壳，并由完整的自动化单元与契约测试覆盖关键行为。
-
-## 模块与测试
-
-系统拆成七个边界明确的模块：
-
-- **Ingest**：接收不同来源，保存原始消息、turns 和 conversation tree；
-- **History**：从 conversation tree 还原和浏览原始对话；
-- **Card Gen**：从新增 turns 生成叙事事件卡；
-- **Index**：解析实体、建图并生成递归 Leiden 事件层次；
-- **Context**：生成可直接注入 agent 的近期上下文；
-- **Midlayer**：在事件层次上维护较长期的 digest 与 constants；
-- **Search**：在上述数据层上提供关键词、时间、事件线和原文下钻。
-
-每个模块都有对应的自动化测试，模块之间的公开 contract 另有跨模块测试保护。
-
-## 设计历史
-
-Neroli 并非一开始就采用现在的图架构。早期版本依次探索过 embedding 绝对阈值、质心归属、重叠信号，以及多种短期/长期上下文方案，最终才把叙事存储和检索索引彻底分开。
-
-公开设计史由两份私人工作文档翻译并去敏而来。它们保留实验、被否决的替代方案和决策演进，但移除了个人对话素材：
-
-- [设计历史入口](DESIGN-HISTORY/README.md)
-- [v1：事件式记忆与向量空间聚类](DESIGN-HISTORY/design-v1.html)
-- [v2：Leiden 图索引与中期层](DESIGN-HISTORY/design-leiden-v2.html)
-
-它们解释系统如何走到今天，不是当前行为的规范。当前事实仍以架构、schema、代码和测试为准。
-
-## 仓库导览
-
-- [技术总览](TECHNICAL-OVERVIEW.md) — 当前已经实现的设计和算法
-- [架构](ARCHITECTURE.md) — 模块归属、数据流与边界
-- [SQLite schema](schema.md) — 持久化结构和 migrations
-- [Source adapter boundary](docs/source-adapter-boundary.md) — 来源事实与 Neroli policy 的分界
-- [Conversation-tree contract](docs/conversation-tree-adapter-contract.md) — canonical node、parent 与 observation 模型
-- [运维入口](skills/ops/SKILL.md) — 按所属模块组织的 runbook
-
-## 运行
-
-安装采用 agent-assisted workflow，而不是固定安装向导。将 [`skills/install/SKILL.md`](skills/install/SKILL.md) 交给 coding agent；它会执行 preflight、询问部署所需的隐私与模型选择、填写私有配置，并逐阶段验证 checkpoint。所有产生模型费用的任务默认关闭，必须显式启用。
-
-运行完整测试：
+运行测试：
 
 ```sh
 python3 -m unittest discover -s tests -v

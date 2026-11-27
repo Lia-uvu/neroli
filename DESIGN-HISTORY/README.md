@@ -1,22 +1,9 @@
-# NEROLI DESIGN HISTORY
+# Neroli Design History & Experiments
 
-These pages are translated, privacy-edited editions of Neroli's original design
-documents. The private originals contain real conversational material and are
-intentionally not published. The public editions retain the original presentation of
-the architectural reasoning, experiments, measurements, rejected alternatives, and
-decision sequence while removing or replacing personal examples.
+This folder archives past design iterations, rejected alternatives, and empirical notes. They explain how parts of Neroli evolved, **not** the current specification.
 
-The documents are historical context, not specifications for the current system:
+1. [v1: Event memory and vector-space clustering](design-v1.html) — original Card model, rolling freeze/refeed generation, and early vector-clustering experiments.
+2. [v2: Leiden graph index and Midlayer](design-leiden-v2.html) — move from vector thresholds to a rebuildable graph index, entity resolution, recursive Leiden, and the first Midlayer design.
+3. [Experiments and corpus audits](experiments-and-audits.md) — 2026-11-26 salience/LOO causal gain experiments and the Claude Code structural corpus audit behind `neroli-conversation-tree-v1`.
 
-1. [v1: Event memory and vector-space clustering](design-v1.html) preserves the
-   original Card model, rolling freeze/refeed generation, temporal projections,
-   viewer-specific memory, experiments, and rejected clustering paths.
-2. [v2: Leiden graph index and Midlayer](design-leiden-v2.html) preserves the shift
-   from vector thresholds to a rebuildable graph index, including entity resolution,
-   recursive community detection, operational results, and the first Midlayer design.
-
-The sequence matters. Rejected approaches remain here because their failure modes
-explain several otherwise non-obvious properties of the current architecture.
-
-For implemented behavior, use the [technical overview](../TECHNICAL-OVERVIEW.md),
-[architecture](../ARCHITECTURE.md), [schema](../schema.md), code, and tests.
+For the current system, read [ARCHITECTURE.md](../ARCHITECTURE.md), [schema.md](../schema.md), [docs/conversation-tree-contract.md](../docs/conversation-tree-contract.md), code, and tests.

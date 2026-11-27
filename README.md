@@ -2,94 +2,46 @@
 
 English | [中文](README.zh-CN.md)
 
-**A local-first long-term memory engine for AI agents**
+**A local-first long-term memory system for AI agents**
 
-Neroli turns conversations from multiple sources into durable, time-anchored event Cards, allowing AI agents to carry context across sessions without reloading entire chat histories. It is a working systems project focused on reliable memory pipelines, multi-resolution retrieval, explicit privacy boundaries, and replaceable components.
+Neroli turns conversations from multiple sources into durable event Cards in a local SQLite database, then builds rebuildable indexes, short-term summaries, and read-only recall tools on top. The goal is simple: keep everything instead of forcing models to forget, and surface the right level of detail when it is needed.
 
-## System shape
+## How it is layered
 
 ```text
 source adapters
-  -> immutable conversation tree + observations
-  -> messages / ordered turns
-  -> event Cards (headline, narrative, time, provenance, visibility)
-       |-> FTS + timeline retrieval
-       |-> canonical entities
-       |-> weighted Card graph
-       |-> adaptive recursive Leiden hierarchy
-       |-> recent and long-horizon context projections
-  -> viewer-bound CLI / read-only MCP consumers
+  -> conversation tree (conversation_nodes + observations)   # durable store
+       -> event Cards (cards + card_nodes)                   # durable store
+            |-> derived index (FTS / entities / Leiden tree / salience)
+            |-> consumption (last-24 / optional midlayer / recall CLI & MCP)
 ```
 
-Event Cards are the durable memory layer. FTS tables, entity mappings, graph communities, and generated context files are rebuildable derived views. Storage and indexing are separate, so an indexing experiment can fail, drift, or be replaced without damaging the narrative memory itself.
+- **Stable storage, replaceable algorithms.** Raw conversation trees and event Cards are durable; indexing, salience scoring, summaries, and retrieval sit on top and can be rebuilt or swapped without touching stored memory.
+- **Module isolation.** Modules communicate only through the SQLite schema rather than importing each other, with visibility rules centralized in `src/policy.py`.
+- **Single-user, multi-AI friendly.** Designed for personal local setups where multiple AI rooms share one archive with simple `share` / `private` boundaries.
 
-The canonical store is one SQLite database. Modules exchange data through the persisted schema rather than importing one another; only the top-level orchestration layer composes them.
+## Documentation
 
-## Selected design decisions
+Current system (read these when working on the codebase):
 
-### Let Card boundaries follow conversation topics
+- [Architecture](ARCHITECTURE.md) — system design, layering, and engineering trade-offs (Chinese)
+- [SQLite schema](schema.md) — table map and invariants (`config/schema.sql` is canonical)
+- [Conversation-tree contract](docs/conversation-tree-contract.md) — external source adapter & History contract
+- [Operations](skills/ops/SKILL.md) — module runbooks, launchd/locks, and incident log
 
-Long conversations often shift between topics, and a fixed turn window can cut a discussion in half. Neroli freezes settled Cards but re-feeds overlapping turns at the tail and rewrites the newest Card as more conversation arrives. This lets Card boundaries move with a topic as it develops or the conversation changes direction, so each Card can capture a coherent topic arc instead of an arbitrary slice of turns.
+Planned work (not yet implemented):
 
-### Accept multiple sources and support custom adapters
+- [Roadmap](docs/roadmap.md) — Phase 2 legacy table cleanup and future tree compaction
 
-Neroli can ingest raw JSON/JSONL files from supported sources without requiring users to reshape their history first. To connect another chat platform or agent runtime, developers can implement a source adapter that translates native records into Neroli's public conversation-tree contract (`neroli-conversation-tree-v1`); Card generation, indexing, retrieval, and context generation remain unchanged.
+Archived context (past iterations and empirical notes, not current specs):
 
-### Let local structure determine graph depth
+- [Design history](DESIGN-HISTORY/README.md) — v1, v2, and experiment/audit records
 
-Each event Card becomes a graph node. Edges combine mean-centered embedding neighbors with rare-entity co-occurrence. Leiden recurses inside each community only when local modularity exceeds a degree-preserving null-model baseline. Coherent regions can remain broad while heterogeneous regions naturally grow deeper levels.
+## Running and testing
 
-### Single policy layer and read-only workbench wrappers
+Installation is agent-assisted rather than a fixed wizard. Hand [`skills/install/SKILL.md`](skills/install/SKILL.md) to a coding agent; it checks prerequisites, sets up private config, and verifies each checkpoint. Tasks that incur model cost start disabled until explicitly enabled.
 
-Each Card belongs to an explicitly configured room and separates shared from private text. All room and share rules live in one policy layer (`src/policy.py`), applied consistently across keyword/semantic retrieval, conversation history, trajectory traversal, recent context, tree snapshots, read-only MCP tools, and the 3-line read-only workbench `./recall` wrapper against the canonical database.
-
-## Engineering highlights
-
-- **Durable multi-source memory.** Source adapters normalize logs from different runtimes into immutable conversation trees and ordered turns. A rolling generation pipeline turns them into narrative event Cards with time, provenance, tags, and viewer-scoped shared/private content. Cards are then linked via `card_nodes` and organized into natural event lines, so recall can expand one topic into its complete development over time.
-- **Dual-axis retrieval.** Full-text search and chronological context form one axis; a hierarchical event graph built from embeddings, entity co-occurrence, and recursive Leiden community detection forms the other. An agent can search horizontally by keyword, semantics, or time, or drill from a top-level community and conversation trajectory down to raw nodes.
-- **Fault-tolerant LLM pipelines.** Model output is staged and structurally validated before atomically replacing existing memory. Every physical attempt is audited independently, and malformed or empty responses preserve the last valid result.
-- **Decoupled, testable architecture.** Seven modules exchange data through a versioned SQLite contract. Background processing is source-independent, visibility filtering is centralized in `src/policy.py`, MCP exposes only thin read-only operations, and automated unit and contract tests protect key behavior.
-
-## Modules and tests
-
-The data pipeline is split into seven explicit modules:
-
-- **Ingest** receives multiple sources and stores raw messages, ordered turns, and the conversation tree.
-- **History** renders and browses original conversations from the conversation tree.
-- **Card Gen** turns newly ingested turns into narrative event Cards.
-- **Index** resolves entities, builds the graph, and produces the recursive Leiden event hierarchy.
-- **Context** generates recent context that can be injected directly into an agent session.
-- **Midlayer** maintains longer-horizon digests and constants over the event hierarchy.
-- **Search** provides keyword, time, event-line, and source-text drill-down over those data layers.
-
-Every module has its own automated test coverage, with additional cross-module tests protecting public contracts.
-
-## Design history
-
-Neroli did not begin with its current graph architecture. Early versions explored absolute embedding thresholds, centroid assignment, overlap signals, and several approaches to short- and long-horizon context before narrative storage and retrieval indexing were separated.
-
-The public design history consists of translated, privacy-edited editions of two private working documents. They preserve the experiments, rejected alternatives, and decision sequence while removing personal conversation material:
-
-- [Design history index](DESIGN-HISTORY/README.md)
-- [v1: Event memory and vector-space clustering](DESIGN-HISTORY/design-v1.html)
-- [v2: Leiden graph index and Midlayer](DESIGN-HISTORY/design-leiden-v2.html)
-
-They explain how the system arrived here; they are not specifications for current behavior. Current facts are defined by the architecture, schema, code, and tests.
-
-## Repository guide
-
-- [Technical overview](TECHNICAL-OVERVIEW.md) — implemented design and algorithms
-- [Architecture](ARCHITECTURE.md) — module ownership, data flow, and boundaries
-- [SQLite schema](schema.md) — persisted structure and migrations
-- [Source adapter boundary](docs/source-adapter-boundary.md) — source facts versus Neroli policy
-- [Conversation-tree contract](docs/conversation-tree-adapter-contract.md) — canonical nodes, parents, and observations
-- [Operations index](skills/ops/SKILL.md) — module-owned runbooks
-
-## Running it
-
-Installation uses an agent-assisted workflow rather than a fixed setup wizard. Give [`skills/install/SKILL.md`](skills/install/SKILL.md) to a coding agent; it performs preflight checks, asks for the deployment's privacy and model choices, fills private configuration, and verifies each checkpoint. Tasks that incur model cost ship disabled and must be enabled explicitly.
-
-Run the full test suite with:
+Run the test suite:
 
 ```sh
 python3 -m unittest discover -s tests -v

@@ -239,8 +239,13 @@ class UnifiedPoolContractTest(unittest.TestCase):
             re.compile(r"""\[['"]source['"]\]\s*[!=]="""),
         ]
         violations: list[str] = []
-        for rel_path in ("src/retrieval.py", "src/mcp_server.py", "src/workbench.py"):
-            path = ROOT / rel_path
+        scan_paths = [
+            *sorted((ROOT / "src" / "retrieval").glob("*.py")),
+            ROOT / "src" / "mcp_server.py",
+            ROOT / "src" / "workbench.py",
+        ]
+        for path in scan_paths:
+            rel_path = path.relative_to(ROOT)
             for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 stripped = line.strip()
                 if stripped.startswith("#"):

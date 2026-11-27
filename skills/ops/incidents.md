@@ -106,7 +106,7 @@ nightly curator 全部静默失败。极易误判为"一切正常"。
 **根因**：codex 二进制丢失/路径变化。ChatGPT.app 更新**会改内置路径**。
 查找顺序见 `src/model.py:_codex_bin`。
 
-**修复**：重新让 codex 上 PATH，或在 `settings.model_access.cli_cmd` 填替代 CLI。
+**修复**：重新让 codex 上 PATH，或在 `settings.model_profiles.<name>.cli_cmd` 填替代 CLI。
 详见 [common.md](common.md) "运行时依赖"。
 
 ## 2026-07-15 系统时区漂移导致排程误判

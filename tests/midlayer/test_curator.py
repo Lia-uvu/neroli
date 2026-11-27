@@ -1,6 +1,6 @@
-"""夜间 curator 阶段3 的落盘逻辑回归（不调模型）。
+"""夜间 curator 阶段3 的落盘与 prompt 注入回归（不调模型）。
 
-守：输出解析、constants 增量指令落表、digest/constants.md 渲染。
+守：输出解析、digest 落库/落盘、{tree-view} 与 persona 注入、无新卡跳过。
 用假的 model_factory 跑通 run_curation 的解析→落盘链路，Config 打到临时目录，
 绝不写真实 agent room，也绝不碰 data/fragments.db。
 """
@@ -21,11 +21,7 @@ FENCED = """好的，我看完了。
 
 ```json
 {
-  "digest": "要点一\\n要点二",
-  "constants": [
-    {"op": "add", "content": "Amy prefers ISO dates.", "shared": true, "source_card_id": "ab#1"},
-    {"op": "add", "content": "Claude keeps deployment notes private.", "shared": false}
-  ]
+  "digest": "要点一\\n要点二"
 }
 ```
 """
@@ -44,12 +40,14 @@ def _test_cfg(rooms_root: Path, settings_data: dict | None = None) -> config.Con
     for name in ("room", "other-room"):
         p = personas / f"{name}.md"
         p.write_text("I am Claude, Amy's long-term coding collaborator.\n", encoding="utf-8")
-        specs.append({
-            "name": name,
-            "dir": str(rooms_root / name),
-            "persona": str(p),
-            "outputs": {"midlayer": True},
-        })
+        specs.append(
+            {
+                "name": name,
+                "dir": str(rooms_root / name),
+                "persona": str(p),
+                "outputs": {"midlayer": True},
+            }
+        )
     return config.from_dicts(
         {"rooms": specs},
         settings_data=settings_data or {"midlayer": {"enabled": True}},
@@ -61,10 +59,9 @@ class ParseTest(unittest.TestCase):
     def test_fenced_json(self):
         p = curator._parse_output(FENCED)
         self.assertEqual(p["digest"], "要点一\n要点二")
-        self.assertEqual(len(p["constants"]), 2)
 
     def test_bare_braces(self):
-        p = curator._parse_output('prefix {"digest": "x", "constants": []} suffix')
+        p = curator._parse_output('prefix {"digest": "x"} suffix')
         self.assertEqual(p["digest"], "x")
 
     def test_garbage_is_empty(self):
@@ -80,63 +77,21 @@ class ParseTest(unittest.TestCase):
 
 
 class WritebackTest(unittest.TestCase):
-    def test_ops_and_render(self):
+    def test_write_digest(self):
         conn, path = _tmp_conn()
         rooms = Path(tempfile.mkdtemp())
         cfg = _test_cfg(rooms)
         try:
             p = curator._parse_output(FENCED)
             curator._write_digest(conn, "room", "2026-07-02", p["digest"], "cli:codex", cfg=cfg)
-            a = curator._apply_constants_ops(conn, "room", p["constants"])
-            self.assertEqual(a["add"], 2)
-
-            shared_id = conn.execute(
-                "SELECT constant_id FROM constants WHERE shared=1"
-            ).fetchone()["constant_id"]
-            u = curator._apply_constants_ops(
-                conn,
-                "room",
-                [{"op": "update", "constant_id": shared_id, "content": "Amy prefers YYYY-MM-DD dates."}],
-            )
-            self.assertEqual(u["update"], 1)
-            r = curator._apply_constants_ops(
-                conn, "room", [{"op": "retire", "constant_id": "nope"}]
-            )
-            self.assertEqual(r["retire"], 0)
-            self.assertEqual(r["skipped"], 1)
-
-            curator.render_constants_md(conn, "room", cfg=cfg)
             conn.commit()
 
             digest_md = (rooms / "room" / "digest.md").read_text(encoding="utf-8")
             self.assertIn("要点一", digest_md)
+            self.assertIn("更新至 2026-07-02", digest_md)
             self.assertEqual(
                 conn.execute("SELECT body FROM digests WHERE room='room'").fetchone()["body"],
                 "要点一\n要点二",
-            )
-
-            constants_md = (rooms / "room" / "constants.md").read_text(encoding="utf-8")
-            self.assertIn("Amy prefers YYYY-MM-DD dates.", constants_md)
-            self.assertIn("Claude keeps deployment notes private.", constants_md)
-        finally:
-            conn.close()
-            path.unlink(missing_ok=True)
-
-    def test_shared_constant_crosses_rooms(self):
-        conn, path = _tmp_conn()
-        rooms = Path(tempfile.mkdtemp())
-        cfg = _test_cfg(rooms)
-        try:
-            curator._apply_constants_ops(
-                conn,
-                "room",
-                [{"op": "add", "content": "Shared fact visible to all rooms.", "shared": True}],
-            )
-            conn.commit()
-            curator.render_constants_md(conn, "other-room", cfg=cfg)
-            self.assertIn(
-                "Shared fact visible to all rooms.",
-                (rooms / "other-room" / "constants.md").read_text(encoding="utf-8"),
             )
         finally:
             conn.close()
@@ -144,9 +99,9 @@ class WritebackTest(unittest.TestCase):
 
 
 class RunCurationRenderTest(unittest.TestCase):
-    """run_curation 的 constants.md 渲染决策（不调真实模型，export_workbench 打桩）。"""
+    """run_curation 的写盘与 prompt 注入（不调真实模型，export_workbench 打桩）。"""
 
-    def _run(self, raw: str, night="2026-07-02"):
+    def _run(self, raw: str, night: str = "2026-07-02"):
         conn, path = _tmp_conn()
         conn.execute(
             "INSERT INTO cards (card_id, session_id, share, timestamp, room) "
@@ -156,21 +111,11 @@ class RunCurationRenderTest(unittest.TestCase):
         rooms = Path(tempfile.mkdtemp())
         cfg = _test_cfg(rooms)
         wb = Path(tempfile.mkdtemp())
-        (wb / "constants.json").write_text("[]\n", encoding="utf-8")
-        (wb / "prev-digest.md").write_text("Amy is maintaining recall-pipeline.\n", encoding="utf-8")
-        (wb / "tree-report.md").write_text(
-            "== 树变化 2026-07-02（对比 2026-07-01）==\n\n"
-            "顶层社区（卡数 / 24h新卡 / 最后活跃）：\n"
-            "  c0001 recall-pipeline(4) 开源(2)   6卡  +1/24h  最后活跃2026-07-02\n\n"
-            "今晚有新卡的线（新=上次快照以来，按新卡数排序）：\n"
-            "  c0001 [recall-pipeline(4) 开源(2)]  +1卡（共6卡）\n"
-            "        新卡样例：Amy chose the repository license.\n",
-            encoding="utf-8",
-        )
-        (wb / "tree-full-picture.md").write_text(
-            "各主线的来路（子簇按时间排；⇢连着的是该段首末两张卡；编号可 ./recall --cluster 下钻）：\n"
-            "  c0001 recall-pipeline/开源  6卡 2026-06-01起\n"
-            "    c0002（06-01生·活到07-02，6卡）Amy 起了仓库 ⇢ Amy chose the repository license.\n",
+        (wb / "tree-view.md").write_text(
+            "# 记忆树全景（2026-07-02｜视角：room）\n"
+            "## [c0001] recall-pipeline/开源（6卡，2026-06~07-02）\n"
+            "  🔥 [c0002] recall-pipeline/开源（6卡，高峰07-02）\n"
+            "    ★ 07-02 Amy chose the repository license. (t#1)\n",
             encoding="utf-8",
         )
         prompts = []
@@ -192,39 +137,14 @@ class RunCurationRenderTest(unittest.TestCase):
         path.unlink(missing_ok=True)
         return res, rooms / "room", prompts
 
-    def test_constants_md_wins_over_mechanical(self):
-        raw = (
-            '```json\n{"digest": "要点A（07-02）",'
-            ' "constants": [{"op": "add", "content": "事实X", "shared": true}],'
-            ' "constants_md": "# 组织版\\n- 事实X"}\n```'
-        )
+    def test_digest_written(self):
+        raw = '```json\n{"digest": "要点A（07-02）"}\n```'
         res, room_dir, _ = self._run(raw)
         digest_md = (room_dir / "digest.md").read_text(encoding="utf-8")
         self.assertIn("要点A", digest_md)
         self.assertIn("> 夜间 curator 根据当前记忆树重写\n", digest_md)
-        self.assertNotIn("有动静的线刷新", digest_md)
-        self.assertEqual(
-            (room_dir / "constants.md").read_text(encoding="utf-8").strip(),
-            "# 组织版\n- 事实X",
-        )
-        self.assertEqual(res[0]["constants"]["add"], 1)
-        self.assertTrue(res[0]["constants_md"])
-
-    def test_no_change_night_skips_constants_md(self):
-        raw = '```json\n{"digest": "只更新 digest（07-02）", "constants": []}\n```'
-        res, room_dir, _ = self._run(raw)
-        self.assertIn("只更新", (room_dir / "digest.md").read_text(encoding="utf-8"))
-        self.assertFalse((room_dir / "constants.md").exists())
-
-    def test_change_without_constants_md_falls_back(self):
-        raw = (
-            '```json\n{"digest": "d（07-02）",'
-            ' "constants": [{"op": "add", "content": "机械兜底的事实", "shared": false}]}\n```'
-        )
-        res, room_dir, _ = self._run(raw)
-        text = (room_dir / "constants.md").read_text(encoding="utf-8")
-        self.assertIn("永久有效的事实篮子", text)
-        self.assertIn("机械兜底的事实", text)
+        self.assertEqual(res[0]["room"], "room")
+        self.assertFalse(res[0]["submitted"])
 
     def test_no_fresh_cards_skips_room(self):
         conn, path = _tmp_conn()
@@ -267,22 +187,16 @@ class RunCurationRenderTest(unittest.TestCase):
             conn.close()
             path.unlink(missing_ok=True)
 
-    def test_room_persona_is_injected(self):
-        raw = '```json\n{"digest": "d", "constants": []}\n```'
-        _res, _den, prompts = self._run(raw)
+    def test_room_persona_and_tree_view_are_injected(self):
+        raw = '```json\n{"digest": "d"}\n```'
+        _res, _room_dir, prompts = self._run(raw)
         self.assertEqual(len(prompts), 1)
-        self.assertIn("这是你的AGENTS.md:", prompts[0])
         self.assertIn("I am Claude, Amy's long-term coding collaborator.", prompts[0])
-        self.assertIn("现在你需要维护更新constants和digest", prompts[0])
-        self.assertNotIn("Amy is maintaining recall-pipeline.", prompts[0])
-        self.assertIn("今晚有新卡的线", prompts[0])
-        self.assertNotIn("顶层社区（卡数 / 24h新卡 / 最后活跃）", prompts[0])
-        self.assertIn("各主线的来路", prompts[0])
+        self.assertIn("记忆树全景", prompts[0])
         self.assertIn("Amy chose the repository license.", prompts[0])
         self.assertNotIn("{agent-persona}", prompts[0])
-        self.assertNotIn("{pre-digest}", prompts[0])
-        self.assertNotIn("{tree-diff}", prompts[0])
-        self.assertNotIn("{tree-full-picture}", prompts[0])
+        self.assertNotIn("{tree-view}", prompts[0])
+        self.assertNotIn("{digest-max}", prompts[0])
 
 
 if __name__ == "__main__":

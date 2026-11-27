@@ -1,16 +1,14 @@
 """Midlayer 模块（三）：夜间 curator 编排。
 
-工作台导出 + 夜间 curator 调用：每房间导出材料与只读 recall/submit 包装脚本，
-让该房间 agent 根据当前记忆树重写 digest，并维护 constants。
+工作台导出 + 夜间 curator 调用：每房间导出海马体全景树与只读 recall/submit 包装脚本，
+让该房间 agent 结合自身 persona 与检索结果白纸重写 digest.md。
 """
 from __future__ import annotations
 
-import datetime as dt
 import json
 import re
 import shutil
 import sqlite3
-import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -22,7 +20,7 @@ import workbench
 from config import MEMORY, Config, fill_username, load_settings
 from db import DB, create_pipeline_run, record_model_call
 from model import ModelRunner, model_attempts
-from policy import Field, View, parse_view
+from policy import Field, parse_view
 
 CURATOR_DIR = MEMORY / "data" / "curator"
 PROMPT_FILE = MEMORY / "prompts" / "night-curator.md"
@@ -37,12 +35,6 @@ def digest_max_tokens(*, cfg: Config | None = None) -> int:
     """digest 的注入预算（token 估算值）。提交门、落盘裁剪、prompt 告知共用一处。"""
     mid = _midlayer_settings(cfg)
     return int(mid.get("digest_max_tokens", mid.get("digest_max_chars", 1000)))
-
-
-def constants_limits(*, cfg: Config | None = None) -> tuple[int, int]:
-    """(max_items, max_chars) budget caps for rendering constants.md."""
-    mid = _midlayer_settings(cfg)
-    return int(mid.get("constants_max_items", 40)), int(mid.get("constants_max_chars", 4000))
 
 
 def curate_rooms(*, cfg: Config | None = None) -> list[str]:
@@ -85,103 +77,28 @@ def export_workbench(
     active_cfg = cfg or config.load()
     dest = CURATOR_DIR / night / room
     dest.mkdir(parents=True, exist_ok=True)
-    (dest / "view.db").unlink(missing_ok=True)
+    for stale in (
+        "view.db",
+        "prev-digest.md",
+        "constants.json",
+        "tree-report.md",
+        "tree-full-picture.md",
+        "submission.json",
+    ):
+        (dest / stale).unlink(missing_ok=True)
 
     view = parse_view(room)
-    report = treesnap.render_report(
+    tree_view = treesnap.render_report(
         conn,
         night=night,
         viewer=view,
         fresh_after_night=_last_digest_night(conn, room, night),
         fresh_from_success=True,
     )
-    (dest / "tree-report.md").write_text(report, encoding="utf-8")
-    (dest / "tree-full-picture.md").write_text(
-        _render_mainline_paths(conn, view, night),
-        encoding="utf-8",
-    )
-    (dest / "constants.json").write_text(
-        json.dumps(_room_constants(conn, room), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    (dest / "prev-digest.md").unlink(missing_ok=True)
+    (dest / "tree-view.md").write_text(tree_view, encoding="utf-8")
     workbench.write_recall_wrapper(dest, db_path, room)
     workbench.write_curator_submit(dest, digest_max_tokens(cfg=active_cfg))
-    (dest / "submission.json").unlink(missing_ok=True)
     return dest
-
-
-def _render_mainline_paths(conn: sqlite3.Connection, view: View, night: str) -> str:
-    """「各主线的来路」：直查主库 + policy.where，消除与 view.db / 快照层的 ID 错位。"""
-    bright_since = (
-        dt.date.fromisoformat(night) - dt.timedelta(days=6)
-    ).isoformat()
-    visible_sql, visible_params = policy.where(view, Field.CARD_ROW, "c")
-
-    def sub_cards(cid: str) -> list:
-        return conn.execute(
-            f"""
-            WITH RECURSIVE sub(id) AS (
-              SELECT ?
-              UNION
-              SELECT cluster_id FROM clusters, sub WHERE parent_cluster_id = sub.id
-            )
-            SELECT c.headline, date(c.timestamp) AS d
-            FROM cards c
-            JOIN cluster_members m ON c.card_id = m.card_id
-            WHERE m.cluster_id IN (SELECT id FROM sub)
-              AND c.timestamp IS NOT NULL
-              AND {visible_sql}
-            ORDER BY c.timestamp
-            """,
-            (cid, *visible_params),
-        ).fetchall()
-
-    def kw(summary: str, n: int = 4) -> str:
-        return "/".join(re.sub(r"\(\d+\)", "", w) for w in summary.split()[:n])
-
-    lines = ["各主线的来路（子簇按时间排；⇢连着的是该段首末两张卡；编号可 ./recall --cluster 下钻）："]
-    for rid, rsum in conn.execute(
-        "SELECT cluster_id, summary FROM clusters WHERE parent_cluster_id IS NULL"
-    ).fetchall():
-        cards = sub_cards(rid)
-        if not cards:
-            continue
-        lines.append(f"  {rid} {kw(rsum)}  {len(cards)}卡 {cards[0][1]}起")
-        kids = []
-        for kid, ksum in conn.execute(
-            "SELECT cluster_id, summary FROM clusters WHERE parent_cluster_id = ?",
-            (rid,),
-        ).fetchall():
-            kc = sub_cards(kid)
-            if len(kc) >= 4:
-                kids.append((kid, ksum, kc))
-        seen_heads: set[str] = set()
-        for kid, ksum, kc in sorted(kids, key=lambda k: k[2][0][1]):
-            lo, hi = kc[0][1], kc[-1][1]
-            bright = hi >= bright_since
-            state = f"活到{hi[5:]}" if bright else f"{hi[5:]}熄"
-            head = next((h for h, _ in kc if h not in seen_heads), kc[0][0])
-            seen_heads.add(head)
-            lines.append(f"    {kid}（{lo[5:]}生·{state}，{len(kc)}卡）{head} ⇢ {kc[-1][0]}")
-            if bright and len(kc) >= 3 and kc[-2][0] != kc[-1][0]:
-                lines.append(f"        近况：{kc[-2][0]}")
-    return "\n".join(lines) + "\n"
-
-
-def _room_constants(conn: sqlite3.Connection, room: str) -> list[dict]:
-    """现有篮子：shared 全部 + 本房 private 的 active 条目。"""
-    where_sql, params = policy.where(parse_view(room), Field.CONSTANT_ROW)
-    rows = conn.execute(
-        f"""
-        SELECT constant_id, room, shared, content, source_card_id
-        FROM constants
-        WHERE status = 'active' AND {where_sql}
-        ORDER BY first_seen
-        """,
-        params,
-    ).fetchall()
-    return [dict(r) for r in rows]
 
 
 def export_all_workbenches(
@@ -193,7 +110,7 @@ def export_all_workbenches(
 ) -> list[Path]:
     """对所有启用的房间导出工作台，并清理过期夜。返回导出的目录列表。"""
     active_cfg = cfg or config.load()
-    night = night or treesnap.tonight_night()
+    night = night or treesnap.tonight_night(cfg=active_cfg)
     rooms = curate_rooms(cfg=active_cfg)
     dests = [export_workbench(conn, room, night, db_path, cfg=active_cfg) for room in rooms]
     cleanup_old_workbenches(cfg=active_cfg)
@@ -234,24 +151,12 @@ def _workbench_text(dest: Path, name: str, fallback: str = "（无）") -> str:
     return text or fallback
 
 
-def _split_tree_report(text: str) -> tuple[str, str]:
-    """把 tree-report 拆成新动静（diff）和顶层热度（heat）。"""
-    marker = "今晚有新卡的线"
-    pos = text.find(marker)
-    if pos == -1:
-        return text.strip() or "（无）", "（无）"
-    return text[pos:].strip() or "（无）", text[:pos].strip() or "（无）"
-
-
 def _fill_prompt(
     room: str, night: str, dest: Path, *, cfg: Config | None = None
 ) -> str:
     active_cfg = cfg or config.load()
     persona = _agent_persona_file(room, cfg=active_cfg).read_text(encoding="utf-8").strip()
-    constants = _workbench_text(dest, "constants.json")
-    digest = _workbench_text(dest, "prev-digest.md")
-    tree_diff, tree_heat = _split_tree_report(_workbench_text(dest, "tree-report.md"))
-    full_picture = _workbench_text(dest, "tree-full-picture.md")
+    tree_view = _workbench_text(dest, "tree-view.md")
     settings = active_cfg.settings or load_settings()
     template = fill_username(_prompt_template(), settings=settings)
     max_tok = str(digest_max_tokens(cfg=active_cfg))
@@ -259,16 +164,8 @@ def _fill_prompt(
     body = (
         template.replace("{agent-persona}", persona)
         .replace("{agent_persona}", persona)
-        .replace("{pre-constant}", constants)
-        .replace("{pre_constant}", constants)
-        .replace("{pre-digest}", digest)
-        .replace("{pre_digest}", digest)
-        .replace("{tree-diff}", tree_diff)
-        .replace("{tree_diff}", tree_diff)
-        .replace("{tree-heat}", tree_heat)
-        .replace("{tree_heat}", tree_heat)
-        .replace("{tree-full-picture}", full_picture)
-        .replace("{tree_full_picture}", full_picture)
+        .replace("{tree-view}", tree_view)
+        .replace("{tree_view}", tree_view)
     )
     return f"# 今晚 {night}，房间：{room}\n\n{body}"
 
@@ -281,9 +178,9 @@ def run_curation(
     *,
     cfg: Config | None = None,
 ) -> list[dict]:
-    """每房间一次 agent 调用：看树 → 下钻 → 写近况小结 + constants 操作。"""
+    """每房间一次 agent 调用：看树 → 带 persona 推理并下钻 → 重写 digest。"""
     active_cfg = cfg or config.load()
-    night = night or treesnap.tonight_night()
+    night = night or treesnap.tonight_night(cfg=active_cfg)
     rooms = curate_rooms(cfg=active_cfg)
     persona_files = [_agent_persona_file(room, cfg=active_cfg) for room in rooms]
     run_id = create_pipeline_run(conn, "curate", PROMPT_FILE, persona_files)
@@ -301,7 +198,7 @@ def run_curation(
             raw = model.run(prompt)
         except Exception as error:
             _record_model_attempts(conn, run_id, room, prompt, model)
-            parsed = _read_submission(conn, room, dest, max_tokens=limit_tokens)
+            parsed = _read_submission(dest, max_tokens=limit_tokens)
             if parsed is None:
                 record_model_call(
                     conn,
@@ -318,12 +215,11 @@ def run_curation(
             submitted = True
         else:
             _record_model_attempts(conn, run_id, room, prompt, model)
-            parsed = _read_submission(conn, room, dest, max_tokens=limit_tokens)
+            parsed = _read_submission(dest, max_tokens=limit_tokens)
             submitted = parsed is not None
             if not submitted:
                 parsed = _parse_output(raw)
-                known_ids = {c["constant_id"] for c in _room_constants(conn, room)}
-                errors = submitcheck.check(parsed, known_ids, max_tokens=limit_tokens)
+                errors = submitcheck.check(parsed, max_tokens=limit_tokens)
                 if errors:
                     record_model_call(
                         conn,
@@ -340,25 +236,8 @@ def run_curation(
                     )
         record_model_call(conn, run_id, f"curate:{room}", prompt, raw, parsed, session_id=room)
         digest = _limit_digest(parsed.get("digest") or "", max_tokens=limit_tokens)
-        ops = parsed.get("constants") or []
         if digest:
             _write_digest(conn, room, night, digest, model.name, cfg=active_cfg)
-        applied = _apply_constants_ops(conn, room, ops)
-
-        constants_md = parsed.get("constants_md")
-        changed = any(applied[k] for k in ("add", "update", "retire"))
-        custom_md_used = isinstance(constants_md, str) and bool(constants_md.strip())
-        excess = 0
-        if custom_md_used:
-            _write_constants_md(room, constants_md, cfg=active_cfg)
-        elif changed:
-            excess = render_constants_md(conn, room, cfg=active_cfg)
-
-        if applied.get("shared_changed"):
-            for target_room in rooms:
-                if target_room == room and (custom_md_used or changed):
-                    continue
-                render_constants_md(conn, target_room, cfg=active_cfg)
 
         conn.commit()
         results.append(
@@ -366,9 +245,6 @@ def run_curation(
                 "room": room,
                 "digest_chars": len(digest),
                 "submitted": submitted,
-                "constants": {k: v for k, v in applied.items() if k != "shared_changed"},
-                "constants_md": custom_md_used,
-                "constants_excess": excess,
             }
         )
     cleanup_old_workbenches(cfg=active_cfg)
@@ -414,8 +290,6 @@ def _agent_persona_file(room: str, *, cfg: Config | None = None) -> Path:
 
 
 def _read_submission(
-    conn: sqlite3.Connection,
-    room: str,
     dest: Path,
     *,
     max_tokens: int | None = None,
@@ -427,9 +301,8 @@ def _read_submission(
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    known_ids = {c["constant_id"] for c in _room_constants(conn, room)}
     limit = max_tokens if max_tokens is not None else digest_max_tokens()
-    ok = isinstance(data, dict) and not submitcheck.check(data, known_ids, max_tokens=limit)
+    ok = isinstance(data, dict) and not submitcheck.check(data, max_tokens=limit)
     return data if ok else None
 
 
@@ -491,186 +364,6 @@ def _write_digest(
     path = _room_dir(room, cfg=cfg) / "digest.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        f"# 近况（更新至 {night}）\n\n> 夜间 curator 根据当前记忆树重写\n\n{body}\n",
+        f"# 长期背景与近况（更新至 {night}）\n\n> 夜间 curator 根据当前记忆树重写\n\n{body}\n",
         encoding="utf-8",
     )
-
-
-def _apply_constants_ops(conn: sqlite3.Connection, room: str, ops: list) -> dict:
-    """把 add / update / retire 增量指令落到 constants 表。shared=1 允许任意房间改删。"""
-    now = dt.datetime.now(dt.UTC).isoformat()
-    view = parse_view(room)
-    where_sql, where_params = policy.where(view, Field.CONSTANT_ROW)
-    counts: dict = {
-        "add": 0,
-        "update": 0,
-        "retire": 0,
-        "skipped": 0,
-        "shared_changed": False,
-    }
-    for op in ops:
-        if not isinstance(op, dict):
-            counts["skipped"] += 1
-            continue
-        kind = op.get("op")
-        if kind == "add":
-            content = (op.get("content") or "").strip()
-            if not content:
-                counts["skipped"] += 1
-                continue
-            is_shared = 1 if op.get("shared") else 0
-            conn.execute(
-                """
-                INSERT INTO constants
-                (constant_id, room, shared, content, source_card_id, status, first_seen, updated_at)
-                VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
-                """,
-                (
-                    "k_" + uuid.uuid4().hex[:8],
-                    room,
-                    is_shared,
-                    content,
-                    op.get("source_card_id"),
-                    now,
-                    now,
-                ),
-            )
-            counts["add"] += 1
-            if is_shared:
-                counts["shared_changed"] = True
-        elif kind == "update" and op.get("constant_id"):
-            existing = conn.execute(
-                "SELECT room, shared FROM constants WHERE constant_id = ?",
-                (op["constant_id"],),
-            ).fetchone()
-            sets, params = [], []
-            if "content" in op:
-                sets.append("content = ?")
-                params.append((op.get("content") or "").strip())
-            if "shared" in op:
-                sets.append("shared = ?")
-                params.append(1 if op.get("shared") else 0)
-            if not sets:
-                counts["skipped"] += 1
-                continue
-            sets.append("updated_at = ?")
-            params.extend([now, op["constant_id"], *where_params])
-            cur = conn.execute(
-                f"UPDATE constants SET {', '.join(sets)} WHERE constant_id = ? AND {where_sql}",
-                params,
-            )
-            if cur.rowcount:
-                counts["update"] += 1
-                if (existing and existing["shared"]) or op.get("shared") is not None:
-                    counts["shared_changed"] = True
-            else:
-                counts["skipped"] += 1
-        elif kind == "retire" and op.get("constant_id"):
-            existing = conn.execute(
-                "SELECT room, shared FROM constants WHERE constant_id = ?",
-                (op["constant_id"],),
-            ).fetchone()
-            cur = conn.execute(
-                f"UPDATE constants SET status='retired', updated_at=? WHERE constant_id=? AND {where_sql}",
-                (now, op["constant_id"], *where_params),
-            )
-            if cur.rowcount:
-                counts["retire"] += 1
-                if existing and existing["shared"]:
-                    counts["shared_changed"] = True
-            else:
-                counts["skipped"] += 1
-        else:
-            counts["skipped"] += 1
-    return counts
-
-
-def render_constants_md(
-    conn: sqlite3.Connection, room: str, *, cfg: Config | None = None
-) -> int:
-    """重渲染 room_dir/constants.md：全院 shared + 本房 private；带硬预算上限。
-
-    Returns the number of truncated items (0 if within budget).
-    """
-    view = parse_view(room)
-    private_where, private_params = policy.where(view, Field.PRIVATE_CONSTANT)
-    shared_rows = conn.execute(
-        "SELECT content FROM constants WHERE status='active' AND shared=1 ORDER BY first_seen"
-    ).fetchall()
-    private_rows = conn.execute(
-        f"""
-        SELECT content FROM constants
-        WHERE status='active' AND shared=0 AND {private_where}
-        ORDER BY first_seen
-        """,
-        private_params,
-    ).fetchall()
-
-    max_items, max_chars = constants_limits(cfg=cfg)
-    shared_items = [f"- {r['content']}" for r in shared_rows]
-    private_items = [f"- {r['content']}" for r in private_rows]
-    total_items = len(shared_items) + len(private_items)
-
-    header = [
-        f"# constants — {room}",
-        "",
-        "> 永久有效的事实篮子，夜间 curator 维护。shared 段全院可见。",
-        "",
-    ]
-
-    def build_lines(s_list: list[str], p_list: list[str], excess_n: int) -> list[str]:
-        out = [*header, "## 全院共享"]
-        out += s_list or ["- （空）"]
-        out.append("")
-        out.append(f"## 本房（{room}）")
-        out += p_list or ["- （空）"]
-        if excess_n > 0:
-            out.append("")
-            out.append(f"> 超额 {excess_n} 条（已按预算上限截断）")
-        return out
-
-    kept_shared: list[str] = []
-    kept_private: list[str] = []
-    for item in shared_items:
-        if len(kept_shared) + len(kept_private) >= max_items:
-            break
-        candidate_text = "\n".join(build_lines([*kept_shared, item], kept_private, 1)) + "\n"
-        if len(candidate_text) > max_chars:
-            break
-        kept_shared.append(item)
-
-    for item in private_items:
-        if len(kept_shared) + len(kept_private) >= max_items:
-            break
-        candidate_text = "\n".join(build_lines(kept_shared, [*kept_private, item], 1)) + "\n"
-        if len(candidate_text) > max_chars:
-            break
-        kept_private.append(item)
-
-    excess = max(0, total_items - (len(kept_shared) + len(kept_private)))
-    # If nothing was truncated, verify full render fits within max_chars too.
-    text = "\n".join(build_lines(kept_shared, kept_private, excess)) + "\n"
-    if excess == 0 and len(text) > max_chars:
-        # Trim from private then shared until within max_chars with notice.
-        while len(kept_private) or len(kept_shared):
-            if kept_private:
-                kept_private.pop()
-            else:
-                kept_shared.pop()
-            excess = total_items - (len(kept_shared) + len(kept_private))
-            text = "\n".join(build_lines(kept_shared, kept_private, excess)) + "\n"
-            if len(text) <= max_chars:
-                break
-
-    path = _room_dir(room, cfg=cfg) / "constants.md"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    return excess
-
-
-def _write_constants_md(
-    room: str, text: str, *, cfg: Config | None = None
-) -> None:
-    path = _room_dir(room, cfg=cfg) / "constants.md"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text.rstrip("\n") + "\n", encoding="utf-8")

@@ -86,13 +86,23 @@ class Last24RunTest(unittest.TestCase):
         self.assertFalse((dest / "view.db").exists())
 
     def test_prompt_injects_agent_timezone_and_character_budget(self):
-        prompt = last24.fill_prompt("room", cfg=self.cfg)
-        self.assertIn("你是 Summarizer", prompt)
-        self.assertIn("Asia/Shanghai", prompt)
-        self.assertIn("上限 `700` 字", prompt)
-        self.assertNotIn("{summary-agent}", prompt)
-        self.assertNotIn("{timezone}", prompt)
-        self.assertNotIn("{now}", prompt)
+        from unittest import mock
+
+        structure_file = self.root / "structure.md"
+        structure_file.write_text("room/ — sample room\n", encoding="utf-8")
+        with mock.patch.object(last24, "STRUCTURE_FILE", structure_file):
+            prompt = last24.fill_prompt("room", cards_text="- 12:00 test card", cfg=self.cfg)
+        self.assertIn("room persona", prompt)
+        self.assertIn("你住在room", prompt)
+        self.assertIn("room/ — sample room", prompt)
+        self.assertIn("- 12:00 test card", prompt)
+        self.assertIn("700 字", prompt)
+        self.assertNotIn("唯一 prompt 源", prompt)
+        self.assertNotIn("{agent-persona}", prompt)
+        self.assertNotIn("{room}", prompt)
+        self.assertNotIn("{structure}", prompt)
+        self.assertNotIn("{time}", prompt)
+        self.assertNotIn("{cards-last-24}", prompt)
 
     def test_valid_submission_is_rechecked_and_written(self):
         from unittest import mock
@@ -143,6 +153,117 @@ class Last24RunTest(unittest.TestCase):
                 last24.run_summaries(
                     self.conn, lambda cwd: FakeModel(cwd), db_path=self.db_path, cfg=self.cfg
                 )
+
+    def test_per_room_last24_max_chars_override(self):
+        studio_dir = Path(self.tmp.name) / "studio"
+        studio_dir.mkdir(parents=True)
+        personas = Path(self.tmp.name) / "prompts" / "personas"
+        personas.mkdir(parents=True, exist_ok=True)
+        (personas / "den.md").write_text("den persona", encoding="utf-8")
+        (personas / "studio.md").write_text("studio persona", encoding="utf-8")
+        cfg = config.from_dicts(
+            {
+                "rooms": [
+                    {
+                        "name": "den",
+                        "dir": str(self.room_dir),
+                        "outputs": {"cards_last24": True, "last24_summary": True},
+                    },
+                    {
+                        "name": "studio",
+                        "dir": str(studio_dir),
+                        "last24_max_chars": 600,
+                        "outputs": {"cards_last24": True, "last24_summary": True},
+                    },
+                ]
+            },
+            {
+                "timezone": "Asia/Shanghai",
+                "last24_summary": {
+                    "enabled": True,
+                    "agent_name": "Summarizer",
+                    "max_chars": 300,
+                },
+            },
+            base_dir=Path(self.tmp.name),
+        )
+        self.assertEqual(last24.max_chars("den", cfg=cfg), 300)
+        self.assertEqual(last24.max_chars("studio", cfg=cfg), 600)
+        self.assertIn("600", last24.fill_prompt("studio", cfg=cfg))
+        self.assertIn("300", last24.fill_prompt("den", cfg=cfg))
+        self.assertIn("studio persona", last24.fill_prompt("studio", cfg=cfg))
+        self.assertIn("den persona", last24.fill_prompt("den", cfg=cfg))
+
+    def test_per_room_last24_model_override_and_validation(self):
+        studio_dir = Path(self.tmp.name) / "studio2"
+        studio_dir.mkdir(parents=True)
+        personas = Path(self.tmp.name) / "prompts" / "personas"
+        personas.mkdir(parents=True, exist_ok=True)
+        (personas / "den.md").write_text("den persona", encoding="utf-8")
+        (personas / "studio.md").write_text("studio persona", encoding="utf-8")
+        settings = {
+            "timezone": "Asia/Shanghai",
+            "model_profiles": {
+                "cli-default": {"provider": "cli", "model": "example-cli-model"},
+                "cli-fast": {"provider": "cli", "model": "example-fast-model"},
+            },
+            "last24_summary": {
+                "enabled": True,
+                "agent_name": "Summarizer",
+                "model_profile": "cli-default",
+                "max_chars": 300,
+            },
+        }
+        cfg = config.from_dicts(
+            {
+                "rooms": [
+                    {
+                        "name": "den",
+                        "dir": str(self.room_dir),
+                        "outputs": {"cards_last24": True, "last24_summary": True},
+                    },
+                    {
+                        "name": "studio",
+                        "dir": str(studio_dir),
+                        "last24_model": "cli-fast",
+                        "outputs": {"cards_last24": True, "last24_summary": True},
+                    },
+                ]
+            },
+            settings,
+            base_dir=Path(self.tmp.name),
+        )
+        self.assertIsNone(cfg.room("den").last24_model)
+        self.assertEqual(cfg.room("studio").last24_model, "cli-fast")
+
+        with self.assertRaises(ValueError):
+            config.from_dicts(
+                {
+                    "rooms": [
+                        {
+                            "name": "studio",
+                            "dir": str(studio_dir),
+                            "last24_model": "nonexistent-profile",
+                            "outputs": {"cards_last24": True, "last24_summary": True},
+                        }
+                    ]
+                },
+                settings,
+                base_dir=Path(self.tmp.name),
+            )
+
+        seen_rooms: list[str | None] = []
+
+        class _FakeRunner:
+            def run(self, _prompt: str) -> str:
+                return '```json\n{"summary": "ok"}\n```'
+
+        def _factory(cwd: str, *, room: str | None = None):
+            seen_rooms.append(room)
+            return _FakeRunner()
+
+        last24.run_summaries(self.conn, _factory, viewer="studio", db_path=self.db_path, cfg=cfg)
+        self.assertEqual(seen_rooms, ["studio"])
 
 
 if __name__ == "__main__":

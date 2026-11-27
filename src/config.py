@@ -20,6 +20,23 @@ SETTINGS_FILE = MEMORY / "config" / "settings.json"
 PERSONAS_DIR = MEMORY / "prompts" / "personas"
 
 
+VALID_MODEL_PROVIDERS = frozenset({"cli", "api", "ollama"})
+
+
+@dataclass(frozen=True)
+class ModelProfile:
+    name: str
+    provider: str
+    model: str
+    cli_cmd: str | None = None
+    reasoning_effort: str | None = None
+    base_url: str | None = None
+    api_key_env: str = "CLAUDE_MEMORY_API_KEY"
+    temperature: float = 0.0
+    max_tokens: int | None = None
+    timeout: float | None = None
+
+
 @dataclass(frozen=True)
 class RoomConfig:
     name: str
@@ -27,6 +44,8 @@ class RoomConfig:
     persona: Path = PERSONAS_DIR / "default.md"
     persona_explicit: bool = False
     outputs: frozenset[str] = frozenset()
+    last24_max_chars: int | None = None
+    last24_model: str | None = None
 
     def has_output(self, name: str) -> bool:
         return name in self.outputs
@@ -39,6 +58,8 @@ class SourceConfig:
     path: Path | None = None
     watch: bool = False
     cards: bool = True
+    card_model: str | None = None
+    min_first_session_turns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -47,10 +68,40 @@ class Config:
     source_configs: tuple[SourceConfig, ...] = ()
     settings: dict[str, Any] = field(default_factory=dict)
     base_dir: Path = MEMORY
+    model_profiles: tuple[ModelProfile, ...] = ()
 
     @property
     def room_names(self) -> tuple[str, ...]:
         return tuple(room.name for room in self.rooms)
+
+    def model_profile(self, name: str) -> ModelProfile:
+        for profile in self.model_profiles:
+            if profile.name == name:
+                return profile
+        raise ValueError(f"unknown model profile: {name!r}")
+
+    def has_model_profile(self, name: str) -> bool:
+        return any(profile.name == name for profile in self.model_profiles)
+
+    def profile_for_section(
+        self, section: str, key: str = "model_profile"
+    ) -> ModelProfile:
+        sec = self.settings.get(section)
+        if not isinstance(sec, dict):
+            raise ValueError(f"settings.{section}.{key} is not configured")
+        name = sec.get(key)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"settings.{section}.{key} must be a non-empty profile name")
+        return self.model_profile(name.strip())
+
+    def card_profile_for(
+        self, adapter: str | None = None, room: str | None = None
+    ) -> ModelProfile:
+        if adapter and room:
+            src = self.source_for(adapter, room)
+            if src is not None and src.card_model:
+                return self.model_profile(src.card_model)
+        return self.profile_for_section("card_gen", "model_profile")
 
     def room(self, name: str) -> RoomConfig | None:
         for room in self.rooms:
@@ -103,10 +154,10 @@ class Config:
             )
         return src
 
-    def room_for_source_path(
-        self, source_file: str | Path | None, adapter: str = "claude-code"
-    ) -> str | None:
-        """Map a file path back to the configured room for that path-based source."""
+    def source_for_path(
+        self, source_file: str | Path | None, adapter: str | None = None
+    ) -> SourceConfig | None:
+        """Map a file path back to the configured path-based source."""
         if not source_file:
             return None
         candidate = Path(source_file).expanduser()
@@ -115,12 +166,19 @@ class Config:
             if src.path is None or len(src.rooms) != 1:
                 continue
             if candidate.is_relative_to(src.path):
-                return src.rooms[0]
+                return src
             if resolved_candidate is None:
                 resolved_candidate = candidate.resolve(strict=False)
             if resolved_candidate.is_relative_to(src.path.resolve(strict=False)):
-                return src.rooms[0]
+                return src
         return None
+
+    def room_for_source_path(
+        self, source_file: str | Path | None, adapter: str = "claude-code"
+    ) -> str | None:
+        """Map a file path back to the configured room for that path-based source."""
+        src = self.source_for_path(source_file, adapter=adapter)
+        return src.rooms[0] if src is not None else None
 
 
 def default_persona_path(room_name: str, *, base_dir: Path = MEMORY) -> Path:
@@ -172,12 +230,36 @@ def _parse_room(raw: Any, *, base_dir: Path) -> RoomConfig:
         if val:
             enabled_outputs.add(key)
 
+    raw_last24_max = raw.get("last24_max_chars")
+    last24_max_chars: int | None = None
+    if raw_last24_max is not None:
+        if (
+            not isinstance(raw_last24_max, int)
+            or isinstance(raw_last24_max, bool)
+            or raw_last24_max <= 0
+        ):
+            raise ValueError(
+                f"room {name!r} 'last24_max_chars' must be a positive integer"
+            )
+        last24_max_chars = raw_last24_max
+
+    raw_last24_model = raw.get("last24_model")
+    last24_model: str | None = None
+    if raw_last24_model is not None:
+        if not isinstance(raw_last24_model, str) or not raw_last24_model.strip():
+            raise ValueError(
+                f"room {name!r} 'last24_model' must be a non-empty string"
+            )
+        last24_model = raw_last24_model.strip()
+
     return RoomConfig(
         name=name,
         dir=room_dir,
         persona=persona,
         persona_explicit=persona_explicit,
         outputs=frozenset(enabled_outputs),
+        last24_max_chars=last24_max_chars,
+        last24_model=last24_model,
     )
 
 
@@ -226,6 +308,24 @@ def _parse_source(raw: Any, *, base_dir: Path) -> SourceConfig:
     cards = raw.get("cards", True)
     if not isinstance(cards, bool):
         raise ValueError(f"source {adapter!r} 'cards' must be a boolean")
+    raw_card_model = raw.get("card_model")
+    card_model: str | None = None
+    if raw_card_model is not None:
+        if not isinstance(raw_card_model, str) or not raw_card_model.strip():
+            raise ValueError(f"source {adapter!r} 'card_model' must be a non-empty string")
+        card_model = raw_card_model.strip()
+    raw_min_first = raw.get("min_first_session_turns")
+    min_first_session_turns: int | None = None
+    if raw_min_first is not None:
+        if (
+            not isinstance(raw_min_first, int)
+            or isinstance(raw_min_first, bool)
+            or raw_min_first < 0
+        ):
+            raise ValueError(
+                f"source {adapter!r} 'min_first_session_turns' must be a non-negative integer"
+            )
+        min_first_session_turns = raw_min_first
 
     return SourceConfig(
         adapter=adapter,
@@ -233,7 +333,98 @@ def _parse_source(raw: Any, *, base_dir: Path) -> SourceConfig:
         path=src_path,
         watch=watch,
         cards=cards,
+        card_model=card_model,
+        min_first_session_turns=min_first_session_turns,
     )
+
+
+def parse_model_profiles(settings: dict[str, Any] | None = None) -> tuple[ModelProfile, ...]:
+    s = settings if settings is not None else load_settings()
+    raw_profiles = s.get("model_profiles")
+    if raw_profiles is None:
+        return ()
+    if not isinstance(raw_profiles, dict):
+        raise ValueError("settings.json 'model_profiles' must be an object")
+    profiles: list[ModelProfile] = []
+    for raw_name, spec in raw_profiles.items():
+        if isinstance(raw_name, str) and raw_name.startswith("_"):
+            continue
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ValueError("model_profiles keys must be non-empty strings")
+        name = raw_name.strip()
+        if not isinstance(spec, dict):
+            raise ValueError(f"model_profiles[{name!r}] must be an object")
+        provider = spec.get("provider")
+        if not isinstance(provider, str) or provider not in VALID_MODEL_PROVIDERS:
+            raise ValueError(
+                f"model_profiles[{name!r}] 'provider' must be one of {sorted(VALID_MODEL_PROVIDERS)}"
+            )
+        model = spec.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError(f"model_profiles[{name!r}] 'model' must be a non-empty string")
+        cli_cmd = spec.get("cli_cmd")
+        if cli_cmd is not None and (not isinstance(cli_cmd, str) or not cli_cmd.strip()):
+            raise ValueError(f"model_profiles[{name!r}] 'cli_cmd' must be a non-empty string")
+        reasoning_effort = spec.get("reasoning_effort")
+        if reasoning_effort is not None and (
+            not isinstance(reasoning_effort, str) or not reasoning_effort.strip()
+        ):
+            raise ValueError(
+                f"model_profiles[{name!r}] 'reasoning_effort' must be a non-empty string"
+            )
+        base_url = spec.get("base_url")
+        if base_url is not None and (not isinstance(base_url, str) or not base_url.strip()):
+            raise ValueError(f"model_profiles[{name!r}] 'base_url' must be a non-empty string")
+        api_key_env = spec.get("api_key_env", "CLAUDE_MEMORY_API_KEY")
+        if not isinstance(api_key_env, str) or not api_key_env.strip():
+            raise ValueError(f"model_profiles[{name!r}] 'api_key_env' must be a non-empty string")
+        temperature = spec.get("temperature", 0.0)
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+            raise ValueError(f"model_profiles[{name!r}] 'temperature' must be a number")
+        max_tokens = spec.get("max_tokens")
+        if max_tokens is not None and (
+            isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0
+        ):
+            raise ValueError(f"model_profiles[{name!r}] 'max_tokens' must be a positive integer")
+        timeout = spec.get("timeout")
+        if timeout is not None and (
+            isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0
+        ):
+            raise ValueError(f"model_profiles[{name!r}] 'timeout' must be a positive number")
+        profiles.append(
+            ModelProfile(
+                name=name,
+                provider=provider,
+                model=model.strip(),
+                cli_cmd=cli_cmd.strip() if cli_cmd else None,
+                reasoning_effort=reasoning_effort.strip() if reasoning_effort else None,
+                base_url=base_url.strip() if base_url else None,
+                api_key_env=api_key_env.strip(),
+                temperature=float(temperature),
+                max_tokens=max_tokens,
+                timeout=float(timeout) if timeout is not None else None,
+            )
+        )
+    return tuple(profiles)
+
+
+def resolve_model_profile(
+    section: str,
+    key: str = "model_profile",
+    settings: dict[str, Any] | None = None,
+) -> ModelProfile:
+    s = settings if settings is not None else load_settings()
+    profiles = {p.name: p for p in parse_model_profiles(s)}
+    sec = s.get(section)
+    if not isinstance(sec, dict):
+        raise ValueError(f"settings.{section}.{key} is not configured")
+    name = sec.get(key)
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"settings.{section}.{key} must be a non-empty profile name")
+    profile = profiles.get(name.strip())
+    if profile is None:
+        raise ValueError(f"settings.{section}.{key} references unknown model profile {name!r}")
+    return profile
 
 
 def validate_config(cfg: Config) -> None:
@@ -265,11 +456,19 @@ def validate_config(cfg: Config) -> None:
                 raise ValueError(
                     f"room {room.name!r} enables output {out_name!r} without persona file {room.persona}"
                 )
+        if room.last24_model is not None and not cfg.has_model_profile(room.last24_model):
+            raise ValueError(
+                f"room {room.name!r} 'last24_model' references unknown model profile {room.last24_model!r}"
+            )
 
     seen_pairs: set[tuple[str, str]] = set()
     for src in cfg.source_configs:
         if src.watch and src.path is None:
             raise ValueError(f"source {src.adapter!r} has watch=true without 'path'")
+        if src.card_model is not None and not cfg.has_model_profile(src.card_model):
+            raise ValueError(
+                f"source {src.adapter!r} references unknown model profile {src.card_model!r}"
+            )
         for room_name in src.rooms:
             if room_name == "*":
                 raise ValueError("'*' cannot be referenced by a source")
@@ -290,6 +489,23 @@ def validate_config(cfg: Config) -> None:
                     f"without persona file {room.persona}"
                 )
 
+    for section, key in (
+        ("card_gen", "model_profile"),
+        ("entity_resolve", "judge_profile"),
+        ("last24_summary", "model_profile"),
+        ("midlayer", "model_profile"),
+    ):
+        sec = cfg.settings.get(section)
+        if not isinstance(sec, dict) or key not in sec or sec[key] is None:
+            continue
+        ref = sec[key]
+        if not isinstance(ref, str) or not ref.strip():
+            raise ValueError(f"settings.{section}.{key} must be a non-empty string")
+        if not cfg.has_model_profile(ref.strip()):
+            raise ValueError(
+                f"settings.{section}.{key} references unknown model profile {ref!r}"
+            )
+
 
 def from_dicts(
     rooms_data: dict[str, Any],
@@ -309,11 +525,14 @@ def from_dicts(
 
     rooms = tuple(_parse_room(item, base_dir=base_dir) for item in raw_rooms)
     sources = tuple(_parse_source(item, base_dir=base_dir) for item in raw_sources)
+    settings_dict = dict(settings_data or {})
+    profiles = parse_model_profiles(settings_dict)
     cfg = Config(
         rooms=rooms,
         source_configs=sources,
-        settings=dict(settings_data or {}),
+        settings=settings_dict,
         base_dir=base_dir,
+        model_profiles=profiles,
     )
     if validate:
         validate_config(cfg)
@@ -350,21 +569,6 @@ def load(
         base_dir=resolved_base,
         validate=validate,
     )
-
-
-# ── Model access helpers ─────────────────────────────────────────────────────
-
-def model_provider(settings: dict[str, Any] | None = None) -> str:
-    s = settings if settings is not None else load_settings()
-    return str(s.get("model_access", {}).get("provider", "cli"))
-
-
-def custom_cli_cmd(
-    model_name: str, settings: dict[str, Any] | None = None
-) -> str | None:
-    s = settings if settings is not None else load_settings()
-    tpl = s.get("model_access", {}).get("cli_cmd", "")
-    return tpl.replace("{model}", model_name) if tpl else None
 
 
 # ── Names & tag stop-lists (no module-level cache) ───────────────────────────

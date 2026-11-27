@@ -113,10 +113,6 @@ class SearchAndPolicyTest(unittest.TestCase):
             with self.assertRaises(TypeError):
                 retrieval.communities(self.conn, bad_view)  # type: ignore[arg-type]
             with self.assertRaises(TypeError):
-                retrieval.wander(self.conn, bad_view)  # type: ignore[arg-type]
-            with self.assertRaises(TypeError):
-                retrieval.recent(self.conn, bad_view)  # type: ignore[arg-type]
-            with self.assertRaises(TypeError):
                 retrieval.trajectory(self.conn, bad_view, ["a#1"])  # type: ignore[arg-type]
 
     def test_and_hits_rank_before_or_fill(self):
@@ -267,32 +263,134 @@ class TrajectoryAndCommunitiesTest(unittest.TestCase):
         vis_all = retrieval.communities(self.conn, View.ALL)
         self.assertEqual({c.cluster_id for c in vis_all}, {"cA", "cB"})
 
-    def test_cli_requires_viewer_and_branch_uses_trajectory(self):
+    def test_cli_requires_viewer_and_removes_branch_flag(self):
         self.add_node("node-a")
         self.add_node("node-child", "node-a")
         self.add_tree_card("a#1", "tree-a", ["node-a"], "opening context", turns=(1, 1))
         self.add_tree_card("a#2", "tree-a", ["node-child"], "needle hit", turns=(2, 2))
+        self.conn.execute(
+            "INSERT INTO clusters (cluster_id, summary, parent_cluster_id, level) VALUES ('c-tree', 'Needle Branch', NULL, 1)"
+        )
+        self.conn.execute("INSERT INTO cluster_members (card_id, cluster_id, role) VALUES ('a#1', 'c-tree', 'primary')")
+        self.conn.execute("INSERT INTO cluster_members (card_id, cluster_id, role) VALUES ('a#2', 'c-tree', 'primary')")
         self.conn.commit()
 
-        # Omitting --viewer / NEROLI_VIEWER fails usage
-        with mock.patch.dict("os.environ", {"NEROLI_VIEWER": ""}, clear=False), \
-             mock.patch("sys.stderr", io.StringIO()), \
-             self.assertRaises(SystemExit) as cm:
-            retrieval._main(["--db", str(self.path), "needle"])
-        self.assertNotEqual(cm.exception.code, 0)
-
-        stdout = io.StringIO()
-        with mock.patch("sys.stdout", stdout):
-            retrieval._main(
-                ["--db", str(self.path), "--viewer", "roomA", "--readonly", "needle", "--branch", "--expand", "1"]
+        # Inside a registered room directory, cwd longest-prefix inference supplies --viewer
+        import config
+        with tempfile.TemporaryDirectory() as tmp_root:
+            base = Path(tmp_root)
+            outer_dir = base / "yard"
+            inner_dir = outer_dir / "sub"
+            nested_cwd = inner_dir / "notes"
+            nested_cwd.mkdir(parents=True)
+            cfg = config.from_dicts(
+                {
+                    "rooms": [
+                        {"name": "outer", "dir": str(outer_dir)},
+                        {"name": "roomA", "dir": str(inner_dir)},
+                    ]
+                },
+                base_dir=base,
             )
-        output = stdout.getvalue()
-        self.assertIn("最小轨迹 2 张", output)
-        self.assertIn("📄 a#1", output)
-        self.assertIn("📄 a#2", output)
-        self.assertIn("== a#1 ==", output)
-        self.assertNotIn("== a#2 ==", output)
+            with mock.patch("config.load", return_value=cfg), \
+                 mock.patch.dict("os.environ", {"NEROLI_VIEWER": ""}, clear=False), \
+                 mock.patch.object(retrieval.Path, "cwd", return_value=nested_cwd):
+                self.assertEqual(retrieval._infer_viewer_from_cwd(), "roomA")
+                self.assertIsNone(retrieval._infer_viewer_from_cwd(base))
+                cwd_out = io.StringIO()
+                with mock.patch("sys.stdout", cwd_out):
+                    retrieval._main(
+                        ["--db", str(self.path), "--readonly", "needle", "--expand", "1"]
+                    )
+                self.assertIn("a#2", cwd_out.getvalue())
+
+        # --branch CLI flag was removed in favor of dynamic cluster platters
+        with mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                retrieval._main(
+                    ["--db", str(self.path), "--viewer", "roomA", "--readonly", "needle", "--branch"]
+                )
+
+        # CLI --cluster renders cluster platter + expanded card and respects --readonly
+        cl_out = io.StringIO()
+        with mock.patch("sys.stdout", cl_out):
+            retrieval._main(
+                ["--db", str(self.path), "--viewer", "roomA", "--readonly", "--cluster", "c-tree", "--expand", "1"]
+            )
+        self.assertIn("📁 [c-tree] 2卡", cl_out.getvalue())
+        self.assertIn("== a#1 ==", cl_out.getvalue())
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM card_access").fetchone()[0], 0)
+
+        # Omitting --viewer / NEROLI_VIEWER outside registered rooms defaults to share-only with a notice
+        self.add_tree_card("a#priv", "tree-priv", ["node-a"], "needle priv", share="", turns=(3, 3))
+        self.conn.commit()
+        with tempfile.TemporaryDirectory() as non_room_dir, \
+             mock.patch.dict("os.environ", {"NEROLI_VIEWER": ""}, clear=False), \
+             mock.patch.object(retrieval.Path, "cwd", return_value=Path(non_room_dir)):
+            share_out = io.StringIO()
+            share_err = io.StringIO()
+            with mock.patch("sys.stdout", share_out), mock.patch("sys.stderr", share_err):
+                retrieval._main(["--db", str(self.path), "--readonly", "needle", "--expand", "1"])
+            self.assertIn("仅看各房 share", share_err.getvalue())
+            self.assertIn("a#2", share_out.getvalue())
+            self.assertNotIn("a#priv", share_out.getvalue())
+            self.assertNotIn("priv-a#2", share_out.getvalue())
+
+    def test_stopwords_filtered_dynamic_branch_and_cli_mcp_parity(self):
+        import mcp_server
+
+        self.add_node("n-m1")
+        self.add_node("n-m2", "n-m1")
+        self.add_node("n-m3", "n-m1")
+        self.add_node("n-m4", "n-m1")
+        self.add_node("n-s1")
+        self.add_tree_card("m#1", "sm", ["n-m1"], "开场背景", share="今天去医院挂号", turns=(1, 1))
+        self.add_tree_card("m#2", "sm", ["n-m2"], "无关琐事", share="上次顺便买了水", turns=(2, 2))
+        self.add_tree_card("m#3", "sm", ["n-m3"], "关键诊断", share="医院检查抽血结果很关键", turns=(3, 3))
+        self.add_tree_card("m#4", "sm", ["n-m4"], "后续跟进", share="回家休息观察", turns=(4, 4))
+        self.add_tree_card("s#1", "ss", ["n-s1"], "随口一提", share="上次聊到别的计划", turns=(1, 1))
+        self.conn.execute(
+            "INSERT INTO clusters (cluster_id, summary, parent_cluster_id, level) VALUES ('c-main', '医院检查', NULL, 1)"
+        )
+        self.conn.execute(
+            "INSERT INTO clusters (cluster_id, summary, parent_cluster_id, level) VALUES ('c-side', '零碎杂项', NULL, 1)"
+        )
+        for cid in ("m#1", "m#2", "m#3", "m#4"):
+            self.conn.execute("INSERT INTO cluster_members (card_id, cluster_id, role) VALUES (?, 'c-main', 'primary')", (cid,))
+        self.conn.execute("INSERT INTO cluster_members (card_id, cluster_id, role) VALUES ('s#1', 'c-side', 'primary')")
+        self.conn.executemany(
+            "INSERT INTO card_salience (card_id, salience, is_key, pick_round, cluster_size, model) VALUES (?, ?, ?, ?, 4, 'test')",
+            [
+                ("m#1", -0.4, 0, None),
+                ("m#2", -2.5, 0, None),
+                ("m#3", 2.0, 1, 1),
+                ("m#4", -2.0, 0, None),
+            ],
+        )
+        self.conn.commit()
+
+        # Stopwords ("上次", "怎么", "的") must not surface unrelated c-side, and weak/non-matching m#2 stays folded
+        cli_buf = io.StringIO()
+        with mock.patch("sys.stdout", cli_buf):
+            retrieval._main(
+                ["--db", str(self.path), "--viewer", "roomA", "--readonly", "上次 怎么 去 医院 的", "--expand", "2"]
+            )
+        cli_text = cli_buf.getvalue()
+        self.assertIn("📁 [c-main]", cli_text)
+        self.assertNotIn("📁 [c-side]", cli_text)
+        self.assertIn("… 折叠 1 张过程卡", cli_text)
+        self.assertNotIn("m#2", cli_text)
+        self.assertIn("== m#3 ==", cli_text)
+        self.assertIn("== m#1 ==", cli_text)
+
+        # CLI and MCP return the exact same text
+        mcp_res = mcp_server.call_tool(
+            self.conn,
+            "roomA",
+            "neroli_recall",
+            {"viewer": "roomA", "query": "上次 怎么 去 医院 的", "expand": 2},
+        )
+        self.assertEqual(mcp_res["content"][0]["text"], cli_text.rstrip("\n"))
 
 
 class CardRawAndSiblingsTest(unittest.TestCase):
@@ -396,17 +494,149 @@ class WanderAndRecentTest(unittest.TestCase):
 
     def test_cold_first_seed_determinism_and_recent_rooms(self):
         view_a = parse_view("roomA")
-        hits_1 = retrieval.wander(self.conn, view_a, limit=10, seed=42)
-        hits_2 = retrieval.wander(self.conn, view_a, limit=10, seed=42)
-        self.assertEqual([h.card_id for h in hits_1], [h.card_id for h in hits_2])
-        self.assertNotIn("new#1", [h.card_id for h in hits_1])
-        self.assertEqual(hits_1[-1].card_id, "old#1")
-        why = {h.card_id: h.why for h in hits_1}
+        res1 = retrieval.recall_platter(
+            self.conn, view_a, select="sample", max_lines=10, seed=42, expand=0
+        )
+        res2 = retrieval.recall_platter(
+            self.conn, view_a, select="sample", max_lines=10, seed=42, expand=0
+        )
+        hits_1 = res1["cards"]
+        hits_2 = res2["cards"]
+        self.assertEqual([h["card_id"] for h in hits_1], [h["card_id"] for h in hits_2])
+        self.assertNotIn("new#1", [h["card_id"] for h in hits_1])
+        self.assertEqual(hits_1[-1]["card_id"], "old#1")
+        why = {h["card_id"]: h["why"] for h in hits_1}
         self.assertEqual(why["old#2"], "还没翻过")
         self.assertEqual(why["old#1"], "翻过 2 次")
 
-        recent_b = retrieval.recent(self.conn, view_a, rooms=["roomB"], limit=10)
-        self.assertEqual([h.card_id for h in recent_b], ["b#1"])
+        browse_b = retrieval.recall_platter(
+            self.conn, view_a, since="2125-01-01", rooms=["roomB"], expand=0
+        )
+        self.assertEqual(browse_b["total_cards"], 1)
+        self.assertEqual(browse_b["lines"][0]["timeline"][0]["card_id"], "b#1")
+
+
+class PackedVectorHybridAndPlatterGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.conn, self.path = _tmp_conn()
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.cache_dir = Path(self.tmp_dir.name)
+        db.insert_card(
+            self.conn,
+            _card("a#1", headline="咖啡店日常", share="喝美式和聊天", private="roomA secret", room="roomA"),
+        )
+        db.insert_card(
+            self.conn,
+            _card("b#1", headline="跨房笔记", share="普通记录", private="星云密语", room="roomB", session="s2"),
+        )
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.path.unlink(missing_ok=True)
+        self.tmp_dir.cleanup()
+
+    def test_packed_npz_respects_full_vector_and_auto_rrf(self):
+        import json
+        import embedding
+
+        cfg_patch = {"embedding": {"backend": "api", "model": "BAAI/bge-m3"}}
+        with mock.patch("config.load_settings", return_value=cfg_patch), \
+             mock.patch.object(embedding, "CACHE_DIR", self.cache_dir):
+            # Populate disk json caches first (full for a#1, both full & share for b#1)
+            embedding._cache_key("api", "BAAI/bge-m3", "咖啡店日常\n喝美式和聊天\nroomA secret").write_text(
+                json.dumps([0.9, 0.1]), encoding="utf-8"
+            )
+            embedding._cache_key("api", "BAAI/bge-m3", "跨房笔记\n普通记录\n星云密语").write_text(
+                json.dumps([1.0, 0.0]), encoding="utf-8"  # FULL_VECTOR blocked for roomA
+            )
+            embedding._cache_key("api", "BAAI/bge-m3", "跨房笔记\n普通记录").write_text(
+                json.dumps([0.0, 1.0]), encoding="utf-8"  # share vector orthogonal to query [1, 0]
+            )
+            packed = embedding.pack_vector_index(self.conn)
+            self.assertEqual(packed["full_count"], 2)
+            self.assertEqual(packed["share_count"], 1)
+
+            with mock.patch.object(embedding, "get_embedding", return_value=[1.0, 0.0]):
+                sem_a = retrieval.search(self.conn, parse_view("roomA"), "密语", mode="semantic", limit=5)
+                self.assertEqual(sem_a[0].card_id, "a#1")
+                b_hit_for_a = next(h for h in sem_a if h.card_id == "b#1")
+                self.assertLess(b_hit_for_a.score, 0.2)
+
+                sem_b = retrieval.search(self.conn, parse_view("roomB"), "密语", mode="semantic", limit=5)
+                self.assertEqual(sem_b[0].card_id, "b#1")
+                self.assertGreater(sem_b[0].score, 0.99)
+
+                # Hybrid auto fuses exact keyword + semantic cleanly
+                diag = retrieval.SearchDiagnostics()
+                auto_hits = retrieval.search(
+                    self.conn, parse_view("roomA"), "美式", mode="auto", limit=5, diagnostics=diag
+                )
+                self.assertEqual(auto_hits[0].card_id, "a#1")
+                self.assertGreaterEqual(diag.semantic_count, 1)
+
+    def test_new_platter_apis_reject_non_view(self):
+        for bad in (None, "roomA", ["roomA"]):
+            with self.assertRaises(TypeError):
+                retrieval.recall_platter(self.conn, bad)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                retrieval.cluster_view(self.conn, bad)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                retrieval.card_metadata(self.conn, bad, "a#1")  # type: ignore[arg-type]
+
+    def test_recall_platter_and_cli_optional_include_raw(self):
+        self.conn.execute(
+            """
+            INSERT INTO conversation_nodes
+            (node_id, source, room, native_node_id, parent_node_id,
+             occurred_at, kind, source_type, role, text, message_json)
+            VALUES ('n-a1', 'porch', 'roomA', 'n-a1', NULL,
+                    '2026-07-01T12:00:00Z', 'message', 'message', 'user',
+                    '美式加冰原文', '{}')
+            """
+        )
+        self.conn.execute(
+            "INSERT INTO card_nodes (card_id, node_id, position) VALUES ('a#1', 'n-a1', 1)"
+        )
+        self.conn.commit()
+
+        view_a = parse_view("roomA")
+        view_b = parse_view("roomB")
+
+        default_out = retrieval.recall_platter(self.conn, view_a, query="美式", expand=1)
+        self.assertEqual([c.card_id for c in default_out["expanded_cards"]], ["a#1"])
+        self.assertIsNone(default_out["expanded_cards"][0].raw)
+        self.assertIsNone(default_out["expanded_cards"][0].raw_unavailable)
+
+        owned_raw = retrieval.recall_platter(
+            self.conn, view_a, query="美式", expand=1, include_raw=True
+        )
+        self.assertEqual(
+            [t.text for t in owned_raw["expanded_cards"][0].raw],
+            ["美式加冰原文"],
+        )
+
+        cross_raw = retrieval.recall_platter(
+            self.conn, view_b, query="美式", expand=1, include_raw=True
+        )
+        self.assertIsNone(cross_raw["expanded_cards"][0].raw)
+        self.assertIn("switch viewer", cross_raw["expanded_cards"][0].raw_unavailable)
+
+        out_no_raw = io.StringIO()
+        with mock.patch("sys.stdout", out_no_raw):
+            retrieval._main(
+                ["--db", str(self.path), "--viewer", "roomA", "--readonly", "美式", "--expand", "1"]
+            )
+        self.assertNotIn("── 原文", out_no_raw.getvalue())
+        self.assertNotIn("美式加冰原文", out_no_raw.getvalue())
+
+        out_with_raw = io.StringIO()
+        with mock.patch("sys.stdout", out_with_raw):
+            retrieval._main(
+                ["--db", str(self.path), "--viewer", "roomA", "--readonly", "美式", "--expand", "1", "--raw"]
+            )
+        self.assertIn("── 原文", out_with_raw.getvalue())
+        self.assertIn("美式加冰原文", out_with_raw.getvalue())
 
 
 if __name__ == "__main__":

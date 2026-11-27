@@ -19,16 +19,16 @@ if [[ "$MODE" != "ingest" ]]; then
   exit 2
 fi
 
-# 监听所有启用 watch=true 的 Claude Code 项目目录（来源配置：config/rooms.json -> sources）。
+# 监听所有启用 watch=true 的文件来源目录（来源配置：config/rooms.json -> sources）。
 DIRS=()
 while IFS= read -r dir; do
   [[ -z "$dir" ]] && continue
   mkdir -p "$dir"
   DIRS+=("$dir")
-done < <(python3 "$CLI" config sources --adapter claude-code --watch)
+done < <(python3 "$CLI" config sources --watch)
 
 if (( ${#DIRS[@]} == 0 )); then
-  echo "[watch:$MODE] 没有启用 watch=true 的 Claude Code 源；退出待命"
+  echo "[watch:$MODE] 没有启用 watch=true 的文件源；退出待命"
   exit 0
 fi
 

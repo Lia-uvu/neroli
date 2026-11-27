@@ -1,29 +1,25 @@
-"""Midlayer 模块（一）：夜间树快照 + 叶子层身份匹配 + 新卡驱动的树变化报告 + heat 渲染。
+"""Midlayer 模块（一）：夜间树快照 + 叶子层身份匹配 + 多尺度海马体全景树渲染。
 
-纯 SQL + 集合运算，不需要模型。设计见 docs/proposal-20260702-midlayer-tree-privacy.md
-「未决 1 / 未决 2」。
+纯 SQL + 集合运算，不需要模型。
 
 职责边界：本模块只读 clusters / cluster_members / cards / card_tags / tag_entity_map /
-entities，写自己的 tree_snapshots / tree_snapshot_members；只依赖 db / config / timefmt。
-不 import Index（graph/community/embedding）——社区标签自带一条带可见性过滤的实体聚合
-SQL（宁可重复一小段，不跨模块 import，见 ARCHITECTURE.md 边界规则）。
-
-每晚 rebuild-index 之后 snapshot() 把当前树原样拷成「今夜」。lineage() 对昨夜/今夜的
-叶子做 containment 匹配（overlap(O→N)=|O∩N|/|O|，primary 成员），给每个今夜叶归因
-来源线。render_report() 以**新卡驱动**拼《树变化报告》喂给夜间 curator——只报今晚有新卡
-（默认晚于上次快照夜；curator 改用上次成功 digest 夜）的叶子，lineage 只作尾注身份线索，
-不定义「新」。
-diff() 保留供 dry-run 的拓扑统计（new/continued/merged/split），报告不再用它。
+entities / card_salience / card_access，写自己的 tree_snapshots / tree_snapshot_members；
+只依赖 db / config / policy / timefmt，不 import Index（graph/community/embedding）。
 """
 from __future__ import annotations
 
 import datetime as dt
+import math
+import re
 import sqlite3
+from collections import Counter
+from typing import Any
+from zoneinfo import ZoneInfo
 
 import policy
-from config import load_settings, stop_tags
+from config import Config, load_settings, stop_tags
 from policy import Field, View, parse_view
-from timefmt import configured_timezone, format_local_timestamp
+from timefmt import configured_timezone
 
 
 def _midlayer_thresholds() -> tuple[float, float]:
@@ -31,15 +27,22 @@ def _midlayer_thresholds() -> tuple[float, float]:
     return float(ml.get("home_min", 0.5)), float(ml.get("split_min", 0.3))
 
 
-def tonight_night() -> str:
+def tonight_night(*, cfg: Config | None = None) -> str:
     """今夜的本地日期字符串（如 2026-07-03）。night 一律用本地时区。"""
-    return dt.datetime.now(configured_timezone()).strftime("%Y-%m-%d")
+    if cfg is not None and isinstance(cfg.settings, dict) and cfg.settings.get("timezone"):
+        tz = ZoneInfo(str(cfg.settings["timezone"]))
+    else:
+        tz = configured_timezone()
+    return dt.datetime.now(tz).strftime("%Y-%m-%d")
 
 
 # ---- 快照 ----
 
-def snapshot(conn: sqlite3.Connection, night: str | None = None,
-             keep_nights: int | None = None) -> dict:
+def snapshot(
+    conn: sqlite3.Connection,
+    night: str | None = None,
+    keep_nights: int | None = None,
+) -> dict:
     """把当前 clusters / cluster_members 原样拷成 night 的快照，并清理过期夜。
 
     同夜重跑幂等（先删该夜再拷）。keep_nights 缺省读 settings.midlayer.snapshot_keep_nights。
@@ -73,8 +76,12 @@ def snapshot(conn: sqlite3.Connection, night: str | None = None,
         "SELECT COUNT(*) AS n FROM tree_snapshot_members WHERE night = ? AND role='primary'",
         (night,),
     ).fetchone()["n"]
-    return {"night": night, "clusters": n_clusters, "primary_members": n_members,
-            "pruned_nights": pruned}
+    return {
+        "night": night,
+        "clusters": n_clusters,
+        "primary_members": n_members,
+        "pruned_nights": pruned,
+    }
 
 
 def _prune_snapshots(conn: sqlite3.Connection, keep_nights: int) -> list[str]:
@@ -88,9 +95,12 @@ def _prune_snapshots(conn: sqlite3.Connection, keep_nights: int) -> list[str]:
 
 def snapshot_nights(conn: sqlite3.Connection) -> list[str]:
     """已有快照的夜，新到旧。"""
-    return [r["night"] for r in conn.execute(
-        "SELECT DISTINCT night FROM tree_snapshots ORDER BY night DESC"
-    ).fetchall()]
+    return [
+        r["night"]
+        for r in conn.execute(
+            "SELECT DISTINCT night FROM tree_snapshots ORDER BY night DESC"
+        ).fetchall()
+    ]
 
 
 def prev_night(conn: sqlite3.Connection, night: str) -> str | None:
@@ -105,7 +115,8 @@ def prev_night(conn: sqlite3.Connection, night: str) -> str | None:
 def _leaf_members(conn: sqlite3.Connection, night: str) -> dict[str, set[str]]:
     """该夜每个叶子（快照内无子）的 primary 成员集合。"""
     leaves = {
-        r["cluster_id"] for r in conn.execute(
+        r["cluster_id"]
+        for r in conn.execute(
             """
             SELECT cluster_id FROM tree_snapshots s
             WHERE night = ? AND NOT EXISTS (
@@ -127,20 +138,13 @@ def _leaf_members(conn: sqlite3.Connection, night: str) -> dict[str, set[str]]:
 
 
 def diff(conn: sqlite3.Connection, night: str, prev: str) -> dict:
-    """昨夜(prev) → 今夜(night) 的叶子层事件。
-
-    overlap(O→N) = |O∩N| / |O|（primary 成员，containment 抗增长）。
-    - new       : 今夜叶 N 没有任何昨夜叶 O 主要落入（无 O 以 N 为归宿）
-    - continued : 一对一，附新增卡 id
-    - merged    : ≥2 个昨夜叶 O 主要落入同一今夜叶 N
-    - split     : 一个昨夜叶 O 的成员分到 ≥2 个今夜叶 N（各占 O 的 ≥SPLIT_MIN）
-    """
+    """昨夜(prev) → 今夜(night) 的叶子层事件。"""
     home_min, split_min = _midlayer_thresholds()
     old = _leaf_members(conn, prev)
     new = _leaf_members(conn, night)
 
-    home: dict[str, str | None] = {}          # O -> 归宿 N（或 None 打散）
-    split_targets: dict[str, list[str]] = {}   # O -> 各占 ≥SPLIT_MIN 的 N 列表
+    home: dict[str, str | None] = {}
+    split_targets: dict[str, list[str]] = {}
     for o, o_members in old.items():
         best_n, best_ov = None, 0.0
         targets = []
@@ -164,26 +168,22 @@ def diff(conn: sqlite3.Connection, night: str, prev: str) -> dict:
 
     events: dict[str, list] = {"new": [], "continued": [], "merged": [], "split": []}
     for n, n_members in new.items():
-        os = sorted(homes_by_n.get(n, []))
-        if not os:
+        os_list = sorted(homes_by_n.get(n, []))
+        if not os_list:
             events["new"].append({"cluster_id": n, "members": sorted(n_members)})
-        elif len(os) == 1:
-            o = os[0]
+        elif len(os_list) == 1:
+            o = os_list[0]
             added = sorted(n_members - old[o])
             events["continued"].append({"cluster_id": n, "from": o, "added": added})
         else:
-            events["merged"].append({"cluster_id": n, "from": os})
+            events["merged"].append({"cluster_id": n, "from": os_list})
     for o, targets in split_targets.items():
         events["split"].append({"cluster_id": o, "into": targets})
     return events
 
 
 def lineage(conn: sqlite3.Connection, night: str, prev: str) -> dict[str, list[tuple[str, float]]]:
-    """每个今夜叶 N 的来源线：[(昨夜叶 O, 占比 |O∩N|/|O|), ...]，占比降序。空=新线。
-
-    只做身份归因，**不定义「新」**——一条线新不新由 render_report 按 fresh 卡判定，
-    这里的占比只是给 curator 对上 prev-digest 里旧线的线索（不再靠 HOME_MIN 二分）。
-    """
+    """每个今夜叶 N 的来源线：[(昨夜叶 O, 占比 |O∩N|/|O|), ...]，占比降序。空=新线。"""
     old = _leaf_members(conn, prev)
     new = _leaf_members(conn, night)
     out: dict[str, list[tuple[str, float]]] = {}
@@ -199,52 +199,11 @@ def lineage(conn: sqlite3.Connection, night: str, prev: str) -> dict[str, list[t
 
 
 def _fresh_cutoff(prev: str) -> str:
-    """fresh 分界：prev 快照夜的次日本地零点，转 UTC ISO。
-
-    晚于此的卡 = 「上次快照以来的新卡」。用夜界而非硬 24h，跳夜补跑时不漏新卡。
-    """
-    boundary = dt.datetime.strptime(prev, "%Y-%m-%d").replace(tzinfo=configured_timezone()) + dt.timedelta(days=1)
+    """fresh 分界：prev 快照夜的次日本地零点，转 UTC ISO。"""
+    boundary = dt.datetime.strptime(prev, "%Y-%m-%d").replace(
+        tzinfo=configured_timezone()
+    ) + dt.timedelta(days=1)
     return boundary.astimezone(dt.UTC).isoformat()
-
-
-# ---- heat + 标签 ----
-
-def _subtree_card_stats(
-    conn: sqlite3.Connection,
-    night: str,
-    cluster_id: str,
-    viewer: View,
-) -> tuple[list[str], int, str]:
-    """cluster_id 子树里 viewer 可见的 primary 卡：(card_ids, n_24h, 最后活跃本地日期)。
-
-    卡时间取主库 cards.timestamp（快照只存归属，不存时间）。
-    最后活跃给绝对日期而非 7d 窗口计数：冷要有深浅，curator 才知道 digest 里哪段该衰减。
-    """
-    visible, vparams = policy.where(viewer, Field.CARD_ROW, "c")
-    rows = conn.execute(
-        f"""
-        WITH RECURSIVE sub(cluster_id) AS (
-          SELECT cluster_id FROM tree_snapshots WHERE night = ? AND cluster_id = ?
-          UNION ALL
-          SELECT s.cluster_id FROM tree_snapshots s
-          JOIN sub ON s.parent_cluster_id = sub.cluster_id
-          WHERE s.night = ?
-        )
-        SELECT DISTINCT c.card_id, c.timestamp
-        FROM tree_snapshot_members m
-        JOIN cards c ON c.card_id = m.card_id
-        WHERE m.night = ? AND m.role = 'primary'
-          AND m.cluster_id IN (SELECT cluster_id FROM sub)
-          AND {visible}
-        """,
-        (night, cluster_id, night, night, *vparams),
-    ).fetchall()
-    now = dt.datetime.now(dt.UTC)
-    c24 = (now - dt.timedelta(hours=24)).isoformat()
-    card_ids = [r["card_id"] for r in rows]
-    n24 = sum(1 for r in rows if r["timestamp"] and r["timestamp"] >= c24)
-    latest = max((r["timestamp"] for r in rows if r["timestamp"]), default=None)
-    return card_ids, n24, _local_date(latest)
 
 
 def _local_date(ts: str | None) -> str:
@@ -252,7 +211,7 @@ def _local_date(ts: str | None) -> str:
     if not ts:
         return "—"
     try:
-        parsed = dt.datetime.fromisoformat(ts)
+        parsed = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
     except ValueError:
         return ts[:10]
     if parsed.tzinfo is None:
@@ -260,29 +219,8 @@ def _local_date(ts: str | None) -> str:
     return parsed.astimezone(configured_timezone()).strftime("%Y-%m-%d")
 
 
-def _access_by_card(conn: sqlite3.Connection, since: str) -> dict[str, tuple[int, dict[str, int]]]:
-    """card_access 里 since 之后的取用计数（只认 source='search'）：card_id → (总次数, {viewer: 次数})。
-
-    取用热的原始事实层。表可能尚未建（旧库没跑 008），容错返回空。
-    """
-    try:
-        rows = conn.execute(
-            "SELECT card_id, viewer, COUNT(*) AS n FROM card_access "
-            "WHERE source = 'search' AND ts >= ? GROUP BY card_id, viewer",
-            (since,),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return {}
-    out: dict[str, tuple[int, dict[str, int]]] = {}
-    for r in rows:
-        total, by = out.get(r["card_id"], (0, {}))
-        by[r["viewer"] or "?"] = r["n"]
-        out[r["card_id"]] = (total + r["n"], by)
-    return out
-
-
 def _visible_label(conn: sqlite3.Connection, card_ids: list[str], topn: int = 4) -> str:
-    """从给定（已按 viewer 过滤的）卡的实体重新聚合社区标签。~15 行本地 SQL。"""
+    """从给定（已按 viewer 过滤的）卡的实体重新聚合社区标签。"""
     if not card_ids:
         return "(空)"
     ph = ",".join("?" for _ in card_ids)
@@ -303,20 +241,71 @@ def _visible_label(conn: sqlite3.Connection, card_ids: list[str], topn: int = 4)
     return " ".join(f"{r['ent']}({r['c']})" for r in rows) or "(无实体)"
 
 
-def _card_headlines(conn: sqlite3.Connection, card_ids: list[str], limit: int = 3) -> list[str]:
-    """取若干卡的 headline 作样例，**保持传入顺序**（调用方已按时间倒序、按 viewer 过滤）。"""
-    if not card_ids:
-        return []
-    sample = card_ids[:limit]
-    ph = ",".join("?" for _ in sample)
-    rows = conn.execute(
-        f"SELECT card_id, headline FROM cards WHERE card_id IN ({ph})", sample
-    ).fetchall()
-    by = {r["card_id"]: r["headline"] for r in rows}
-    return [by[cid] for cid in sample if by.get(cid)]
+# ---- 多尺度海马体全景树 ----
+
+def _parse_utc(ts: str | None) -> dt.datetime | None:
+    if not ts:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.UTC)
+    return parsed.astimezone(dt.UTC)
 
 
-# ---- 报告 ----
+def _clean_summary_tags(summary: str, topn: int) -> str:
+    parts = [re.sub(r"\(\d+\)", "", w).strip() for w in (summary or "").split()]
+    cleaned = [p for p in parts if p][:topn]
+    return "/".join(cleaned) or "(无标签)"
+
+
+def _load_visible_card_entities(
+    conn: sqlite3.Connection, viewer: View
+) -> dict[str, list[str]]:
+    """一次性按 viewer 权限加载可见卡片的去重规范实体，避免跨房泄露私有 tag。"""
+    vis_sql, vis_params = policy.where(viewer, Field.CARD_ROW, "c")
+    stop = sorted(stop_tags())
+    stop_clause = ""
+    params: list[Any] = list(vis_params)
+    if stop:
+        stop_ph = ",".join("?" for _ in stop)
+        stop_clause = f" AND lower(e.canonical_name) NOT IN ({stop_ph})"
+        params.extend(stop)
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT ct.card_id, e.canonical_name AS ent
+            FROM card_tags ct
+            JOIN cards c ON c.card_id = ct.card_id
+            JOIN tag_entity_map map ON map.tag = ct.tag
+            JOIN entities e ON e.entity_id = map.entity_id
+            WHERE {vis_sql}{stop_clause}
+            """,
+            params,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    out: dict[str, list[str]] = {}
+    for r in rows:
+        out.setdefault(r["card_id"], []).append(r["ent"])
+    return out
+
+
+def _load_access_events(conn: sqlite3.Connection) -> dict[str, list[tuple[str, str]]]:
+    """读取 card_access 取用事件（只认 source='search'）。缺表时容错返回空。"""
+    try:
+        rows = conn.execute(
+            "SELECT card_id, viewer, ts FROM card_access WHERE source = 'search'"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    out: dict[str, list[tuple[str, str]]] = {}
+    for r in rows:
+        out.setdefault(r["card_id"], []).append((r["ts"] or "", r["viewer"] or ""))
+    return out
+
 
 def render_report(
     conn: sqlite3.Connection,
@@ -324,184 +313,593 @@ def render_report(
     viewer: View = View.ALL,
     fresh_after_night: str | None = None,
     fresh_from_success: bool = False,
+    *,
+    now: dt.datetime | None = None,
 ) -> str:
-    """《树变化报告》：顶层社区 heat + 昨夜/今夜叶子事件。条目式，喂模型用。
-
-    viewer 过滤：只统计/展示可见卡，标签从可见卡重聚合，整卡不可见的社区整行不出现。
-    首夜无昨夜快照时标「基线夜」，只出 heat。
-    """
+    """多尺度海马体全景树：幂律时间衰减 + 7日局部高峰 + 同期共爆树割 + 亲历加权 + 远近景深虚化。"""
     night = night or tonight_night()
-    if not conn.execute(
-        "SELECT 1 FROM tree_snapshots WHERE night = ? LIMIT 1", (night,)
-    ).fetchone():
-        return f"（无 {night} 的树快照，先跑 --curate-snapshot）"
+    now_utc = _parse_utc(now.isoformat()) if now is not None else dt.datetime.now(dt.UTC)
+    assert now_utc is not None
+
+    cluster_rows = conn.execute(
+        "SELECT cluster_id, parent_cluster_id, level, summary FROM clusters"
+    ).fetchall()
+    if not cluster_rows:
+        return f"（{night} 尚无聚类树数据）\n"
+
+    clusters: dict[str, dict[str, Any]] = {r["cluster_id"]: dict(r) for r in cluster_rows}
+    children: dict[str | None, list[str]] = {}
+    for cid, c in clusters.items():
+        children.setdefault(c["parent_cluster_id"], []).append(cid)
+
+    vis_sql, vis_params = policy.where(viewer, Field.CARD_ROW, "c")
+    has_salience = True
+    try:
+        card_rows = conn.execute(
+            f"""
+            SELECT cm.cluster_id, c.card_id, c.timestamp, c.headline, c.room,
+                   cs.salience, cs.is_key
+            FROM cluster_members cm
+            JOIN cards c ON c.card_id = cm.card_id
+            LEFT JOIN card_salience cs ON cs.card_id = c.card_id
+            WHERE cm.role = 'primary' AND {vis_sql}
+            ORDER BY c.timestamp ASC, c.card_id ASC
+            """,
+            vis_params,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        has_salience = False
+        card_rows = conn.execute(
+            f"""
+            SELECT cm.cluster_id, c.card_id, c.timestamp, c.headline, c.room,
+                   NULL AS salience, NULL AS is_key
+            FROM cluster_members cm
+            JOIN cards c ON c.card_id = cm.card_id
+            WHERE cm.role = 'primary' AND {vis_sql}
+            ORDER BY c.timestamp ASC, c.card_id ASC
+            """,
+            vis_params,
+        ).fetchall()
+
+    if not card_rows:
+        return f"（{night} 对当前视角尚无可见记忆卡）\n"
+
+    direct_cards: dict[str, list[dict[str, Any]]] = {}
+    for r in card_rows:
+        row_dict = dict(r)
+        if not has_salience:
+            row_dict["salience"] = None
+            row_dict["is_key"] = None
+        direct_cards.setdefault(row_dict["cluster_id"], []).append(row_dict)
+
+    card_entities = _load_visible_card_entities(conn, viewer)
+    acc_by_card = _load_access_events(conn)
 
     prev = prev_night(conn, night)
-    # fresh 默认以上次快照为界；curator 可传最近一次成功 digest 夜，确保失败夜的新卡
-    # 不会因为快照已经推进而永久漏掉。
     fresh_baseline = fresh_after_night if fresh_from_success else (fresh_after_night or prev)
-    acc_since = _fresh_cutoff(fresh_baseline) if fresh_baseline else (
-        dt.datetime.now(dt.UTC) - dt.timedelta(days=7)).isoformat()
-    acc = _access_by_card(conn, acc_since)
-    header = f"== 树变化 {night}"
-    header += f"（对比 {prev}）==" if prev else "（基线夜，无对比）=="
-    lines = [header, "", "顶层社区（卡数 / 24h新卡 / 最后活跃 / ↻取用）："]
-
-    tops = conn.execute(
-        "SELECT cluster_id FROM tree_snapshots WHERE night = ? AND level = 1", (night,)
-    ).fetchall()
-    top_stats = []
-    for r in tops:
-        cid = r["cluster_id"]
-        card_ids, n24, last_active = _subtree_card_stats(conn, night, cid, viewer)
-        if not card_ids:
-            continue  # 整社区不可见：整行不出现
-        n_read = sum(acc[c][0] for c in card_ids if c in acc)
-        top_stats.append((cid, len(card_ids), n24, last_active, n_read, _visible_label(conn, card_ids)))
-    top_stats.sort(key=lambda t: t[1], reverse=True)
-    for cid, total, n24, last_active, n_read, label in top_stats:
-        read_tag = f"  ↻{n_read}" if n_read else ""
-        lines.append(f"  {cid} {label}   {total}卡  +{n24}/24h  最后活跃{last_active}{read_tag}")
-
-    if not prev:
-        lines.append("")
-        lines.append("事件：基线夜，无昨夜对比。")
-        return "\n".join(lines) + "\n"
-
-    # 新卡驱动：事件 = 今晚有新卡（timestamp 晚于上次快照夜）的叶子，按新卡数排序。
-    # 拓扑无权定义「新」——lineage 只在行尾注记承接自昨夜哪条线，供 curator 对上 prev-digest。
-    lin = lineage(conn, night, prev)
-    leaves = _leaf_members(conn, night)
-    cutoff = (
+    since_cutoff = (
         _fresh_cutoff(fresh_baseline)
         if fresh_baseline
-        else "0001-01-01T00:00:00+00:00"
+        else (now_utc - dt.timedelta(hours=48)).isoformat()
     )
-    fresh_by_n = {n: _fresh_visible_cards(conn, sorted(m), viewer, cutoff)
-                  for n, m in leaves.items()}
+    # 停跑数月后重启时，防止把几个月的卡全部标成 ✦ 并撑爆折叠；只对最近 72h 内的新卡免折叠
+    recent_floor = (now_utc - dt.timedelta(hours=72)).isoformat()
+    fresh_cutoff = max(since_cutoff, recent_floor) if fresh_baseline else since_cutoff
 
-    lines.append("")
-    basis = "上次成功整理以来" if fresh_from_success else "上次快照以来"
-    lines.append(f"今晚有新卡的线（新={basis}，按新卡数排序）：")
+    def age_days(ts: str | None) -> float:
+        parsed = _parse_utc(ts)
+        if parsed is None:
+            return 180.0
+        return max(0.0, (now_utc - parsed).total_seconds() / 86400.0)
 
-    rows = []
-    for n, fresh in fresh_by_n.items():
-        if not fresh:
+    # 自底向上收集子树卡片（按 card_id 去重防重复归属）
+    sub_cards: dict[str, list[dict[str, Any]]] = {}
+
+    def get_sub_cards(cid: str) -> list[dict[str, Any]]:
+        if cid in sub_cards:
+            return sub_cards[cid]
+        seen: dict[str, dict[str, Any]] = {}
+        for c in direct_cards.get(cid, []):
+            seen[c["card_id"]] = c
+        for ch in children.get(cid, []):
+            for c in get_sub_cards(ch):
+                seen[c["card_id"]] = c
+        ordered = sorted(
+            seen.values(), key=lambda x: ((x.get("timestamp") or ""), x["card_id"])
+        )
+        sub_cards[cid] = ordered
+        return ordered
+
+    for cid in clusters:
+        get_sub_cards(cid)
+
+    def cluster_tags(cid: str, topn: int = 4) -> str:
+        cards = sub_cards.get(cid, [])
+        counts: Counter[str] = Counter()
+        for c in cards:
+            for ent in card_entities.get(c["card_id"], ()):
+                counts[ent] += 1
+        if counts:
+            top_ents = [ent for ent, _ in counts.most_common(topn)]
+            return "/".join(top_ents)
+        return _clean_summary_tags(clusters[cid]["summary"], topn)
+
+    def card_weight(c: dict[str, Any]) -> float:
+        sal_w = 1.5 if c["is_key"] else (1.0 if c["salience"] is None else 0.7)
+        room_w = 1.0 if (viewer.all_rooms or viewer.includes(c["room"])) else 0.4
+        return sal_w * room_w
+
+    def score_node(cid: str) -> dict[str, Any] | None:
+        cards = sub_cards.get(cid, [])
+        if not cards:
+            return None
+        ages = [age_days(c.get("timestamp")) for c in cards]
+        ws = [card_weight(c) for c in cards]
+        key_cnt = sum(1 for c in cards if c["is_key"])
+        fresh_cnt = sum(
+            1 for c in cards if (c.get("timestamp") or "") >= fresh_cutoff
+        )
+
+        best_peak = 0.0
+        best_peak_age = ages[-1]
+        best_peak_date = _local_date(cards[-1].get("timestamp"))
+        for i, ai in enumerate(ages):
+            dens = sum(
+                ws[j] * math.exp(-abs(ai - ages[j]) / 7.0)
+                for j in range(len(ages))
+            )
+            if dens > best_peak:
+                best_peak = dens
+                best_peak_age = ai
+                best_peak_date = _local_date(cards[i].get("timestamp"))
+
+        act_w = sum(w * ((1.0 + a / 10.0) ** -0.45) for w, a in zip(ws, ages))
+        read_cnt = 0
+        act_r = 0.0
+        latest_read_age = 9999.0
+        for c in cards:
+            for ats, acc_viewer in acc_by_card.get(c["card_id"], ()):
+                read_cnt += 1
+                ra = age_days(ats)
+                if ra < latest_read_age:
+                    latest_read_age = ra
+                rw = (
+                    1.5
+                    if (
+                        viewer.all_rooms
+                        or acc_viewer == "*"
+                        or viewer.includes(acc_viewer)
+                    )
+                    else 0.6
+                )
+                act_r += rw * ((1.0 + ra / 10.0) ** -0.45)
+
+        peak_decayed = best_peak * ((1.0 + best_peak_age / 21.0) ** -0.35)
+        has_unscored = any(c["salience"] is None for c in cards)
+        backbone = 1.0 if (key_cnt > 0 or has_unscored or len(cards) < 4) else 0.7
+        burst = best_peak / max(sum(ws), 1e-6)
+        imprint = (peak_decayed + 0.35 * act_r + 1.2 * math.log1p(act_w)) * backbone
+
+        local_dates = [
+            _local_date(c.get("timestamp")) for c in cards if c.get("timestamp")
+        ]
+        return {
+            "cid": cid,
+            "level": int(clusters[cid]["level"]),
+            "is_leaf": not any(
+                sub_cards.get(ch) for ch in children.get(cid, ())
+            ),
+            "n": len(cards),
+            "keys": key_cnt,
+            "fresh": fresh_cnt,
+            "peak": best_peak,
+            "peak_date": best_peak_date,
+            "peak_age": best_peak_age,
+            "act_w": act_w,
+            "act_r": act_r,
+            "reads": read_cnt,
+            "latest_read_age": latest_read_age,
+            "latest_age": min(ages),
+            "burst": burst,
+            "score": imprint,
+            "d0": local_dates[0] if local_dates else "—",
+            "d1": local_dates[-1] if local_dates else "—",
+        }
+
+    stats: dict[str, dict[str, Any]] = {}
+    for cid in clusters:
+        st = score_node(cid)
+        if st is not None:
+            stats[cid] = st
+
+    if not stats:
+        return f"（{night} 对当前视角尚无可见记忆卡）\n"
+
+    # 非根内部节点的同期共爆检验
+    for cid, st in stats.items():
+        if st["is_leaf"]:
+            st["synergy"] = 1.0
+            st["coburst_kids"] = 1
             continue
-        all_vis = _visible_cards(conn, sorted(leaves[n]), viewer)
-        rows.append((
-            len(fresh), n, _visible_label(conn, all_vis), len(all_vis),
-            _lineage_note(lin.get(n, [])),
-            "；".join(_card_headlines(conn, [cid for cid, _ in fresh], limit=2)),
-        ))
-    rows.sort(key=lambda r: r[0], reverse=True)
-    for cnt, n, label, total, note, headlines in rows:
-        lines.append(f"  {n} [{label}]  +{cnt}卡（共{total}卡）  {note}")
-        if headlines:
-            lines.append(f"        新卡样例：{headlines}")
-    if not rows:
-        lines.append("  （无新卡）")
+        kids = [ch for ch in children.get(cid, ()) if ch in stats]
+        max_kp = max((stats[ch]["peak"] for ch in kids), default=1e-6)
+        st["synergy"] = st["peak"] / max(max_kp, 1e-6)
+        pa = st["peak_age"]
+        contribs = []
+        for ch in kids:
+            dens = sum(
+                card_weight(c) * math.exp(-abs(pa - age_days(c.get("timestamp"))) / 7.0)
+                for c in sub_cards[ch]
+            )
+            contribs.append(dens)
+        st["coburst_kids"] = sum(
+            1 for d in contribs if d >= max(1.2, 0.15 * st["peak"])
+        )
 
-    # 取用热：上次快照以来被 --card 展开过的可见卡。写入冷但取用热的线也算「有动静」——
-    # 一条线没有新卡不代表凉了，可能正被反复拿起（如 2026-07-09 的改名夜，教训）。
-    if acc:
-        vis = set(_visible_cards(conn, sorted(acc), viewer))
-        acc_rows = sorted(((acc[c][0], c) for c in vis), reverse=True)[:8]
-        if acc_rows:
-            lines.append("")
-            lines.append("本期被重新取用的卡（↻次数，含哪些房间在翻）：")
-            for n_read, c in acc_rows:
-                by = "、".join(f"{room}×{n}" for room, n in sorted(acc[c][1].items()))
-                headline = (_card_headlines(conn, [c], limit=1) or ["—"])[0]
-                lines.append(f"  {c} ↻{n_read}（{by}）  {headline[:48]}")
+    def ancestors(cid: str) -> set[str]:
+        out: set[str] = set()
+        cur = clusters[cid]["parent_cluster_id"]
+        while cur:
+            out.add(cur)
+            cur = clusters[cur]["parent_cluster_id"]
+        return out
 
-    reshuffle = _reshuffle_count(lin, fresh_by_n)
-    if reshuffle:
-        lines.append(f"另有拓扑重排 {reshuffle} 处（无新卡，略）")
-    return "\n".join(lines) + "\n"
+    def descendants(cid: str) -> set[str]:
+        out: set[str] = set()
+        stack = list(children.get(cid, ()))
+        while stack:
+            x = stack.pop()
+            out.add(x)
+            stack.extend(children.get(x, ()))
+        return out
 
+    # 多尺度互不重叠树割
+    pool = [
+        s
+        for s in stats.values()
+        if s["is_leaf"]
+        or (
+            clusters[s["cid"]]["parent_cluster_id"] is not None
+            and s["coburst_kids"] >= 2
+            and s["synergy"] >= 1.35
+            and s["burst"] >= 0.12
+        )
+    ]
+    pool.sort(key=lambda s: (-s["score"], s["cid"]))
 
-def _visible_cards(
-    conn: sqlite3.Connection, card_ids: list[str], viewer: View
-) -> list[str]:
-    """从 card_ids 里筛出 viewer 可见的，保序。"""
-    if not card_ids or viewer.all_rooms:
-        return list(card_ids)
-    ph = ",".join("?" for _ in card_ids)
-    visible, vparams = policy.where(viewer, Field.CARD_ROW, "c")
-    rows = conn.execute(
-        f"SELECT card_id FROM cards c WHERE c.card_id IN ({ph}) AND {visible}",
-        (*card_ids, *vparams),
-    ).fetchall()
-    keep = {r["card_id"] for r in rows}
-    return [cid for cid in card_ids if cid in keep]
+    units: list[dict[str, Any]] = []
+    blocked: set[str] = set()
+    for s in pool:
+        cid = s["cid"]
+        if cid in blocked:
+            continue
+        units.append(s)
+        blocked.add(cid)
+        blocked.update(ancestors(cid))
+        blocked.update(descendants(cid))
 
+    n_u = len(units)
+    strong_n = min(n_u, max(14, min(28, round(n_u * 0.14))))
+    mid_n = min(n_u - strong_n, max(16, min(32, round(n_u * 0.16))))
+    unit_tier: dict[str, str] = {}
+    for idx, u in enumerate(units):
+        if idx < strong_n:
+            unit_tier[u["cid"]] = "strong"
+        elif idx < strong_n + mid_n or u["fresh"] > 0:
+            unit_tier[u["cid"]] = "mid"
+        else:
+            unit_tier[u["cid"]] = "cold"
 
-def _fresh_visible_cards(
-    conn: sqlite3.Connection, card_ids: list[str], viewer: View, cutoff: str
-) -> list[tuple[str, str]]:
-    """card_ids 里 viewer 可见且 timestamp >= cutoff 的卡，时间倒序返回 [(card_id, ts)]。"""
-    if not card_ids:
-        return []
-    ph = ",".join("?" for _ in card_ids)
-    visible, vparams = policy.where(viewer, Field.CARD_ROW, "c")
-    rows = conn.execute(
-        f"""
-        SELECT card_id, timestamp FROM cards c
-        WHERE c.card_id IN ({ph}) AND {visible} AND c.timestamp >= ?
-        ORDER BY c.timestamp DESC
-        """,
-        (*card_ids, *vparams, cutoff),
-    ).fetchall()
-    return [(r["card_id"], r["timestamp"]) for r in rows]
+    def short_date(ts: str | None) -> str:
+        d = _local_date(ts)
+        return "" if d == "—" else d[5:]
 
+    def fmt_leaf_crisp(cid: str, indent: str) -> list[str]:
+        st = stats[cid]
+        cards = sub_cards[cid]
+        latest_id = cards[-1]["card_id"]
+        key_cards = [c for c in cards if c["is_key"]]
+        keep_keys = {
+            c["card_id"]
+            for c in sorted(
+                key_cards,
+                key=lambda x: (
+                    x["salience"] if x["salience"] is not None else 0.0,
+                    x.get("timestamp") or "",
+                ),
+                reverse=True,
+            )[:4]
+        }
+        tags = cluster_tags(cid, 4)
+        badges = [f"{st['n']}卡"]
+        if st["fresh"]:
+            badges.append(f"+{st['fresh']}新")
+        if st["reads"] and st["latest_read_age"] <= 30.0:
+            badges.append(f"↻{st['reads']}")
+        peak_lbl = st["peak_date"][5:] if st["peak_date"] != "—" else "—"
+        out = [f"{indent}🔥 [{cid}] {tags}（{' · '.join(badges)}，高峰{peak_lbl}）"]
 
-def _lineage_note(sources: list[tuple[str, float]]) -> str:
-    """行尾承接注记：无来源=新线；单来源=延续；多个**实质**来源=并自（列前两条，附占比）。
+        fold_n = 0
+        f0 = ""
+        f1 = ""
 
-    只有占比 ≥SPLIT_MIN 的来源算实质合并；占比零头的尾巴当噪声忽略（否则一条本质是
-    延续的线会被误标成「并自」）。全是零头时保留占比最高的一条当延续来源。
-    """
-    if not sources:
-        return "←新线"
-    _, split_min = _midlayer_thresholds()
-    sig = [(o, p) for o, p in sources if p >= split_min] or sources[:1]
-    parts = [f"{o}({p:.0%})" for o, p in sig[:2]]
-    if len(sig) == 1:
-        return f"←延续昨夜{parts[0]}"
-    return "←并自昨夜" + "+".join(parts)
+        def flush() -> None:
+            nonlocal fold_n, f0, f1
+            if fold_n:
+                rng = f"（{f0}~{f1}）" if (f0 or f1) else ""
+                out.append(f"{indent}  … 折叠 {fold_n} 张过程卡{rng}")
+                fold_n = 0
+                f0 = ""
+                f1 = ""
 
+        for c in cards:
+            cid_c = c["card_id"]
+            is_fresh = (c.get("timestamp") or "") >= fresh_cutoff
+            show = (
+                len(cards) <= 3
+                or cid_c in keep_keys
+                or cid_c == latest_id
+                or is_fresh
+                or c["salience"] is None
+            )
+            d = short_date(c.get("timestamp"))
+            if not show:
+                if fold_n == 0:
+                    f0 = d
+                f1 = d
+                fold_n += 1
+                continue
+            flush()
+            mark = "★" if c["is_key"] else ("✦" if is_fresh else "·")
+            dstr = f"{d} " if d else ""
+            rstr = f"[{c['room']}] " if c.get("room") else ""
+            out.append(f"{indent}  {mark} {dstr}{rstr}{c['headline']} ({cid_c})")
+        flush()
+        return out
 
-def _reshuffle_count(lin: dict[str, list[tuple[str, float]]],
-                     fresh_by_n: dict[str, list]) -> int:
-    """无新卡但结构变了的处数（新线 / 合并 / 打散），仅作报告末尾一行提示。
+    def fmt_unit_block(cid: str, tier: str, indent: str) -> list[str]:
+        st = stats[cid]
+        cards = sub_cards[cid]
+        tags = cluster_tags(cid, 4)
+        dist_age = (
+            min(st["peak_age"], 10.0)
+            if (st["fresh"] >= 2 or st["latest_read_age"] <= 7.0)
+            else st["peak_age"]
+        )
 
-    per-N 看新线(0 来源)与合并(≥2 个占比 ≥SPLIT_MIN 的实质来源)；再从来源反查打散
-    （一个昨夜叶散到 ≥2 个今夜叶、各占 ≥SPLIT_MIN 且去向全无新卡）。占比零头的尾巴
-    不算合并，免得把本质是延续的线也计进去。粗计即可，只为「树动过但没新东西」的提示。
-    """
-    _, split_min = _midlayer_thresholds()
-    stale = {n for n, fresh in fresh_by_n.items() if not fresh}
-    count = sum(
-        1 for n in stale
-        if not lin.get(n) or sum(1 for _, p in lin[n] if p >= split_min) >= 2
-    )
-    fanned: dict[str, set[str]] = {}
-    for n, sources in lin.items():
-        for o, p in sources:
-            if p >= split_min:
-                fanned.setdefault(o, set()).add(n)
-    count += sum(1 for ns in fanned.values() if len(ns) >= 2 and ns <= stale)
-    return count
+        desc_leaves = [
+            d for d in descendants(cid) if d in stats and stats[d]["is_leaf"]
+        ]
+        desc_leaves.sort(key=lambda d: (-stats[d]["score"], d))
+
+        if tier == "strong" and not st["is_leaf"] and (
+            st["peak_age"] <= 21.0 or st["fresh"] >= 2
+        ):
+            def leaf_zoom_key(d: str) -> tuple[bool, float, str]:
+                ls = stats[d]
+                is_recent = (
+                    ls["fresh"] > 0
+                    or ls["latest_age"] <= 14.0
+                    or ls["latest_read_age"] <= 14.0
+                )
+                return (not is_recent, -ls["score"], d)
+
+            zoom_candidates = sorted(desc_leaves, key=leaf_zoom_key)
+            hot_leaves = zoom_candidates[:4]
+            hot_set = set(hot_leaves)
+            quiet_leaves = [d for d in desc_leaves if d not in hot_set]
+            peak_lbl = st["peak_date"][5:] if st["peak_date"] != "—" else "—"
+            out = [
+                f"{indent}🔥 [{cid}] {tags}（近期高峰块：{st['n']}卡，高峰{peak_lbl}）"
+            ]
+            for dl in hot_leaves:
+                out.extend(fmt_leaf_crisp(dl, indent + "  "))
+            if quiet_leaves:
+                q_cards = sum(stats[d]["n"] for d in quiet_leaves)
+                shown = [f"[{d}]{cluster_tags(d, 2)}" for d in quiet_leaves[:6]]
+                more = f" 等{len(quiet_leaves)}枝" if len(quiet_leaves) > 6 else ""
+                out.append(f"{indent}  🧊 同块其余枝（{q_cards}卡）：{' · '.join(shown)}{more}")
+            return out
+
+        if tier == "strong" and st["is_leaf"] and dist_age <= 21.0:
+            return fmt_leaf_crisp(cid, indent)
+
+        if tier == "strong":
+            icon = "🌤" if dist_age <= 60.0 else "🌫"
+            max_keys = 2 if dist_age <= 60.0 else 1
+            show_latest = (
+                dist_age <= 60.0 or st["fresh"] > 0 or st["latest_age"] <= 7.0
+            )
+        else:
+            icon = "🌤" if (dist_age <= 21.0 or st["fresh"] > 0) else "🌫"
+            max_keys = 1
+            show_latest = dist_age <= 21.0 or st["fresh"] > 0
+
+        peak_str = (
+            st["peak_date"][:7]
+            if (dist_age > 60.0 and len(st["peak_date"]) >= 7)
+            else (st["peak_date"][5:] if st["peak_date"] != "—" else "—")
+        )
+        meta_parts = [f"{st['n']}卡", f"高峰{peak_str}"]
+        if not st["is_leaf"]:
+            meta_parts.append(f"{len(desc_leaves)}子枝合拢")
+        if st["fresh"]:
+            meta_parts.append(f"+{st['fresh']}新")
+        if st["reads"] and st["latest_read_age"] <= 30.0:
+            meta_parts.append(f"↻{st['reads']}")
+
+        out = [f"{indent}{icon} [{cid}] {tags}（{' · '.join(meta_parts)}）"]
+
+        key_cands = [c for c in cards if c["is_key"]] or list(cards)
+
+        def anchor_rank(c: dict[str, Any]) -> float:
+            sal = float(c["salience"]) if c["salience"] is not None else 0.0
+            near_peak = math.exp(
+                -abs(age_days(c.get("timestamp")) - st["peak_age"]) / 21.0
+            )
+            return sal + 1.2 * near_peak
+
+        key_cands.sort(key=anchor_rank, reverse=True)
+        picked_anchors: list[dict[str, Any]] = []
+        used_subleaves: set[str] = set()
+        for c in key_cands:
+            if len(picked_anchors) >= max_keys:
+                break
+            if (
+                not st["is_leaf"]
+                and c["cluster_id"] in used_subleaves
+                and len(key_cands) > max_keys
+            ):
+                continue
+            picked_anchors.append(c)
+            used_subleaves.add(c["cluster_id"])
+        for c in key_cands:
+            if len(picked_anchors) >= max_keys:
+                break
+            if c not in picked_anchors:
+                picked_anchors.append(c)
+        picked_anchors.sort(
+            key=lambda c: ((c.get("timestamp") or ""), c["card_id"])
+        )
+
+        for c in picked_anchors:
+            ld = _local_date(c.get("timestamp"))
+            if ld == "—":
+                dstr = ""
+            elif dist_age > 60.0:
+                dstr = f"{ld[:7]} "
+            else:
+                dstr = f"{ld[5:]} "
+            rstr = f"[{c['room']}] " if c.get("room") else ""
+            out.append(f"{indent}  ★ {dstr}{rstr}{c['headline']} ({c['card_id']})")
+
+        latest = cards[-1]
+        if show_latest and all(
+            c["card_id"] != latest["card_id"] for c in picked_anchors
+        ):
+            ld = short_date(latest.get("timestamp"))
+            dstr = f"{ld} " if ld else ""
+            rstr = f"[{latest['room']}] " if latest.get("room") else ""
+            out.append(f"{indent}  → {dstr}{rstr}{latest['headline']} ({latest['card_id']})")
+
+        if not st["is_leaf"] and (
+            (tier == "strong" and len(desc_leaves) >= 4) or dist_age > 60.0
+        ):
+            sub_tags = [f"[{d}]{cluster_tags(d, 2)}" for d in desc_leaves[:5]]
+            more = f" 等{len(desc_leaves)}枝" if len(desc_leaves) > 5 else ""
+            out.append(f"{indent}  子主题：{' · '.join(sub_tags)}{more}")
+
+        return out
+
+    active_unit_ids = {cid for cid, t in unit_tier.items() if t != "cold"}
+    has_active_cache: dict[str, bool] = {}
+
+    def has_active(cid: str) -> bool:
+        if cid in has_active_cache:
+            return has_active_cache[cid]
+        res = (cid in active_unit_ids) or any(
+            has_active(ch) for ch in children.get(cid, ()) if ch in stats
+        )
+        has_active_cache[cid] = res
+        return res
+
+    n_strong = sum(1 for t in unit_tier.values() if t == "strong")
+    n_mid = sum(1 for t in unit_tier.values() if t == "mid")
+    n_cold = sum(1 for t in unit_tier.values() if t == "cold")
+    total_fresh = sum(u["fresh"] for u in units)
+    seen_since_ids = {
+        c["card_id"]
+        for cards in sub_cards.values()
+        for c in cards
+        if (c.get("timestamp") or "") >= since_cutoff
+    }
+    total_since_baseline = len(seen_since_ids)
+
+    lines = [
+        f"# 记忆树全景（{night}｜视角：{viewer.label()}）",
+        (
+            f"展开概览：{n_strong} 块详展 · {n_mid} 块简展 · "
+            f"其余 {n_cold} 枝折成 tag（🔥近期展开 · 🌤中景轮廓 · 🌫较远事件 · 🧊仅留 tag）"
+        ),
+    ]
+    if fresh_baseline:
+        lines.append(
+            f"自上次成功整理（{fresh_baseline}）以来新增可见卡：{total_since_baseline} 张"
+            f"（其中近 72h 免折叠高亮：{total_fresh} 张）"
+        )
+    else:
+        lines.append(f"近 48h 新增可见卡：{total_fresh} 张")
+
+    # 近期被 recall 查看较多的可见卡
+    recent_reads: list[tuple[int, str, str, str]] = []
+    seen_cards_all = {
+        c["card_id"]: (c.get("room") or "", c["headline"])
+        for cards in sub_cards.values()
+        for c in cards
+    }
+    for card_id, (room_name, headline) in seen_cards_all.items():
+        ev_list = acc_by_card.get(card_id, ())
+        recent_n = sum(1 for ats, _ in ev_list if age_days(ats) <= 14.0)
+        if recent_n > 0:
+            recent_reads.append((recent_n, card_id, room_name, headline))
+    if recent_reads:
+        recent_reads.sort(key=lambda t: (-t[0], t[1]))
+        top_reads = " · ".join(
+            f"{cid}(↻{n}) [{rm}] {hl[:24]}" if rm else f"{cid}(↻{n}) {hl[:24]}"
+            for n, cid, rm, hl in recent_reads[:5]
+        )
+        lines.append(f"近期被 recall 翻热：{top_reads}")
+    lines.append("")
+
+    def walk(cid: str, depth: int) -> None:
+        if cid not in stats:
+            return
+        indent = "  " * depth
+        if cid in unit_tier:
+            t = unit_tier[cid]
+            if t != "cold":
+                lines.extend(fmt_unit_block(cid, t, indent))
+            return
+        st = stats[cid]
+        tags = cluster_tags(cid, 4)
+        if depth == 0:
+            d0 = st["d0"][:7] if len(st["d0"]) >= 7 else st["d0"]
+            d1 = st["d1"][5:] if st["d1"] != "—" else "—"
+            lines.append(f"## [{cid}] {tags}（{st['n']}卡，{d0}~{d1}）")
+        elif not has_active(cid):
+            return
+        else:
+            lines.append(f"{indent}▸ [{cid}] {tags}（{st['n']}卡）")
+
+        ch_list = [ch for ch in children.get(cid, ()) if ch in stats]
+        active_ch = [ch for ch in ch_list if has_active(ch)]
+        cold_ch = [ch for ch in ch_list if not has_active(ch)]
+        active_ch.sort(key=lambda ch: (-stats[ch]["score"], ch))
+        for ch in active_ch:
+            walk(ch, depth + 1)
+        if cold_ch:
+            cold_ch.sort(key=lambda ch: (-stats[ch]["score"], ch))
+            cold_cards = sum(stats[ch]["n"] for ch in cold_ch)
+            shown = [f"[{ch}]{cluster_tags(ch, 2)}" for ch in cold_ch[:8]]
+            more = f" 等{len(cold_ch)}枝" if len(cold_ch) > 8 else ""
+            lines.append(f"{indent}  🧊 冷枝（{cold_cards}卡）：{' · '.join(shown)}{more}")
+
+    roots = [r for r in children.get(None, ()) if r in stats]
+    roots.sort(key=lambda r: (-stats[r]["score"], r))
+    for r in roots:
+        walk(r, 0)
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def _main() -> None:
     import argparse
     from db import connect
 
-    ap = argparse.ArgumentParser(description="treesnap：夜间树快照 / diff 报告")
+    ap = argparse.ArgumentParser(description="treesnap：夜间树快照 / 海马体全景树报告")
     ap.add_argument("--snapshot", action="store_true", help="拷今夜快照并清理过期夜")
-    ap.add_argument("--report", action="store_true", help="打印《树变化报告》")
+    ap.add_argument("--report", action="store_true", help="打印多尺度海马体全景树")
     ap.add_argument("--night", default=None, help="指定夜（默认今夜本地日期）")
     ap.add_argument("--viewer", default="*", help="房间视角（房间名、逗号分隔或 *）")
     args = ap.parse_args()

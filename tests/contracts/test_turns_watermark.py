@@ -243,6 +243,116 @@ class TurnsWatermarkTest(unittest.TestCase):
         self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 15)
         self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
         self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+        migration = (
+            ROOT / "migrations" / "016-card-salience.sql"
+        ).read_text(encoding="utf-8")
+        conn.executescript(migration)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 16)
+        self.assertEqual(
+            [row[1] for row in conn.execute("PRAGMA table_info(card_salience)")],
+            ["card_id", "salience", "is_key", "pick_round", "cluster_size", "model", "updated_at"],
+        )
+        self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS constants (
+              constant_id TEXT PRIMARY KEY,
+              room TEXT NOT NULL,
+              shared INTEGER NOT NULL DEFAULT 0,
+              content TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS constants_room_idx ON constants(room);
+            CREATE INDEX IF NOT EXISTS constants_shared_idx ON constants(shared);
+            """
+        )
+        migration = (
+            ROOT / "migrations" / "017-drop-constants.sql"
+        ).read_text(encoding="utf-8")
+        conn.executescript(migration)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 17)
+        self.assertIsNone(
+            conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='constants'"
+            ).fetchone()
+        )
+        self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS source_sessions (session_id TEXT PRIMARY KEY);
+            CREATE INDEX IF NOT EXISTS source_sessions_parent_idx ON source_sessions(session_id);
+            CREATE TABLE IF NOT EXISTS card_turn_remap_audit (card_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS conversation_nodes (
+              node_id TEXT PRIMARY KEY,
+              source TEXT NOT NULL,
+              room TEXT NOT NULL,
+              native_node_id TEXT NOT NULL,
+              parent_node_id TEXT,
+              native_parent_node_id TEXT,
+              occurred_at TEXT,
+              kind TEXT NOT NULL,
+              source_type TEXT NOT NULL,
+              role TEXT,
+              text TEXT,
+              message_json TEXT,
+              provider TEXT,
+              model TEXT,
+              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS card_nodes (
+              card_id TEXT NOT NULL,
+              node_id TEXT NOT NULL,
+              position INTEGER NOT NULL,
+              PRIMARY KEY(card_id, node_id)
+            );
+            """
+        )
+        migration = (
+            ROOT / "migrations" / "018-phase2-tree-native.sql"
+        ).read_text(encoding="utf-8")
+        conn.executescript(migration)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 18)
+        for dropped in ("source_sessions", "card_turn_remap_audit"):
+            self.assertIsNone(
+                conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                    (dropped,),
+                ).fetchone()
+            )
+        for created in ("source_cursors", "conversation_nodes_fts"):
+            self.assertIsNotNone(
+                conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                    (created,),
+                ).fetchone()
+            )
+        self.assertEqual(
+            conn.execute(
+                "SELECT revision FROM change_watermarks WHERE name='nodes'"
+            ).fetchone()[0],
+            0,
+        )
+        conn.execute(
+            """
+            INSERT INTO conversation_nodes
+            (node_id, source, room, native_node_id, kind, source_type, role, text, message_json)
+            VALUES ('n-evt', 'pi', 'den', 'e1', 'event', 'event', NULL, NULL, NULL),
+                   ('n-msg', 'pi', 'den', 'm1', 'message', 'message', 'user', 'hi', '{}')
+            """
+        )
+        conn.commit()
+        self.assertEqual(
+            conn.execute(
+                "SELECT revision FROM change_watermarks WHERE name='nodes'"
+            ).fetchone()[0],
+            1,
+        )
+        self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
         conn.close()
 
 

@@ -10,7 +10,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 
 def clean_model_text(text: str) -> str:
@@ -100,7 +100,7 @@ class CLIModel:
                     return clean_model_text(result.stdout)
                 # curator 的 agent 通过 ./submit 把已门审结果落成 submission.json 后，
                 # 会遵照 prompt 不再输出 final。这个文件由每轮导出工作台时先删除，
-                # 因而 rc=0 + 新产物存在就是本轮成功；上层仍会复验内容和 constant_id。
+                # 因而 rc=0 + 新产物存在就是本轮成功；上层仍会复验内容与预算。
             last_error = RuntimeError(
                 f"CLI model exited {result.returncode}: {result.stderr.strip()[:500] or 'empty output'}"
             )
@@ -295,4 +295,58 @@ def build_model(
             max_tokens=max_tokens,
             timeout=timeout,
         )
+    raise ValueError(f"Unsupported model provider: {provider}")
+
+
+def build_model_from_profile(
+    profile: Any,
+    *,
+    sandbox: str = "read-only",
+    timeout: float | None = None,
+    cwd: str | None = None,
+    success_artifact: str | None = None,
+) -> ModelRunner:
+    """Build a ModelRunner from a ModelProfile dataclass."""
+    provider = profile.provider
+    model_name = profile.model
+    effective_timeout = (
+        timeout
+        if timeout is not None
+        else (
+            profile.timeout
+            if profile.timeout is not None
+            else (300.0 if provider == "cli" else 120.0)
+        )
+    )
+    if provider == "cli":
+        cli_cmd = profile.cli_cmd
+        command = (
+            cli_cmd.replace("{model}", model_name)
+            if cli_cmd
+            else _build_codex_cmd_with_effort(
+                model_name,
+                profile.reasoning_effort or "low",
+                sandbox=sandbox,
+            )
+        )
+        return build_model(
+            "cli",
+            model_name,
+            timeout=effective_timeout,
+            model_cmd=command,
+            cwd=cwd,
+            success_artifact=success_artifact,
+        )
+    if provider == "api":
+        return build_model(
+            "api",
+            model_name,
+            api_base_url=profile.base_url or os.environ.get("CLAUDE_MEMORY_API_BASE_URL"),
+            api_key_env=profile.api_key_env,
+            temperature=profile.temperature,
+            max_tokens=profile.max_tokens,
+            timeout=effective_timeout,
+        )
+    if provider == "ollama":
+        return build_model("ollama", model_name)
     raise ValueError(f"Unsupported model provider: {provider}")
