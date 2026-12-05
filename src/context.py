@@ -32,7 +32,7 @@ def rebuild_context(
     viewer: str | None = None,
     *,
     cfg: Config | None = None,
-) -> None:
+) -> list[str]:
     active_cfg = cfg or config.load()
     if viewer is None:
         targets = active_cfg.rooms_with("cards_last24")
@@ -41,8 +41,11 @@ def rebuild_context(
         if room_cfg is None or not room_cfg.has_output("cards_last24"):
             raise ValueError(f"room {viewer!r} is not enabled for cards_last24")
         targets = (room_cfg,)
+    changed: list[str] = []
     for room_cfg in targets:
-        rebuild_context_for(conn, room_cfg.name, cfg=active_cfg)
+        if rebuild_context_for(conn, room_cfg.name, cfg=active_cfg):
+            changed.append(room_cfg.name)
+    return changed
 
 
 def render_cards_last_24(
@@ -50,6 +53,7 @@ def render_cards_last_24(
     viewer: str,
     *,
     cfg: Config | None = None,
+    include_body: bool = False,
 ) -> str:
     active_cfg = cfg or config.load()
     settings = active_cfg.settings or load_settings()
@@ -73,11 +77,18 @@ def render_cards_last_24(
         (cutoff, *visible_params, max_cards),
     ).fetchall()
     rows = dedupe_context_rows(conn, rows)
+    header_note = (
+        f"最近{lookback}小时的事件卡（已展开可见正文）。过期条目从这里淡出，但仍留在 SQLite 中。"
+        if include_body
+        else (
+            f"最近{lookback}小时的事件卡摘要。过期条目从这里淡出，但仍留在 SQLite 中供 recall 检索；"
+            "行尾是卡片 id，`--card ID` 直接展开全文。"
+        )
+    )
     lines = [
         "# cards — last 24h",
         "",
-        f"最近{lookback}小时的事件卡摘要。过期条目从这里淡出，但仍留在 SQLite 中供 recall 检索；"
-        "行尾是卡片 id，`--card ID` 直接展开全文。",
+        header_note,
     ]
     current_date = None
     for row in rows:
@@ -90,6 +101,20 @@ def render_cards_last_24(
         content = row["headline"]
         room_tag = f" [{row['room']}]" if not view.includes(row["room"]) else ""
         lines.append(f"- {time_str} {content}{room_tag} ·{row['card_id']}")
+        if include_body:
+            parts: list[str] = []
+            share_text = (row["share"] or "").strip()
+            if share_text:
+                parts.append(share_text)
+            if policy.can_read_private(view, row):
+                private_text = (row["private"] or "").strip()
+                if private_text and private_text != share_text:
+                    parts.append(private_text)
+            for part in parts:
+                for body_line in part.splitlines():
+                    stripped = body_line.strip()
+                    if stripped:
+                        lines.append(f"  {stripped}")
     return "\n".join(lines) + "\n"
 
 
@@ -98,12 +123,15 @@ def rebuild_context_for(
     viewer: str,
     *,
     cfg: Config | None = None,
-) -> None:
+) -> bool:
     active_cfg = cfg or config.load()
     text = render_cards_last_24(conn, viewer, cfg=active_cfg)
     path = cards_path_for(viewer, cfg=active_cfg)
+    if path.is_file() and path.read_text(encoding="utf-8") == text:
+        return False
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+    return True
 
 
 def dedupe_context_rows(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[sqlite3.Row]:

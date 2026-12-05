@@ -349,4 +349,9 @@ def build_model_from_profile(
         )
     if provider == "ollama":
         return build_model("ollama", model_name)
+    if provider == "queue":
+        raise ValueError(
+            f"model profile {profile.name!r} uses provider='queue' and cannot run synchronously; "
+            "use cards --export-jobs / --import-jobs"
+        )
     raise ValueError(f"Unsupported model provider: {provider}")

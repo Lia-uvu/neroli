@@ -5,19 +5,23 @@
 """
 from __future__ import annotations
 
+import datetime as dt
+import inspect
 import json
+import os
 import re
 import shutil
 import sqlite3
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import config
 import policy
 import submitcheck
 import treesnap
 import workbench
-from config import MEMORY, Config, fill_username, load_settings
+from config import MEMORY, Config, ModelProfile, fill_username, load_settings, read_persona_text, strip_file_includes
 from db import DB, create_pipeline_run, record_model_call
 from model import ModelRunner, model_attempts
 from policy import Field, parse_view
@@ -151,18 +155,43 @@ def _workbench_text(dest: Path, name: str, fallback: str = "（无）") -> str:
     return text or fallback
 
 
+def _render_room_context(room: str, persona: str, *, cfg: Config) -> str:
+    """Assemble persona plus optional read-only curator_context files (never digest.md)."""
+    sections = [persona] if persona else []
+    room_cfg = cfg.room(room)
+    if room_cfg is not None and room_cfg.curator_context:
+        digest_path = (
+            (room_cfg.dir / "digest.md").resolve()
+            if room_cfg.dir is not None
+            else None
+        )
+        for ctx_path in room_cfg.curator_context:
+            if digest_path is not None and ctx_path.resolve() == digest_path:
+                continue
+            if not ctx_path.is_file():
+                continue
+            content = strip_file_includes(ctx_path.read_text(encoding="utf-8"))
+            if not content:
+                continue
+            sections.append(f"### {ctx_path.name}\n\n{content}")
+    return "\n\n".join(sections)
+
+
 def _fill_prompt(
     room: str, night: str, dest: Path, *, cfg: Config | None = None
 ) -> str:
     active_cfg = cfg or config.load()
-    persona = _agent_persona_file(room, cfg=active_cfg).read_text(encoding="utf-8").strip()
+    persona = read_persona_text(_agent_persona_file(room, cfg=active_cfg))
+    room_context = _render_room_context(room, persona, cfg=active_cfg)
     tree_view = _workbench_text(dest, "tree-view.md")
     settings = active_cfg.settings or load_settings()
     template = fill_username(_prompt_template(), settings=settings)
     max_tok = str(digest_max_tokens(cfg=active_cfg))
     template = template.replace("{digest-max}", max_tok).replace("{digest_max}", max_tok)
     body = (
-        template.replace("{agent-persona}", persona)
+        template.replace("{room-context}", room_context)
+        .replace("{room_context}", room_context)
+        .replace("{agent-persona}", persona)
         .replace("{agent_persona}", persona)
         .replace("{tree-view}", tree_view)
         .replace("{tree_view}", tree_view)
@@ -170,84 +199,143 @@ def _fill_prompt(
     return f"# 今晚 {night}，房间：{room}\n\n{body}"
 
 
+def _factory_accepts_room(model_factory: Callable[..., ModelRunner]) -> bool:
+    try:
+        params = inspect.signature(model_factory).parameters
+    except (TypeError, ValueError):
+        return False
+    return "room" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+class CurationError(RuntimeError):
+    """Raised when one or more rooms fail during nightly curation."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        results: list[dict],
+        failures: list[tuple[str, Exception]],
+    ) -> None:
+        super().__init__(message)
+        self.results = results
+        self.failures = failures
+
+
 def run_curation(
     conn: sqlite3.Connection,
-    model_factory: Callable[[str], ModelRunner],
+    model_factory: Callable[..., ModelRunner],
     night: str | None = None,
     db_path: Path = DB,
     *,
     cfg: Config | None = None,
+    rooms: Sequence[str] | None = None,
 ) -> list[dict]:
     """每房间一次 agent 调用：看树 → 带 persona 推理并下钻 → 重写 digest。"""
     active_cfg = cfg or config.load()
     night = night or treesnap.tonight_night(cfg=active_cfg)
-    rooms = curate_rooms(cfg=active_cfg)
-    persona_files = [_agent_persona_file(room, cfg=active_cfg) for room in rooms]
+    target_rooms = list(rooms) if rooms is not None else curate_rooms(cfg=active_cfg)
+    if not target_rooms:
+        return []
+    persona_files = [_agent_persona_file(room, cfg=active_cfg) for room in target_rooms]
     run_id = create_pipeline_run(conn, "curate", PROMPT_FILE, persona_files)
+    accepts_room = _factory_accepts_room(model_factory)
     results = []
+    failures: list[tuple[str, Exception]] = []
     limit_tokens = digest_max_tokens(cfg=active_cfg)
-    for room in rooms:
-        n_fresh = fresh_card_count(conn, room, night)
-        if not n_fresh:
-            results.append({"room": room, "skipped": "no-fresh-cards"})
-            continue
-        dest = export_workbench(conn, room, night, db_path, cfg=active_cfg)
-        model = model_factory(str(dest))
-        prompt = _fill_prompt(room, night, dest, cfg=active_cfg)
+    for room in target_rooms:
+        prompt = ""
+        error_recorded = False
         try:
-            raw = model.run(prompt)
-        except Exception as error:
-            _record_model_attempts(conn, run_id, room, prompt, model)
-            parsed = _read_submission(dest, max_tokens=limit_tokens)
-            if parsed is None:
-                record_model_call(
-                    conn,
-                    run_id,
-                    f"curate:{room}:error",
-                    prompt,
-                    f"(error: {error})",
-                    {"error": str(error)},
-                    session_id=room,
-                )
-                conn.commit()
-                raise
-            raw = f"(stdout empty, recovered from submission.json: {error})"
-            submitted = True
-        else:
-            _record_model_attempts(conn, run_id, room, prompt, model)
-            parsed = _read_submission(dest, max_tokens=limit_tokens)
-            submitted = parsed is not None
-            if not submitted:
-                parsed = _parse_output(raw)
-                errors = submitcheck.check(parsed, max_tokens=limit_tokens)
-                if errors:
+            n_fresh = fresh_card_count(conn, room, night)
+            if not n_fresh:
+                results.append({"room": room, "skipped": "no-fresh-cards"})
+                continue
+            dest = export_workbench(conn, room, night, db_path, cfg=active_cfg)
+            model = model_factory(str(dest), room=room) if accepts_room else model_factory(str(dest))
+            prompt = _fill_prompt(room, night, dest, cfg=active_cfg)
+            try:
+                raw = model.run(prompt)
+            except Exception as error:
+                _record_model_attempts(conn, run_id, room, prompt, model)
+                parsed = _read_submission(dest, max_tokens=limit_tokens)
+                if parsed is None:
                     record_model_call(
                         conn,
                         run_id,
                         f"curate:{room}:error",
                         prompt,
-                        raw,
-                        {"errors": errors, "parsed": parsed},
+                        f"(error: {error})",
+                        {"error": str(error)},
                         session_id=room,
                     )
                     conn.commit()
-                    raise RuntimeError(
-                        "curator produced no valid submission: " + "; ".join(errors)
-                    )
-        record_model_call(conn, run_id, f"curate:{room}", prompt, raw, parsed, session_id=room)
-        digest = _limit_digest(parsed.get("digest") or "", max_tokens=limit_tokens)
-        if digest:
-            _write_digest(conn, room, night, digest, model.name, cfg=active_cfg)
+                    error_recorded = True
+                    raise
+                raw = f"(stdout empty, recovered from submission.json: {error})"
+                submitted = True
+            else:
+                _record_model_attempts(conn, run_id, room, prompt, model)
+                parsed = _read_submission(dest, max_tokens=limit_tokens)
+                submitted = parsed is not None
+                if not submitted:
+                    parsed = _parse_output(raw)
+                    errors = submitcheck.check(parsed, max_tokens=limit_tokens)
+                    if errors:
+                        record_model_call(
+                            conn,
+                            run_id,
+                            f"curate:{room}:error",
+                            prompt,
+                            raw,
+                            {"errors": errors, "parsed": parsed},
+                            session_id=room,
+                        )
+                        conn.commit()
+                        error_recorded = True
+                        raise RuntimeError(
+                            "curator produced no valid submission: " + "; ".join(errors)
+                        )
+            record_model_call(conn, run_id, f"curate:{room}", prompt, raw, parsed, session_id=room)
+            digest = _limit_digest(parsed.get("digest") or "", max_tokens=limit_tokens)
+            if digest:
+                _write_digest(conn, room, night, digest, model.name, cfg=active_cfg)
 
-        conn.commit()
-        results.append(
-            {
-                "room": room,
-                "digest_chars": len(digest),
-                "submitted": submitted,
-            }
-        )
+            conn.commit()
+            results.append(
+                {
+                    "room": room,
+                    "digest_chars": len(digest),
+                    "submitted": submitted,
+                }
+            )
+        except Exception as exc:
+            if not error_recorded:
+                conn.rollback()
+                try:
+                    record_model_call(
+                        conn,
+                        run_id,
+                        f"curate:{room}:error",
+                        prompt,
+                        f"(error: {exc})",
+                        {"error": str(exc)},
+                        session_id=room,
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+            failures.append((room, exc))
     cleanup_old_workbenches(cfg=active_cfg)
+    if failures:
+        detail = "; ".join(f"{r}: {e}" for r, e in failures)
+        raise CurationError(
+            f"curator failed for {len(failures)}/{len(target_rooms)} rooms ({detail})",
+            results=results,
+            failures=failures,
+        )
     return results
 
 
@@ -367,3 +455,237 @@ def _write_digest(
         f"# 长期背景与近况（更新至 {night}）\n\n> 夜间 curator 根据当前记忆树重写\n\n{body}\n",
         encoding="utf-8",
     )
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _unlink_job_files(*paths: Path) -> None:
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _queue_dirs_for_import(
+    cfg: Config,
+    *,
+    profile_name: str | None = None,
+    queue_dir: Path | None = None,
+) -> list[Path]:
+    if queue_dir is not None:
+        return [queue_dir]
+    if profile_name is not None:
+        profile = cfg.model_profile(profile_name)
+        if profile.provider != "queue" or profile.queue_dir is None:
+            raise ValueError(
+                f"model profile {profile.name!r} does not configure provider='queue' with queue_dir"
+            )
+        return [profile.queue_dir]
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for profile in cfg.model_profiles:
+        if profile.provider == "queue" and profile.queue_dir is not None:
+            if profile.queue_dir not in seen:
+                seen.add(profile.queue_dir)
+                dirs.append(profile.queue_dir)
+    return dirs
+
+
+def export_curate_job(
+    conn: sqlite3.Connection,
+    room: str,
+    night: str,
+    profile: ModelProfile,
+    *,
+    db_path: Path = DB,
+    queue_dir: Path | None = None,
+    cfg: Config | None = None,
+) -> dict[str, Any]:
+    """Export one room's nightly curation prompt and workbench metadata to a queue directory."""
+    active_cfg = cfg or config.load()
+    if not fresh_card_count(conn, room, night):
+        return {"room": room, "skipped": "no-fresh-cards"}
+
+    dest = export_workbench(conn, room, night, db_path, cfg=active_cfg)
+    qdir = queue_dir or profile.queue_dir
+    if qdir is None:
+        raise ValueError(f"no queue_dir configured for profile {profile.name!r}")
+    qdir.mkdir(parents=True, exist_ok=True)
+
+    job_id = f"{night}-{room}"
+    meta_path = qdir / f"{job_id}.meta.json"
+    prompt_path = qdir / f"{job_id}.prompt.md"
+    result_path = qdir / f"{job_id}.json"
+    limit_tokens = digest_max_tokens(cfg=active_cfg)
+
+    prompt_body = _fill_prompt(room, night, dest, cfg=active_cfg)
+    queue_footer = (
+        "\n\n---\n\n"
+        "<queue_output>\n"
+        f"- 工作台目录：`{dest}`（内含 `tree-view.md`、只读 `./recall` 和门禁 `./submit`）。\n"
+        f"- 如需核实旧卡细节，请先在 `{dest}` 下运行 `./recall ...`。\n"
+        f"- 完成后（可选先在 `{dest}` 跑 `./submit` 验证），务必把最终 JSON（`{{\"digest\": \"...\"}}`）写入 `{result_path}`（UTF-8；支持裸 JSON 或 ```json 代码块）。\n"
+        "</queue_output>\n"
+    )
+    meta = {
+        "kind": "curate",
+        "job_id": job_id,
+        "night": night,
+        "room": room,
+        "profile": profile.name,
+        "model": profile.model,
+        "workbench_dir": str(dest),
+        "max_tokens": limit_tokens,
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    _atomic_write_text(prompt_path, prompt_body + queue_footer)
+    _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    return {
+        "room": room,
+        "queued": True,
+        "job_id": job_id,
+        "queue_dir": str(qdir),
+        "workbench_dir": str(dest),
+        "meta_path": str(meta_path),
+        "prompt_path": str(prompt_path),
+    }
+
+
+def import_curate_jobs(
+    conn: sqlite3.Connection,
+    *,
+    cfg: Config | None = None,
+    profile_name: str | None = None,
+    queue_dir: Path | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Validate and commit completed ``kind='curate'`` queue jobs."""
+    active_cfg = cfg or config.load()
+    qdirs = _queue_dirs_for_import(
+        active_cfg, profile_name=profile_name, queue_dir=queue_dir
+    )
+    imported: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    run_ids_by_model: dict[str, str] = {}
+
+    def _run_id_for(model_name: str, room: str) -> str:
+        key = f"{model_name}:{room}"
+        rid = run_ids_by_model.get(key)
+        if rid is None:
+            room_cfg = active_cfg.room(room)
+            personas = [room_cfg.persona] if room_cfg and room_cfg.persona.is_file() else []
+            rid = create_pipeline_run(conn, f"curate:{model_name}", PROMPT_FILE, personas)
+            run_ids_by_model[key] = rid
+        return rid
+
+    for qdir in qdirs:
+        if not qdir.is_dir():
+            continue
+        for meta_path in sorted(qdir.glob("*.meta.json")):
+            file_job_id = meta_path.name[: -len(".meta.json")]
+            result_path = qdir / f"{file_job_id}.json"
+            prompt_path = qdir / f"{file_job_id}.prompt.md"
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                if result_path.is_file():
+                    failed.append({"job_id": file_job_id, "error": f"invalid job metadata: {exc}"})
+                continue
+            if not isinstance(meta, dict) or meta.get("kind") != "curate":
+                continue
+            if not result_path.is_file():
+                continue
+
+            try:
+                job_id = str(meta.get("job_id") or file_job_id)
+                room = str(meta["room"])
+                night = str(meta["night"])
+                model_name = str(meta.get("model") or meta.get("profile") or "queue")
+                limit_tokens = int(meta.get("max_tokens") or digest_max_tokens(cfg=active_cfg))
+            except (ValueError, KeyError, TypeError) as exc:
+                failed.append({"job_id": file_job_id, "error": f"invalid curate metadata: {exc}"})
+                continue
+
+            try:
+                raw_text = result_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                failed.append({"job_id": job_id, "room": room, "night": night, "error": str(exc)})
+                continue
+
+            prompt_text = (
+                prompt_path.read_text(encoding="utf-8")
+                if prompt_path.is_file()
+                else f"curate={night}:{room}"
+            )
+            parsed = _parse_output(raw_text)
+            errors = submitcheck.check(parsed, max_tokens=limit_tokens)
+            run_id = _run_id_for(model_name, room)
+
+            if errors:
+                record_model_call(
+                    conn,
+                    run_id,
+                    f"curate:{room}:error",
+                    prompt_text,
+                    raw_text,
+                    {"errors": errors, "parsed": parsed, "job_id": job_id, "queue_dir": str(qdir)},
+                    session_id=room,
+                )
+                conn.commit()
+                failed.append(
+                    {
+                        "job_id": job_id,
+                        "room": room,
+                        "night": night,
+                        "error": "; ".join(errors),
+                    }
+                )
+                continue
+
+            try:
+                digest = _limit_digest(parsed.get("digest") or "", max_tokens=limit_tokens)
+                if digest:
+                    _write_digest(conn, room, night, digest, f"queue:{model_name}", cfg=active_cfg)
+                record_model_call(
+                    conn, run_id, f"curate:{room}", prompt_text, raw_text, parsed, session_id=room
+                )
+                conn.commit()
+            except Exception as exc:
+                conn.rollback()
+                record_model_call(
+                    conn,
+                    run_id,
+                    f"curate:{room}:error",
+                    prompt_text,
+                    raw_text,
+                    {"error": str(exc), "job_id": job_id, "queue_dir": str(qdir)},
+                    session_id=room,
+                )
+                conn.commit()
+                failed.append(
+                    {
+                        "job_id": job_id,
+                        "room": room,
+                        "night": night,
+                        "error": str(exc),
+                    }
+                )
+                continue
+
+            _unlink_job_files(meta_path, prompt_path, result_path)
+            imported.append(
+                {
+                    "job_id": job_id,
+                    "room": room,
+                    "night": night,
+                    "digest_chars": len(digest),
+                    "model": model_name,
+                }
+            )
+
+    return {"imported": imported, "failed": failed}

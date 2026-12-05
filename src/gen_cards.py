@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 import config
 import tree_cards
-from config import MEMORY, Config, agent_name, default_persona_path, fill_username, load_settings, user_name
+from config import MEMORY, Config, agent_name, default_persona_path, fill_username, load_settings, read_persona_text, user_name
 from db import (
     attach_card_nodes,
     attach_card_nodes_direct,
@@ -54,8 +54,25 @@ class _TailRewritePlan:
     next_card_seq: int
 
 
-def _settings_card_gen() -> dict:
-    return load_settings().get("card_gen", {})
+@dataclass(frozen=True)
+class TailWindowPlan:
+    """Prepared single-window prompt and boundary metadata for a tail rewrite."""
+
+    session_id: str
+    room: str
+    card_source: str
+    branch: tree_cards.TreeBranch | None
+    plan: _TailRewritePlan
+    prior_summary: str
+    messages: list[Message]
+    window_messages: list[Message]
+    window_end_round: int
+    prompt: str | None
+
+
+def _settings_card_gen(cfg: Config | None = None) -> dict:
+    settings = cfg.settings if (cfg is not None and cfg.settings) else load_settings()
+    return settings.get("card_gen", {})
 
 
 def _prompt_template() -> str:
@@ -79,7 +96,7 @@ def _agent_persona(room: str, *, cfg: Config | None = None) -> str:
     )
     if not path.is_file():
         raise FileNotFoundError(f"missing persona file for room {room!r}: {path}")
-    return path.read_text(encoding="utf-8").strip()
+    return read_persona_text(path)
 
 
 def _render_window(messages: list[Message], lo: int, hi: int, turn_cap: int = 1600) -> str:
@@ -273,7 +290,7 @@ def generate(
     *,
     cfg: Config | None = None,
 ) -> list[dict]:
-    s = _settings_card_gen()
+    s = _settings_card_gen(cfg)
     if init_rounds is None:
         init_rounds = s.get("init_rounds", 14)
     if grow is None:
@@ -359,25 +376,25 @@ def update_session_cards(
     )
 
 
-def _rewrite_session_tail(
+def prepare_session_tail_window(
     conn: sqlite3.Connection,
-    run_id: str,
     session_id: str,
-    model: ModelRunner,
     room: str,
     *,
-    allow_noop: bool,
+    allow_noop: bool = True,
+    build_prompt: bool = True,
     cfg: Config | None = None,
-) -> list[dict]:
+) -> TailWindowPlan | None:
+    """Resolve branch/legacy tail rewrite state and slice the leading single window."""
     if not room or not room.strip():
         raise ValueError(f"room is required for session {session_id!r}")
     own_cards = get_session_cards(conn, session_id)
     branch, branches_by_id = tree_cards.resolve_tree_branch(conn, session_id)
     if branch is not None:
         if not branch.rounds:
-            return []
+            return None
         if allow_noop and not tree_cards.branch_uncovered_rounds(conn, branch):
-            return []
+            return None
         effective_cards = tree_cards.effective_tree_cards(
             conn, branch, own_cards, branches_by_id
         )
@@ -389,19 +406,19 @@ def _rewrite_session_tail(
         prior_summary = _cards_to_summary(frozen_dicts) if frozen_dicts else ""
         messages = tree_cards.branch_messages_from_round(branch, plan.context_start_round)
         if not messages:
-            return []
+            return None
         card_source = branch.source
     else:
         effective_cards = _effective_existing_cards(conn, session_id, own_cards)
         all_messages = load_turns_from_round(conn, session_id, 1)
         if not all_messages:
-            return []
+            return None
 
         max_round = max(m.round for m in all_messages)
         last_effective_card = effective_cards[-1] if effective_cards else None
         covered_round = _covered_round_for(session_id, last_effective_card)
         if allow_noop and covered_round and covered_round >= max_round:
-            return []
+            return None
 
         fork = get_session_fork(conn, session_id)
         initial_context_round = fork["delta_start_round"] if fork else 1
@@ -414,8 +431,105 @@ def _rewrite_session_tail(
 
         messages = load_turns_from_round(conn, session_id, plan.context_start_round)
         if not messages:
-            return []
+            return None
         card_source = source_for_session(conn, session_id, cfg=cfg)
+
+    tail_covered_end = effective_cards[-1]["turn_end"] if effective_cards else None
+    s = _settings_card_gen(cfg)
+    init_rounds = s.get("init_rounds", 14)
+    grow_rounds = s.get("grow_rounds", 14)
+    turn_cap = s.get("turn_cap", 1600)
+    rounds = _ordered_rounds(messages)
+    if not rounds:
+        return None
+    end_idx = min(init_rounds, len(rounds)) - 1
+    if tail_covered_end is not None and rounds[end_idx] <= tail_covered_end:
+        uncovered_idx = next(
+            (idx for idx, r in enumerate(rounds) if r > tail_covered_end),
+            len(rounds) - 1,
+        )
+        end_idx = min(uncovered_idx + max(1, grow_rounds) - 1, len(rounds) - 1)
+    window_end_round = rounds[end_idx]
+    window_messages = [m for m in messages if m.round <= window_end_round]
+    prompt: str | None = None
+    if build_prompt:
+        conv = _render_window(window_messages, rounds[0], window_end_round, turn_cap)
+        prompt = _fill_prompt(prior_summary or "（无）", conv, room, cfg=cfg)
+    return TailWindowPlan(
+        session_id=session_id,
+        room=room,
+        card_source=card_source,
+        branch=branch,
+        plan=plan,
+        prior_summary=prior_summary,
+        messages=messages,
+        window_messages=window_messages,
+        window_end_round=window_end_round,
+        prompt=prompt,
+    )
+
+
+def commit_session_cards(
+    conn: sqlite3.Connection,
+    run_id: str,
+    session_id: str,
+    room: str,
+    card_source: str,
+    model_name: str,
+    plan: _TailRewritePlan,
+    branch: tree_cards.TreeBranch | None,
+    messages: list[Message],
+    new_cards: list[dict],
+) -> list[dict]:
+    """Atomically replace the owned tail card, insert new cards, bind nodes, and audit."""
+    if plan.owned_tail_card_id is not None:
+        delete_card(conn, plan.owned_tail_card_id)
+
+    for i, c in enumerate(new_cards):
+        c["session_id"] = session_id
+        c["timestamp"] = _timestamp_for_card(messages, c)
+        c["card_id"] = f"{session_id[:8]}#{plan.next_card_seq + i}"
+        c["room"] = room
+        c["model"] = model_name
+        c["source"] = card_source
+        insert_card(conn, c, label="pipeline", source_file="")
+        lo, hi = c.get("turns", [None, None])[0], c.get("turns", [None, None])[1]
+        if branch is not None:
+            if lo is not None:
+                attach_card_nodes_direct(
+                    conn,
+                    c["card_id"],
+                    tree_cards.branch_node_ids_for_range(branch, lo, hi),
+                )
+        else:
+            attach_card_nodes(conn, c["card_id"], session_id, lo, hi)
+
+    rewrote_own_card = plan.owned_tail_card_id is not None
+    step = "gen_cards_update" if rewrote_own_card else "gen_cards"
+    summary = f"rewrite: -1 +{len(new_cards)} cards" if rewrote_own_card else f"{len(new_cards)} cards"
+    record_model_call(
+        conn, run_id, step, f"session={session_id}",
+        summary, new_cards, session_id=session_id,
+    )
+    conn.commit()
+    return new_cards
+
+
+def _rewrite_session_tail(
+    conn: sqlite3.Connection,
+    run_id: str,
+    session_id: str,
+    model: ModelRunner,
+    room: str,
+    *,
+    allow_noop: bool,
+    cfg: Config | None = None,
+) -> list[dict]:
+    prepared = prepare_session_tail_window(
+        conn, session_id, room, allow_noop=allow_noop, build_prompt=False, cfg=cfg
+    )
+    if prepared is None:
+        return []
 
     window_no = 0
 
@@ -452,41 +566,21 @@ def _rewrite_session_tail(
         conn.commit()
 
     new_cards = generate(
-        messages, model, prior_summary=prior_summary, room=room,
+        prepared.messages, model, prior_summary=prepared.prior_summary, room=room,
         call_observer=audit_call, cfg=cfg,
     )
-
-    if plan.owned_tail_card_id is not None:
-        delete_card(conn, plan.owned_tail_card_id)
-
-    for i, c in enumerate(new_cards):
-        c["session_id"] = session_id
-        c["timestamp"] = _timestamp_for_card(messages, c)
-        c["card_id"] = f"{session_id[:8]}#{plan.next_card_seq + i}"
-        c["room"] = room
-        c["model"] = model.name
-        c["source"] = card_source
-        insert_card(conn, c, label="pipeline", source_file="")
-        lo, hi = c.get("turns", [None, None])[0], c.get("turns", [None, None])[1]
-        if branch is not None:
-            if lo is not None:
-                attach_card_nodes_direct(
-                    conn,
-                    c["card_id"],
-                    tree_cards.branch_node_ids_for_range(branch, lo, hi),
-                )
-        else:
-            attach_card_nodes(conn, c["card_id"], session_id, lo, hi)
-
-    rewrote_own_card = plan.owned_tail_card_id is not None
-    step = "gen_cards_update" if rewrote_own_card else "gen_cards"
-    summary = f"rewrite: -1 +{len(new_cards)} cards" if rewrote_own_card else f"{len(new_cards)} cards"
-    record_model_call(
-        conn, run_id, step, f"session={session_id}",
-        summary, new_cards, session_id=session_id,
+    return commit_session_cards(
+        conn,
+        run_id,
+        session_id,
+        room,
+        prepared.card_source,
+        model.name,
+        prepared.plan,
+        prepared.branch,
+        prepared.messages,
+        new_cards,
     )
-    conn.commit()
-    return new_cards
 
 
 def _card_seq_num(card_id: str) -> int:

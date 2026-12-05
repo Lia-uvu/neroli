@@ -86,17 +86,37 @@ def rebuild_index(conn: sqlite3.Connection) -> dict:
     return {"status": "rebuilt", "resolve": resolve_stats, "vector_index": vec_stats, **stats}
 
 
+class AutoCardsPartialError(RuntimeError):
+    """Raised when auto-cards completes some updates but hits session or index errors."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        updated_count: int = 0,
+        updated_rooms: tuple[str, ...] = (),
+        failed_sessions: tuple[tuple[str, str, str], ...] = (),
+        total_targets: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.updated_count = updated_count
+        self.updated_rooms = updated_rooms
+        self.failed_sessions = failed_sessions
+        self.total_targets = total_targets
+
+
 def finalize_card_updates(
     conn: sqlite3.Connection,
     viewer: str | None = None,
     *,
     cfg: Config | None = None,
 ) -> dict:
-    """Refresh derived index and context after cards change."""
-    index_stats = {"status": "skipped", "reason": "settings.index.rebuild_after_cards=false"}
-    if load_settings().get("index", {}).get("rebuild_after_cards", True):
-        index_stats = rebuild_index(conn)
+    """Refresh context first (unconditionally) and derived index after cards change."""
     rebuild_context(conn, viewer=viewer, cfg=cfg)
+    active_settings = cfg.settings if (cfg is not None and cfg.settings) else load_settings()
+    index_stats = {"status": "skipped", "reason": "settings.index.rebuild_after_cards=false"}
+    if active_settings.get("index", {}).get("rebuild_after_cards", True):
+        index_stats = rebuild_index(conn)
     return index_stats
 
 
@@ -647,24 +667,29 @@ def auto_generate_cards(
     model: ModelRunner | Callable[[str | None, str], ModelRunner],
     *,
     cfg: Config | None = None,
+    targets: list[dict] | None = None,
 ) -> int:
     """双阈值触发：检查条件 → 找需要更新的 session → 增量出卡 → 刷 last-24。返回处理的 session 数。"""
     active_cfg = cfg or config.load()
     s = _card_gen_settings(cfg)
     max_per_trigger = s.get("max_sessions_per_trigger", 3)
 
-    targets = _sessions_needing_update_details(conn, cfg=active_cfg)
-    if not targets:
-        return 0
+    if targets is None:
+        targets = _sessions_needing_update_details(conn, cfg=active_cfg)
+        if not targets:
+            return 0
 
-    ok, _reason = check_card_gen_threshold(conn, cfg=active_cfg)
-    if not ok:
-        return 0
+        ok, _reason = check_card_gen_threshold(conn, cfg=active_cfg)
+        if not ok:
+            return 0
 
-    targets = targets[:max_per_trigger]
+        targets = targets[:max_per_trigger]
+    elif not targets:
+        return 0
 
     count = 0
-    failures: list[tuple[str, Exception]] = []
+    updated_rooms: list[str] = []
+    failures: list[tuple[str, str, Exception]] = []
     for item in targets:
         session_id = item["session_id"]
         room = item["room"]
@@ -673,18 +698,42 @@ def auto_generate_cards(
             runner = model(source, room) if callable(model) else model
             update_session_cards(conn, run_id, session_id, runner, room=room, cfg=active_cfg)
             count += 1
+            updated_rooms.append(room)
+            rebuild_context(conn, cfg=active_cfg)
         except Exception as exc:
             conn.rollback()
-            failures.append((session_id, exc))
+            failures.append((session_id, room, exc))
             print(f"  auto-cards FAILED {session_id}: {exc}")
 
+    index_error: Exception | None = None
     if count:
-        finalize_card_updates(conn, cfg=active_cfg)
+        try:
+            index_stats = finalize_card_updates(conn, cfg=active_cfg)
+            if isinstance(index_stats, dict):
+                resolve_status = (index_stats.get("resolve") or {}).get("status")
+                pack_status = (index_stats.get("vector_index") or {}).get("status")
+                if resolve_status == "resolve_failed" or pack_status == "pack_failed":
+                    print(f"  rebuilt index: {index_stats}")
+        except Exception as exc:
+            index_error = exc
+            print(f"  auto-cards index rebuild FAILED: {exc}")
 
-    if failures:
-        raise RuntimeError(
-            f"auto-cards failed for {len(failures)}/{len(targets)} sessions; "
-            "see preceding FAILED lines"
+    if failures or index_error is not None:
+        if failures:
+            msg = (
+                f"auto-cards failed for {len(failures)}/{len(targets)} sessions; "
+                "see preceding FAILED lines"
+            )
+            if index_error is not None:
+                msg += f" (and index rebuild failed: {index_error})"
+        else:
+            msg = f"auto-cards index rebuild failed after updating {count} sessions: {index_error}"
+        raise AutoCardsPartialError(
+            msg,
+            updated_count=count,
+            updated_rooms=tuple(dict.fromkeys(updated_rooms)),
+            failed_sessions=tuple((sid, rm, str(exc)) for sid, rm, exc in failures),
+            total_targets=len(targets),
         )
 
     return count

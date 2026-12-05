@@ -10,8 +10,11 @@
 | `*-watch-cards` | `KeepAlive` | 轮询 `change_watermarks('nodes')` → `cli.py --auto-cards` |
 | `*-nightly` | 04:00 | 索引 + salience + `cards-last-24.md` + `last24_summary` + `curate`（`generate_missing_cards=true` 时才补漏出卡） |
 | `*-backup` | 定时 | `bin/backup-db.sh`：SQLite `.backup` → 配置备份目录 |
+| `*-watch-queue` | `WatchPaths` + 5m 兜底 | `bin/import-card-queue.sh`：消费 `data/{card,curate,last24}-queue` 中已完成的结果 JSON（`StartInterval=300` 兜底节流窗口漏触发） |
+| `*-sync-drive` | 每 5 分钟 | `bin/sync-queue-drive.sh`：通过 `rclone` 双向同步本地 queue 与 Google Drive（需先完成 `rclone` OAuth 授权） |
 
-- 日志统一落 `logs/{watch-ingest,watch-cards,nightly,backup}.log`；`bin/nightly.sh` 开跑前对超过 `2MB`（`NEROLI_LOG_MAX_BYTES`）的日志执行 copytruncate 轮转（保留 `.1`）。
+- 日志统一落 `logs/{watch-ingest,watch-cards,nightly,backup,watch-queue,drive-sync}.log`；`bin/nightly.sh` 开跑前对超过 `2MB`（`NEROLI_LOG_MAX_BYTES`）的日志执行 copytruncate 轮转（保留 `.1`）。
+- **本地报警（`bin/alert-lib.sh` + `bin/alert-local.sh`）**：`nightly.sh`、`watch-cards.sh`、`watch.sh`、`backup-db.sh` 与 `sync-queue-drive.sh` 统一经 `bin/alert-lib.sh` 触发本地 gitignored `bin/alert-local.sh`（macOS 通知 + Apple Reminder 双通道）。常驻 watcher 的同类连续失败通过 `data/alert-state/` 做冷却去重（默认 6 小时），恢复成功后自动清除去重状态；短时等锁（`< 1800s`）不误报。其中 `sync-queue-drive.sh` 对运行期失败默认连续失败 2 次才触发报警（防 DarkWake / 网络瞬态误报），静态配置错误（`rc=2`）立即报警。
 - **改 `src/` 或做迁移前必停两个白天 watcher**，防止 watcher 拿改到一半的代码或旧 schema 跑生产库：
 
 ```sh

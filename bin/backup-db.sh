@@ -5,11 +5,14 @@ set -euo pipefail
 
 PIPELINE="$(cd "$(dirname "$0")/.." && pwd)"
 CLI="$PIPELINE/bin/cli.py"
+source "$PIPELINE/bin/alert-lib.sh"
+trap 'neroli_alert "每日 DB 备份失败（第 ${LINENO} 行），详见 logs/backup.log"' ERR
 
 DEST=$(python3 "$CLI" config setting backup.dir --default "")
 KEEP=$(python3 "$CLI" config setting backup.keep --default 14)
 if [[ -z "$DEST" ]]; then
   echo "settings.backup.dir 未配置，跳过备份" >&2
+  neroli_alert "每日 DB 备份失败：settings.backup.dir 未配置"
   exit 1
 fi
 DB_DEST="$DEST/databases"

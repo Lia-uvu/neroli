@@ -310,6 +310,65 @@ class ConfigValidationTest(unittest.TestCase):
                 base_dir=self.root,
             )
 
+    def test_queue_model_profile_parsing_and_validation(self) -> None:
+        cfg = config.from_dicts(
+            {"rooms": [{"name": "den"}]},
+            {
+                "model_profiles": {
+                    "gemini-app": {
+                        "provider": "queue",
+                        "model": "gemini-app",
+                        "queue_dir": "data/card-queue",
+                    },
+                    "abs-queue": {
+                        "provider": "queue",
+                        "model": "ext",
+                        "queue_dir": str(self.root / "abs-q"),
+                    },
+                },
+                "card_gen": {"model_profile": "gemini-app"},
+            },
+            base_dir=self.root,
+        )
+        self.assertEqual(cfg.model_profile("gemini-app").provider, "queue")
+        self.assertEqual(
+            cfg.model_profile("gemini-app").queue_dir,
+            self.root / "data" / "card-queue",
+        )
+        self.assertEqual(
+            cfg.model_profile("abs-queue").queue_dir,
+            self.root / "abs-q",
+        )
+
+        with self.assertRaisesRegex(ValueError, "requires 'queue_dir'"):
+            config.from_dicts(
+                {"rooms": [{"name": "den"}]},
+                {
+                    "model_profiles": {
+                        "bad-queue": {
+                            "provider": "queue",
+                            "model": "gemini-app",
+                        }
+                    }
+                },
+                base_dir=self.root,
+            )
+
+        with self.assertRaisesRegex(ValueError, "'queue_dir' must be a non-empty string"):
+            config.from_dicts(
+                {"rooms": [{"name": "den"}]},
+                {
+                    "model_profiles": {
+                        "bad-queue": {
+                            "provider": "queue",
+                            "model": "gemini-app",
+                            "queue_dir": "",
+                        }
+                    }
+                },
+                base_dir=self.root,
+            )
+
     def test_modules_have_no_import_time_config_reads(self) -> None:
         code = (
             "import sys\n"
@@ -320,7 +379,7 @@ class ConfigValidationTest(unittest.TestCase):
             "config.load_settings = _boom\n"
             "for name in ('outputs', 'policy', 'workbench', 'timefmt', 'embedding', "
             "'entity_resolve', 'graph', 'community', 'treesnap', 'context', 'last24', "
-            "'curator', 'gen_cards', 'pipeline', 'db', 'loaders'):\n"
+            "'curator', 'gen_cards', 'card_queue', 'pipeline', 'db', 'loaders'):\n"
             "    __import__(name)\n"
         )
         proc = subprocess.run(

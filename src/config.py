@@ -20,7 +20,7 @@ SETTINGS_FILE = MEMORY / "config" / "settings.json"
 PERSONAS_DIR = MEMORY / "prompts" / "personas"
 
 
-VALID_MODEL_PROVIDERS = frozenset({"cli", "api", "ollama"})
+VALID_MODEL_PROVIDERS = frozenset({"cli", "api", "ollama", "queue"})
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,7 @@ class ModelProfile:
     temperature: float = 0.0
     max_tokens: int | None = None
     timeout: float | None = None
+    queue_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,8 @@ class RoomConfig:
     outputs: frozenset[str] = frozenset()
     last24_max_chars: int | None = None
     last24_model: str | None = None
+    midlayer_model: str | None = None
+    curator_context: tuple[Path, ...] = ()
 
     def has_output(self, name: str) -> bool:
         return name in self.outputs
@@ -252,6 +255,33 @@ def _parse_room(raw: Any, *, base_dir: Path) -> RoomConfig:
             )
         last24_model = raw_last24_model.strip()
 
+    raw_midlayer_model = raw.get("midlayer_model")
+    midlayer_model: str | None = None
+    if raw_midlayer_model is not None:
+        if not isinstance(raw_midlayer_model, str) or not raw_midlayer_model.strip():
+            raise ValueError(
+                f"room {name!r} 'midlayer_model' must be a non-empty string"
+            )
+        midlayer_model = raw_midlayer_model.strip()
+
+    raw_ctx = raw.get("curator_context")
+    curator_context: tuple[Path, ...] = ()
+    if raw_ctx is not None:
+        if not isinstance(raw_ctx, list):
+            raise ValueError(f"room {name!r} 'curator_context' must be an array")
+        ctx_base = room_dir if room_dir is not None else base_dir
+        ctx_paths: list[Path] = []
+        for item in raw_ctx:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"room {name!r} 'curator_context' entries must be non-empty strings"
+                )
+            p = Path(item.strip()).expanduser()
+            if not p.is_absolute():
+                p = ctx_base / p
+            ctx_paths.append(p)
+        curator_context = tuple(ctx_paths)
+
     return RoomConfig(
         name=name,
         dir=room_dir,
@@ -260,6 +290,8 @@ def _parse_room(raw: Any, *, base_dir: Path) -> RoomConfig:
         outputs=frozenset(enabled_outputs),
         last24_max_chars=last24_max_chars,
         last24_model=last24_model,
+        midlayer_model=midlayer_model,
+        curator_context=curator_context,
     )
 
 
@@ -338,7 +370,11 @@ def _parse_source(raw: Any, *, base_dir: Path) -> SourceConfig:
     )
 
 
-def parse_model_profiles(settings: dict[str, Any] | None = None) -> tuple[ModelProfile, ...]:
+def parse_model_profiles(
+    settings: dict[str, Any] | None = None,
+    *,
+    base_dir: Path = MEMORY,
+) -> tuple[ModelProfile, ...]:
     s = settings if settings is not None else load_settings()
     raw_profiles = s.get("model_profiles")
     if raw_profiles is None:
@@ -391,6 +427,18 @@ def parse_model_profiles(settings: dict[str, Any] | None = None) -> tuple[ModelP
             isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0
         ):
             raise ValueError(f"model_profiles[{name!r}] 'timeout' must be a positive number")
+        raw_queue_dir = spec.get("queue_dir")
+        resolved_queue_dir: Path | None = None
+        if raw_queue_dir is not None:
+            if not isinstance(raw_queue_dir, str) or not raw_queue_dir.strip():
+                raise ValueError(f"model_profiles[{name!r}] 'queue_dir' must be a non-empty string")
+            resolved_queue_dir = Path(raw_queue_dir.strip()).expanduser()
+            if not resolved_queue_dir.is_absolute():
+                resolved_queue_dir = base_dir / resolved_queue_dir
+        if provider == "queue" and resolved_queue_dir is None:
+            raise ValueError(
+                f"model_profiles[{name!r}] with provider='queue' requires 'queue_dir'"
+            )
         profiles.append(
             ModelProfile(
                 name=name,
@@ -403,6 +451,7 @@ def parse_model_profiles(settings: dict[str, Any] | None = None) -> tuple[ModelP
                 temperature=float(temperature),
                 max_tokens=max_tokens,
                 timeout=float(timeout) if timeout is not None else None,
+                queue_dir=resolved_queue_dir,
             )
         )
     return tuple(profiles)
@@ -460,6 +509,17 @@ def validate_config(cfg: Config) -> None:
             raise ValueError(
                 f"room {room.name!r} 'last24_model' references unknown model profile {room.last24_model!r}"
             )
+        if room.midlayer_model is not None and not cfg.has_model_profile(room.midlayer_model):
+            raise ValueError(
+                f"room {room.name!r} 'midlayer_model' references unknown model profile {room.midlayer_model!r}"
+            )
+        if room.dir is not None and room.curator_context:
+            digest_path = (room.dir / "digest.md").resolve()
+            for ctx_path in room.curator_context:
+                if ctx_path.resolve() == digest_path:
+                    raise ValueError(
+                        f"room {room.name!r} 'curator_context' must not include digest.md"
+                    )
 
     seen_pairs: set[tuple[str, str]] = set()
     for src in cfg.source_configs:
@@ -526,7 +586,7 @@ def from_dicts(
     rooms = tuple(_parse_room(item, base_dir=base_dir) for item in raw_rooms)
     sources = tuple(_parse_source(item, base_dir=base_dir) for item in raw_sources)
     settings_dict = dict(settings_data or {})
-    profiles = parse_model_profiles(settings_dict)
+    profiles = parse_model_profiles(settings_dict, base_dir=base_dir)
     cfg = Config(
         rooms=rooms,
         source_configs=sources,
@@ -620,6 +680,29 @@ def stop_tags(settings: dict[str, Any] | None = None) -> set[str]:
 
 
 _USERNAME_RE = re.compile(r"\{user[-_]?name\}")
+_AGY_INCLUDE_RE = re.compile(r"^\s*@\[[^\]]+\]\([^)]+\)\s*$", re.MULTILINE)
+_CC_INCLUDE_RE = re.compile(
+    r"^\s*@(?:~|\.\.?|/)?[^\s]+(?:/[^\s]+|\.md)\s*$", re.MULTILINE
+)
+_EMPTY_TAG_RE = re.compile(r"<([A-Za-z_][\w-]*)>\s*</\1>")
+
+
+def strip_file_includes(text: str) -> str:
+    """Strip unexpanded @-include lines and resulting empty XML-like wrappers."""
+    cleaned = _AGY_INCLUDE_RE.sub("", text)
+    cleaned = _CC_INCLUDE_RE.sub("", cleaned)
+    while True:
+        updated = _EMPTY_TAG_RE.sub("", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def read_persona_text(path: Path) -> str:
+    """Read a room persona/entry file with standalone @-includes stripped."""
+    return strip_file_includes(path.read_text(encoding="utf-8"))
 
 
 def fill_username(text: str, settings: dict[str, Any] | None = None) -> str:

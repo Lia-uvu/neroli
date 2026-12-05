@@ -3,7 +3,7 @@
   "timezone": "UTC",
 
   "model_profiles": {
-    "_comment": "INSTALL. Named model profiles referenced by card_gen.model_profile, rooms.json sources[].card_model, entity_resolve.judge_profile, last24_summary.model_profile, and midlayer.model_profile. provider: cli | api | ollama. 'cli' builds a codex exec command by default; set cli_cmd to use another headless CLI ({model} is replaced with profile.model, prompt via stdin). Note last24_summary and midlayer need an agentic CLI that can run ./recall and ./submit. 'api' reads its key from api_key_env in .env.",
+    "_comment": "INSTALL. Named model profiles referenced by card_gen.model_profile, rooms.json sources[].card_model, entity_resolve.judge_profile, last24_summary.model_profile, and midlayer.model_profile. provider: cli | api | ollama | queue. 'cli' builds a codex exec command by default; set cli_cmd to use another headless CLI ({model} is replaced with profile.model, prompt via stdin). Note last24_summary and midlayer need an agentic CLI that can run ./recall and ./submit. 'api' reads its key from api_key_env in .env. 'queue' exports async jobs to queue_dir for external runners via cards --export-jobs / --import-jobs.",
     "default": {
       "provider": "cli",
       "model": "gpt-5.5",
@@ -104,7 +104,7 @@
   },
 
   "last24_summary": {
-    "_comment": "Agent-written short recent context. Per-room toggle lives in config/rooms.json -> outputs.last24_summary.",
+    "_comment": "Agent-written short recent context. Optional structure_file overrides the yard structure path (defaults to prompts/structure.md). Per-room toggle lives in config/rooms.json -> outputs.last24_summary.",
     "enabled": false,
     "agent_name": "Assistant",
     "model_profile": "summary",
@@ -137,7 +137,7 @@
   },
 
   "midlayer": {
-    "_comment": "INSTALL: enabled + model_profile. Night curator (digest.md). Per-room toggle lives in config/rooms.json -> outputs.midlayer.",
+    "_comment": "INSTALL: enabled + model_profile. Night curator (digest.md). Per-room toggle lives in config/rooms.json -> outputs.midlayer; optional per-room profile override via rooms.json -> midlayer_model.",
     "enabled": true,
     "model_profile": "default",
     "timeout_seconds": 900,

@@ -34,13 +34,12 @@ done
 exec >> "$LOG" 2>&1
 echo "==== $(date '+%Y-%m-%d %H:%M:%S %z') nightly start ===="
 
+source "$PIPELINE/bin/alert-lib.sh"
+
 # 报警：写日志之外，存在 bin/alert-local.sh（gitignored，部署方自备）就调它。
 # 各步失败静默吞掉的教训：2026-07-11 curate 连崩，digest/constants 冻了三天才被人发现。
 alert() {
-  echo "[alert] $1"
-  if [[ -x "$PIPELINE/bin/alert-local.sh" ]]; then
-    "$PIPELINE/bin/alert-local.sh" "$1" || true
-  fi
+  neroli_alert "$1"
 }
 trap 'alert "nightly 在第 ${LINENO} 行意外退出，详见 logs/nightly.log"' ERR
 
@@ -62,7 +61,9 @@ fi
 
 # 2. 重建 v2 索引（Leiden hierarchy + .npz vector cache；settings.index 可切换/暂停）
 echo "[2/7] rebuild index"
-with_lock python3 cli.py --rebuild-index
+INDEX_OUT="$(with_lock python3 cli.py --rebuild-index)"
+printf '%s\n' "$INDEX_OUT"
+neroli_check_index_degraded "$INDEX_OUT" "nightly-index-degraded" "nightly 实体裁判/索引重建软降级" "logs/nightly.log" "rebuilt index:"
 
 # 3. 预热 share 向量（--sem 跨房间匹配用；幂等，只补缺的，失败不挡后续）
 echo "[3/7] backfill share vectors"

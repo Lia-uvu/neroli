@@ -12,7 +12,14 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from model import CLIModel, _build_codex_cmd_with_effort, _codex_bin, default_codex_command
+from config import ModelProfile
+from model import (
+    CLIModel,
+    _build_codex_cmd_with_effort,
+    _codex_bin,
+    build_model_from_profile,
+    default_codex_command,
+)
 
 
 class CLIModelSuccessArtifactTest(unittest.TestCase):
@@ -111,6 +118,16 @@ class CodexCommandTest(unittest.TestCase):
 
     def test_default_command_replaces_codex_base_instructions(self):
         self.assert_uses_minimal_instructions(default_codex_command("gpt-test"))
+
+    def test_build_model_from_profile_rejects_queue_provider(self):
+        profile = ModelProfile(
+            name="gemini-app",
+            provider="queue",
+            model="gemini-app",
+            queue_dir=Path("/tmp/card-queue"),
+        )
+        with self.assertRaisesRegex(ValueError, "provider='queue'"):
+            build_model_from_profile(profile)
 
 
 if __name__ == "__main__":

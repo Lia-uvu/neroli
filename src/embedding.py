@@ -19,6 +19,8 @@ import re
 import sqlite3
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -80,8 +82,30 @@ def _embed_ollama(
         return json.loads(r.read())["embedding"]
 
 
+_EMBED_API_RETRYABLE_STATUS = frozenset({400, 408, 429, 500, 502, 503, 504})
+_EMBED_API_MAX_RETRIES = 2
+_EMBED_API_BACKOFF_BASE = 1.0
+
+
+def _read_http_error_detail(exc: urllib.error.HTTPError, limit: int = 500) -> str:
+    try:
+        return exc.read().decode("utf-8", errors="replace").strip()[:limit]
+    except Exception:
+        return ""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+
+
 def _embed_api(
-    text: str, model: str = "BAAI/bge-m3", *, timeout: float = 120.0
+    text: str,
+    model: str = "BAAI/bge-m3",
+    *,
+    timeout: float = 120.0,
+    max_retries: int = _EMBED_API_MAX_RETRIES,
+    backoff_base: float = _EMBED_API_BACKOFF_BASE,
 ) -> list[float]:
     _env_from_dotenv()
     base = os.environ["CLAUDE_MEMORY_API_BASE_URL"].rstrip("/")
@@ -91,8 +115,27 @@ def _embed_api(
         data=json.dumps({"model": model, "input": text}).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())["data"][0]["embedding"]
+    for attempt in range(max_retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read())["data"][0]["embedding"]
+        except urllib.error.HTTPError as exc:
+            detail = _read_http_error_detail(exc)
+            if exc.code in _EMBED_API_RETRYABLE_STATUS and attempt < max_retries:
+                time.sleep(backoff_base * (2**attempt))
+                continue
+            raise RuntimeError(
+                f"embedding API failed with HTTP {exc.code} "
+                f"(model={model}, chars={len(text)}): {detail or exc.reason}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt < max_retries:
+                time.sleep(backoff_base * (2**attempt))
+                continue
+            raise RuntimeError(
+                f"embedding API request failed (model={model}, chars={len(text)}): {exc}"
+            ) from exc
+    raise AssertionError("unreachable")
 
 
 def get_embedding(
@@ -111,7 +154,12 @@ def get_embedding(
     vec = (
         _embed_ollama(text, model, timeout=timeout)
         if backend == "ollama"
-        else _embed_api(text, model, timeout=timeout)
+        else _embed_api(
+            text,
+            model,
+            timeout=timeout,
+            max_retries=0 if timeout <= 10.0 else _EMBED_API_MAX_RETRIES,
+        )
     )
     ck.write_text(json.dumps(vec))
     return vec

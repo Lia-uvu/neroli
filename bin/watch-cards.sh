@@ -16,6 +16,7 @@ STATE="${CARD_WATCH_STATE:-$PIPELINE/data/card-watch-watermark}"
 LOCKDIR="$PIPELINE/data/ingest.lock.d"
 LOCK_LABEL="card-watch"
 source "$PIPELINE/bin/lock-lib.sh"
+source "$PIPELINE/bin/alert-lib.sh"
 
 ONCE=0
 if [[ "${1:-}" == "--once" ]]; then
@@ -67,15 +68,18 @@ _deferred_sig() {
 }
 
 poll_once() {
-  local revision previous enabled out rc sig
+  local revision previous enabled out rc sig held reason alert_sig
   revision="$(read_revision)" || {
     echo "[card-watch] $(date '+%F %T') DB/${WATERMARK_NAME} 水位不可读（是否尚未迁移 schema v18？）: $DB" >&2
+    neroli_alert "card-watch 无法读取 ${WATERMARK_NAME} 水位，详见 logs/watch-cards.log" "watch-cards-db" "revision-unreadable"
     return 1
   }
   [[ "$revision" =~ ^[0-9]+$ ]] || {
     echo "[card-watch] 非法 ${WATERMARK_NAME} revision: ${revision:-<empty>}" >&2
+    neroli_alert "card-watch 读到非法 ${WATERMARK_NAME} 水位（${revision:-empty}），详见 logs/watch-cards.log" "watch-cards-db" "revision-invalid"
     return 1
   }
+  neroli_alert_clear "watch-cards-db"
 
   previous="$(cat "$STATE" 2>/dev/null || true)"
   if [[ ! "$previous" =~ ^[0-9]+$ ]] || (( previous > revision )); then
@@ -104,8 +108,28 @@ poll_once() {
       echo "[card-watch] 本次 auto-cards 失败；保持水位待冷却后重试" >&2
       LAST_DEFERRED_SIG="$sig"
     fi
+    held="$(neroli_alert_lock_held_seconds "$out")"
+    if [[ -n "$held" ]]; then
+      if (( held >= 1800 )); then
+        neroli_alert "白天出卡等锁超时（held=${held}s），详见 logs/watch-cards.log" "watch-cards-lock" "lock-timeout"
+      fi
+    else
+      reason="$(printf '%s\n' "$out" | grep -E 'auto-cards error:|auto-cards failed|auto-cards last24 FAILED|last24 .*: FAILED|FAILED|Error:' | tail -n 1 || true)"
+      if [[ -z "$reason" ]]; then
+        reason="$(printf '%s\n' "$out" | awk 'NF{line=$0} END{print line}')"
+      fi
+      reason="$(printf '%s' "${reason:-exit $rc}" | tr '\r\n\t' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | cut -c 1-140)"
+      alert_sig="$(printf '%s' "$reason" | sed -E 's/[0-9]+/[N]/g')"
+      neroli_alert "白天出卡/摘要失败：${reason}（详见 logs/watch-cards.log）" "watch-cards-auto" "$alert_sig"
+    fi
     return 1
   fi
+
+  neroli_alert_clear "watch-cards-lock"
+  if grep -q 'updated ' <<<"$out" || ! grep -q 'pending)' <<<"$out"; then
+    neroli_alert_clear "watch-cards-auto"
+  fi
+  neroli_check_index_degraded "$out" "watch-cards-index-degraded" "实体裁判/索引重建软降级" "logs/watch-cards.log" "updated "
 
   if grep -q 'pending)' <<<"$out"; then
     # 有待出卡会话在 1 小时窗口内攒批等待：不推进 watermark，等冷却到期自动批处理；

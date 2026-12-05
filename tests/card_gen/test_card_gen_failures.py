@@ -12,11 +12,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+import argparse  # noqa: E402
+import json  # noqa: E402
+from unittest import mock  # noqa: E402
+
+import cli  # noqa: E402
 import config  # noqa: E402
 import db  # noqa: E402
 from gen_cards import process_session_cards, update_session_cards  # noqa: E402
 from memory_types import Message  # noqa: E402
-from pipeline import auto_generate_cards, check_card_gen_threshold  # noqa: E402
+from pipeline import (  # noqa: E402
+    AutoCardsPartialError,
+    auto_generate_cards,
+    check_card_gen_threshold,
+    finalize_card_updates,
+)
 
 
 def _messages(session_id: str, lo: int, hi: int, source_file: str = "") -> list[Message]:
@@ -185,6 +195,158 @@ class CardGenFailureSafetyTest(unittest.TestCase):
             ).fetchone()[0],
             1,
         )
+
+    def test_partial_auto_cards_updates_cards_last24_and_runs_last24_summary(self):
+        root = Path(self.tmp.name)
+        dir_a = root / "room_a"
+        dir_b = root / "room_b"
+        proj_a = root / ".claude" / "projects" / "room_a"
+        proj_b = root / ".claude" / "projects" / "room_b"
+        for d in (dir_a, dir_b, proj_a, proj_b):
+            d.mkdir(parents=True)
+        persona_a = root / "room_a.md"
+        persona_b = root / "room_b.md"
+        persona_a.write_text("room_a persona\n", encoding="utf-8")
+        persona_b.write_text("room_b persona\n", encoding="utf-8")
+        cfg = config.from_dicts(
+            {
+                "rooms": [
+                    {
+                        "name": "room_a",
+                        "dir": str(dir_a),
+                        "persona": str(persona_a),
+                        "outputs": {"cards_last24": True, "last24_summary": True},
+                    },
+                    {
+                        "name": "room_b",
+                        "dir": str(dir_b),
+                        "persona": str(persona_b),
+                        "outputs": {"cards_last24": True, "last24_summary": True},
+                    },
+                ],
+                "sources": [
+                    {
+                        "adapter": "claude-code",
+                        "room": "room_a",
+                        "path": str(proj_a),
+                        "watch": False,
+                        "cards": True,
+                    },
+                    {
+                        "adapter": "claude-code",
+                        "room": "room_b",
+                        "path": str(proj_b),
+                        "watch": False,
+                        "cards": True,
+                    },
+                ],
+            },
+            settings_data={
+                "timezone": "Asia/Shanghai",
+                "model_profiles": {
+                    "cli-default": {"provider": "cli", "model": "example-cli-model"}
+                },
+                "card_gen": {
+                    "min_new_turns": 3,
+                    "min_interval_minutes": 60,
+                    "min_first_session_turns": 3,
+                    "model_profile": "cli-default",
+                },
+                "index": {"rebuild_after_cards": False},
+                "last24_summary": {
+                    "enabled": True,
+                    "agent_name": "Summarizer",
+                    "model_profile": "cli-default",
+                    "max_chars": 300,
+                },
+            },
+            base_dir=root,
+        )
+        msgs_a = _messages("aaaaaaaa-sess", 1, 3, source_file=str(proj_a / "a.jsonl"))
+        msgs_b = _messages("bbbbbbbb-sess", 1, 3, source_file=str(proj_b / "b.jsonl"))
+        self._ingest_with_nodes(msgs_a, room="room_a")
+        self._ingest_with_nodes(msgs_b, room="room_b")
+
+        class _RoomCardModel:
+            name = "fake:card"
+
+            def __init__(self, room: str) -> None:
+                self.room = room
+
+            def run(self, _prompt: str) -> str:
+                if self.room == "room_b":
+                    raise RuntimeError("room_b card model down")
+                return "turns:1-3\nheadline:room_a card created\nshare:\nprivate:secret\ntags:test"
+
+        with redirect_stdout(StringIO()), self.assertRaises(AutoCardsPartialError) as ctx:
+            auto_generate_cards(
+                self.conn,
+                self._run_id(_RoomCardModel("room_a")),
+                lambda _src, room: _RoomCardModel(room),
+                cfg=cfg,
+            )
+        self.assertEqual(ctx.exception.updated_count, 1)
+        self.assertEqual(ctx.exception.updated_rooms, ("room_a",))
+        cards_a = (dir_a / "cards-last-24.md").read_text(encoding="utf-8")
+        self.assertIn("room_a card created", cards_a)
+
+        # Now test cli._run_auto_cards end-to-end with another session in room_a + failing room_b
+        self._ingest_with_nodes(
+            _messages("aaaaaaaa-sess-2", 1, 3, source_file=str(proj_a / "a2.jsonl")),
+            room="room_a",
+        )
+        self.conn.execute("DELETE FROM model_calls")
+        self.conn.commit()
+
+        class _SummaryRunner:
+            name = "fake:summary"
+
+            def __init__(self, cwd: str) -> None:
+                self.cwd = Path(cwd)
+
+            def run(self, _prompt: str) -> str:
+                (self.cwd / "submission.json").write_text(
+                    json.dumps({"summary": "room_a summary updated cleanly."}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                return "(ok)"
+
+        args = argparse.Namespace(
+            db=Path(self.tmp.name) / "test.db",
+            context_room=None,
+            profile=None,
+            compare_turns=False,
+        )
+        with redirect_stdout(StringIO()), \
+             mock.patch("last24.WORKBENCH_DIR", root / "workbenches"), \
+             mock.patch.object(cli, "_card_model_resolver", return_value=lambda _s, r: _RoomCardModel(r)), \
+             mock.patch.object(cli, "_build_runner_for_profile", side_effect=lambda *_a, **kw: _SummaryRunner(kw["cwd"])):
+            rc = cli._run_auto_cards(self.conn, args, cfg, dry_run=False)
+
+        self.assertEqual(rc, 1)
+        self.assertIn("room_a summary updated cleanly.", (dir_a / "summary-last-24.md").read_text(encoding="utf-8"))
+        self.assertIn("最近24小时没有可见的新事件卡。", (dir_b / "summary-last-24.md").read_text(encoding="utf-8"))
+
+    def test_finalize_card_updates_writes_cards_last24_even_if_index_fails(self):
+        root = Path(self.tmp.name)
+        dir_a = root / "room_a"
+        dir_a.mkdir()
+        persona = root / "room_a.md"
+        persona.write_text("persona\n", encoding="utf-8")
+        cfg = config.from_dicts(
+            {"rooms": [{"name": "room_a", "dir": str(dir_a), "persona": str(persona), "outputs": {"cards_last24": True}}]},
+            settings_data={"index": {"rebuild_after_cards": True}},
+            base_dir=root,
+        )
+        self.conn.execute(
+            "INSERT INTO cards (card_id, session_id, headline, share, private, timestamp, room) "
+            "VALUES ('c#1', 's1', 'card visible before index', 'share', '', datetime('now'), 'room_a')"
+        )
+        self.conn.commit()
+        with mock.patch("pipeline.rebuild_index", side_effect=RuntimeError("index boom")), \
+             self.assertRaisesRegex(RuntimeError, "index boom"):
+            finalize_card_updates(self.conn, cfg=cfg)
+        self.assertIn("card visible before index", (dir_a / "cards-last-24.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
