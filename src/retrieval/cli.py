@@ -93,8 +93,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--select",
         choices=["platter", "full"],
-        default="platter",
-        help="时间/概览拼盘层级（platter | full）",
+        default=None,
+        help="时间/概览拼盘层级（platter | full；指定 --cluster 时默认 full 展开全部标题）",
     )
     ap.add_argument(
         "--rooms",

@@ -258,9 +258,9 @@ class NeroliMcpServerTest(unittest.TestCase):
                 },
             ),
             "neroli_card": (
-                ["viewer", "card_id"],
+                ["viewer"],
                 {
-                    "viewer", "card_id", "include_raw", "raw_context_turns",
+                    "viewer", "card_id", "card_ids", "include_raw", "raw_context_turns",
                     "context_window", "context_direction",
                 },
             ),
@@ -557,6 +557,124 @@ class NeroliMcpServerTest(unittest.TestCase):
         # Expand budget (2) concentrates on c-den cards instead of wasting on c-noise
         self.assertNotIn("== den#5 ==", out)
         self.assertIn("== den#3 ==", out)
+
+    def test_cluster_id_defaults_to_full_headlines_while_platter_opt_in_folds(self) -> None:
+        # neroli_recall with cluster_id unfolds all headlines (including den#2) by default
+        recall_dir = self.call(
+            "neroli_recall",
+            {"viewer": "den", "cluster_id": "c-den", "expand": 1},
+        )
+        self.assertIn("den#2", recall_dir)
+        self.assertNotIn("折叠", recall_dir)
+        self.assertEqual(sum(1 for ln in recall_dir.splitlines() if ln.startswith("== ")), 1)
+
+        # Explicit select='platter' still folds den#2
+        recall_platter = self.call(
+            "neroli_recall",
+            {"viewer": "den", "cluster_id": "c-den", "select": "platter", "expand": 1},
+        )
+        self.assertNotIn("den#2", recall_platter)
+        self.assertIn("折叠", recall_platter)
+
+        # neroli_cluster with cluster_id also unfolds all headlines by default
+        cluster_dir = self.call(
+            "neroli_cluster",
+            {"viewer": "den", "cluster_id": "c-den", "expand": 1},
+        )
+        self.assertIn("den#2", cluster_dir)
+        self.assertNotIn("折叠", cluster_dir)
+
+        cluster_platter = self.call(
+            "neroli_cluster",
+            {"viewer": "den", "cluster_id": "c-den", "select": "platter", "expand": 1},
+        )
+        self.assertNotIn("den#2", cluster_platter)
+        self.assertIn("折叠", cluster_platter)
+
+    def test_other_branches_include_top_matching_headline_preview(self) -> None:
+        writable = db.connect(self.path)
+        writable.execute(
+            "INSERT INTO clusters (cluster_id, summary, parent_cluster_id, level) VALUES ('c-side', '零碎礼物', 'c-root', 2)"
+        )
+        db.insert_card(
+            writable,
+            _card(
+                "den#7",
+                room="den",
+                headline="顺手挑了条围巾当礼物",
+                share="路过买了礼物围巾",
+                ts="2026-08-08T10:00:00Z",
+            ),
+        )
+        writable.execute(
+            "INSERT INTO cluster_members (card_id, cluster_id, role) VALUES ('den#7', 'c-side', 'primary')"
+        )
+        # Boost c-den so c-side sits in runner-up range (0.35 <= ratio < 0.65)
+        db.insert_card(
+            writable,
+            _card(
+                "den#8",
+                room="den",
+                headline="礼物的第二轮确认",
+                share="再次确认礼物清单",
+                ts="2026-08-09T10:00:00Z",
+            ),
+        )
+        writable.execute(
+            "INSERT INTO cluster_members (card_id, cluster_id, role) VALUES ('den#8', 'c-den', 'primary')"
+        )
+        writable.commit()
+        writable.close()
+
+        out = self.call(
+            "neroli_recall",
+            {"viewer": "den", "query": "礼物", "expand": 1},
+        )
+        self.assertIn("── 其他相关枝条 ──", out)
+        self.assertIn("📁 [c-side] (1卡命中)", out)
+        self.assertIn("↳ den#7", out)
+        self.assertIn("顺手挑了条围巾当礼物", out)
+        self.assertNotIn("== den#7 ==", out)
+
+    def test_neroli_card_batch_card_ids_and_validation(self) -> None:
+        with mock.patch.dict("os.environ", {"RECALL_NO_LOG": "0"}, clear=False):
+            batch = self.call(
+                "neroli_card",
+                {"viewer": "den", "card_ids": ["den#1", "den#3", "den#1"]},
+            )
+        self.assertIn("== den#1 ==", batch)
+        self.assertIn("== den#3 ==", batch)
+        self.assertEqual(batch.count("== den#1 =="), 1)
+        self.assertIn("簇: [c-den]", batch)
+
+        logged = [
+            r[0]
+            for r in self.conn.execute(
+                "SELECT card_id FROM card_access ORDER BY rowid"
+            ).fetchall()
+        ]
+        self.assertEqual(logged, ["den#1", "den#3"])
+
+        # Partial visibility returns visible cards and redacts hidden ones
+        partial = self.call(
+            "neroli_card",
+            {"viewer": "den", "card_ids": ["den#1", "loft#2"]},
+        )
+        self.assertIn("== den#1 ==", partial)
+        self.assertIn("== loft#2 ==", partial)
+        self.assertIn("卡片不存在或当前视角不可见", partial)
+        self.assertNotIn("绝对秘密", partial)
+
+        # Validation errors
+        for bad_args in (
+            {"viewer": "den"},
+            {"viewer": "den", "card_id": "den#1", "card_ids": ["den#3"]},
+            {"viewer": "den", "card_ids": []},
+            {"viewer": "den", "card_ids": [f"den#{i}" for i in range(13)]},
+            {"viewer": "den", "card_ids": ["loft#2"]},
+        ):
+            res = mcp_server.call_tool(self.conn, "den", "neroli_card", bad_args, cfg=self.cfg)
+            self.assertTrue(res["isError"], bad_args)
 
 
 if __name__ == "__main__":

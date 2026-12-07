@@ -70,25 +70,36 @@ echo "[3/7] backfill share vectors"
 python3 "$PIPELINE/scripts/backfill_share_vecs.py" \
   || alert "share 向量预热失败，--sem 跨房间会漏新卡（continuing）"
 
-# 4. 离线 Jev 显著度打标（card_salience；默认每晚全树重剥并清理陈旧卡；
-#    score_salience.py 开场已快照候选簇且逐簇短事务提交，推理期间不持有 ingest.lock.d，
-#    避免 ~10 分钟 MLX 全量推理阻塞白天 watch.sh / watch-cards.sh）
-SALIENCE_PY=$(python3 -c "import json; s=json.load(open('$SETTINGS')).get('salience',{}); print(s.get('python','') if s.get('enabled') else '')")
-SALIENCE_MODE=$(python3 -c "import json; print(json.load(open('$SETTINGS')).get('salience',{}).get('nightly_mode', 'full'))")
+# 4. 离线 Jev 显著度打标（card_salience；默认走 API 增量指纹重算并清理陈旧卡；
+#    score_salience.py 开场已快照候选簇且逐簇短事务提交，推理期间不持有 ingest.lock.d）
+SALIENCE_ENABLED=$(python3 -c "import json; print('true' if json.load(open('$SETTINGS')).get('salience',{}).get('enabled') else 'false')")
+SALIENCE_BACKEND=$(python3 -c "import json; print(json.load(open('$SETTINGS')).get('salience',{}).get('backend', 'mlx'))")
+SALIENCE_PY=$(python3 -c "import json; print(json.load(open('$SETTINGS')).get('salience',{}).get('python',''))")
+SALIENCE_MODE=$(python3 -c "import json; print(json.load(open('$SETTINGS')).get('salience',{}).get('nightly_mode', 'changed'))")
 SALIENCE_LIMIT=$(python3 -c "import json; print(json.load(open('$SETTINGS')).get('salience',{}).get('nightly_limit', 0))")
-if [[ -n "$SALIENCE_PY" && -x "$SALIENCE_PY" ]]; then
-  SALIENCE_ARGS=()
+SALIENCE_RUNNER=""
+if [[ "$SALIENCE_ENABLED" == "true" ]]; then
+  if [[ "$SALIENCE_BACKEND" == "api" ]]; then
+    SALIENCE_RUNNER="python3"
+  elif [[ -n "$SALIENCE_PY" && -x "$SALIENCE_PY" ]]; then
+    SALIENCE_RUNNER="$SALIENCE_PY"
+  fi
+fi
+if [[ -n "$SALIENCE_RUNNER" ]]; then
+  SALIENCE_ARGS=(--backend "$SALIENCE_BACKEND")
   if [[ "$SALIENCE_MODE" == "full" ]]; then
     SALIENCE_ARGS+=(--force)
+  elif [[ "$SALIENCE_MODE" == "changed" ]]; then
+    SALIENCE_ARGS+=(--changed)
   fi
   if [[ "$SALIENCE_LIMIT" =~ ^[0-9]+$ ]] && (( SALIENCE_LIMIT > 0 )); then
     SALIENCE_ARGS+=(--limit "$SALIENCE_LIMIT")
   fi
-  echo "[4/7] score card salience (mode=$SALIENCE_MODE, limit=$SALIENCE_LIMIT)"
-  "$SALIENCE_PY" "$PIPELINE/scripts/score_salience.py" "${SALIENCE_ARGS[@]}" \
+  echo "[4/7] score card salience (backend=$SALIENCE_BACKEND, mode=$SALIENCE_MODE, limit=$SALIENCE_LIMIT)"
+  "$SALIENCE_RUNNER" "$PIPELINE/scripts/score_salience.py" "${SALIENCE_ARGS[@]}" \
     || alert "card_salience 打标失败（continuing）"
 else
-  echo "[4/7] score card salience skipped (salience disabled or python not executable)"
+  echo "[4/7] score card salience skipped (salience disabled or runner unavailable)"
 fi
 
 # 5. 刷原料 cards-last-24

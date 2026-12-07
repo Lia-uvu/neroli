@@ -586,5 +586,234 @@ class MlxScorerLogicTest(unittest.TestCase):
         self.assertEqual(head_calls, [1])
 
 
+class ApiNoulAndFingerprintTests(unittest.TestCase):
+    def test_extract_log_odds_handles_case_variants_and_missing_side(self) -> None:
+        resp_both = {
+            "choices": [
+                {
+                    "logprobs": {
+                        "content": [
+                            {
+                                "top_logprobs": [
+                                    {"token": "Yes", "logprob": -0.1},
+                                    {"token": " yes", "logprob": -3.0},
+                                    {"token": "No", "logprob": -2.5},
+                                    {"token": "other", "logprob": -9999.0},
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 1200, "prompt_cache_hit_tokens": 1000},
+        }
+        lo, p_toks, h_toks = salience.ApiNoulScorer.extract_log_odds(resp_both)
+        expected_yes = math.log(math.exp(-0.1) + math.exp(-3.0))
+        self.assertAlmostEqual(lo, expected_yes - (-2.5), places=6)
+        self.assertEqual((p_toks, h_toks), (1200, 1000))
+
+        resp_no_only = {
+            "choices": [
+                {
+                    "logprobs": {
+                        "content": [
+                            {
+                                "top_logprobs": [
+                                    {"token": "No", "logprob": -0.01},
+                                    {"token": "是", "logprob": -11.0},
+                                    {"token": "Yes", "logprob": -9999.0},
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        lo_no, _, _ = salience.ApiNoulScorer.extract_log_odds(resp_no_only)
+        # floor_lp = min(-0.01, -11.0) - 1.0 = -12.0; lo = -12.0 - (-0.01)
+        self.assertAlmostEqual(lo_no, -11.99, places=6)
+
+    def test_score_cluster_warms_prefix_and_caps_top_keys(self) -> None:
+        scorer = salience.ApiNoulScorer(
+            model="deepseek-flash", api_key="test-key", max_workers=2
+        )
+        seen_order: list[str] = []
+        card_logits = {
+            1: (math.log(0.95), math.log(0.05)),   # +2.94
+            2: (math.log(0.60), math.log(0.40)),   # +0.41 (< threshold 1.0)
+            3: (math.log(0.99), math.log(0.01)),   # +4.60 (rank 1)
+            4: (math.log(0.85), math.log(0.15)),   # +1.73 (rank 3)
+            5: (math.log(0.97), math.log(0.03)),   # +3.48 (rank 2)
+        }
+
+        def fake_post(payload: dict) -> dict:
+            user_msg = payload["messages"][1]["content"]
+            idx = int(user_msg.split("[")[1].split("]")[0])
+            seen_order.append(f"c{idx}")
+            ly, ln = card_logits[idx]
+            return {
+                "choices": [
+                    {
+                        "logprobs": {
+                            "content": [
+                                {
+                                    "top_logprobs": [
+                                        {"token": "Yes", "logprob": ly},
+                                        {"token": "No", "logprob": ln},
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 500, "prompt_cache_hit_tokens": 0 if idx == 1 else 450},
+            }
+
+        scorer._post_json = fake_post  # type: ignore[method-assign]
+        cards = [
+            {
+                "card_id": f"c{i}",
+                "timestamp": f"2026-12-0{i}",
+                "room": "greenhouse",
+                "headline": f"H{i}",
+                "share": f"S{i}",
+            }
+            for i in range(1, 6)
+        ]
+        recs = scorer.score_cluster("主题", cards, key_threshold=1.0, max_keys=3)
+        self.assertEqual(seen_order[0], "c1")
+        self.assertEqual(scorer.calls, 5)
+        self.assertEqual(scorer.prompt_tokens, 2500)
+        self.assertEqual(scorer.cache_hit_tokens, 1800)
+
+        by_id = {r["card_id"]: r for r in recs}
+        self.assertEqual(by_id["c3"]["is_key"], 1)
+        self.assertEqual(by_id["c3"]["pick_round"], 1)
+        self.assertEqual(by_id["c5"]["is_key"], 1)
+        self.assertEqual(by_id["c5"]["pick_round"], 2)
+        self.assertEqual(by_id["c1"]["is_key"], 1)
+        self.assertEqual(by_id["c1"]["pick_round"], 3)
+        # c4 cleared threshold 1.0 (+1.73) but max_keys=3 capped it out
+        self.assertEqual(by_id["c4"]["is_key"], 0)
+        self.assertIsNone(by_id["c4"]["pick_round"])
+        self.assertGreater(by_id["c4"]["salience"], 1.0)
+        # c2 below threshold
+        self.assertEqual(by_id["c2"]["is_key"], 0)
+
+    def test_changed_only_skips_unchanged_and_rescores_on_member_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "test.db"
+            fp_path = Path(tmp) / "fps.json"
+            conn = db.connect(db_path)
+            try:
+                cards = [
+                    _make_card(f"a#{i}", f"2026-12-0{i}T10:00:00Z", f"A{i}")
+                    for i in range(1, 6)
+                ] + [
+                    _make_card(f"b#{i}", f"2026-12-0{i}T10:00:00Z", f"B{i}")
+                    for i in range(1, 5)
+                ]
+                for c in cards:
+                    db.insert_card(conn, c)
+                for cid in ("cl_a", "cl_b"):
+                    conn.execute(
+                        "INSERT INTO clusters (cluster_id, summary) VALUES (?, ?)",
+                        (cid, cid),
+                    )
+                for i in range(1, 6):
+                    conn.execute(
+                        "INSERT INTO cluster_members (cluster_id, card_id, role) VALUES (?, ?, 'primary')",
+                        ("cl_a", f"a#{i}"),
+                    )
+                for i in range(1, 5):
+                    conn.execute(
+                        "INSERT INTO cluster_members (cluster_id, card_id, role) VALUES (?, ?, 'primary')",
+                        ("cl_b", f"b#{i}"),
+                    )
+                conn.commit()
+
+                scored_summaries: list[str] = []
+
+                class FakeApiScorer:
+                    def score_cluster(self, summary, cl_cards, *, key_threshold=1.0, max_keys=5):
+                        scored_summaries.append(summary)
+                        return [
+                            {
+                                "card_id": c["card_id"],
+                                "salience": 2.5 if i == 0 else -1.5,
+                                "is_key": 1 if i == 0 else 0,
+                                "pick_round": 1 if i == 0 else None,
+                                "cluster_size": len(cl_cards),
+                            }
+                            for i, c in enumerate(cl_cards)
+                        ]
+
+                scorer = FakeApiScorer()
+                st1 = salience.score_clusters(
+                    conn,
+                    scorer,
+                    min_size=4,
+                    model_name="api:deepseek-flash",
+                    changed_only=True,
+                    fingerprint_path=fp_path,
+                    cluster_workers=2,
+                )
+                self.assertEqual(st1["clusters_scored"], 2)
+                self.assertEqual(st1["clusters_skipped"], 0)
+                self.assertEqual(len(scored_summaries), 2)
+
+                # Even if Leiden renumbers cl_a -> cl_a_new with identical members, it still skips!
+                conn.execute("DELETE FROM clusters WHERE cluster_id='cl_a'")
+                conn.execute("DELETE FROM cluster_members WHERE cluster_id='cl_a'")
+                conn.execute("INSERT INTO clusters (cluster_id, summary) VALUES ('cl_a_new', 'cl_a_new')")
+                for i in range(1, 6):
+                    conn.execute(
+                        "INSERT INTO cluster_members (cluster_id, card_id, role) VALUES ('cl_a_new', ?, 'primary')",
+                        (f"a#{i}",),
+                    )
+                conn.commit()
+
+                scored_summaries.clear()
+                st2 = salience.score_clusters(
+                    conn,
+                    scorer,
+                    min_size=4,
+                    model_name="api:deepseek-flash",
+                    changed_only=True,
+                    fingerprint_path=fp_path,
+                    cluster_workers=2,
+                )
+                self.assertEqual(st2["clusters_scored"], 0)
+                self.assertEqual(st2["clusters_skipped"], 2)
+
+                # Add a 5th card to cl_b and remove a#5 -> both cl_b and cl_a_new rescore, a#5 gets pruned
+                c_b5 = _make_card("b#5", "2026-12-09T10:00:00Z", "B5")
+                db.insert_card(conn, c_b5)
+                conn.execute(
+                    "INSERT INTO cluster_members (cluster_id, card_id, role) VALUES ('cl_b', 'b#5', 'primary')"
+                )
+                conn.execute("DELETE FROM cluster_members WHERE card_id='a#5'")
+                conn.commit()
+
+                scored_summaries.clear()
+                st3 = salience.score_clusters(
+                    conn,
+                    scorer,
+                    min_size=4,
+                    model_name="api:deepseek-flash",
+                    changed_only=True,
+                    fingerprint_path=fp_path,
+                    cluster_workers=2,
+                )
+                self.assertEqual(st3["clusters_scored"], 2)
+                self.assertEqual(st3["pruned_stale"], 1)
+                gone = conn.execute(
+                    "SELECT 1 FROM card_salience WHERE card_id='a#5'"
+                ).fetchone()
+                self.assertIsNone(gone)
+            finally:
+                conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

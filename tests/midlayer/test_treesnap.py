@@ -293,23 +293,22 @@ class MultiscaleHippocampusRenderTest(unittest.TestCase):
             report_room = treesnap.render_report(
                 conn, night="2026-11-27", viewer=parse_view("room"), now=now
             )
-            # 1. m_launch 作为同期共爆中层节点合并出现，且远景虚化（🌫 + 高峰2026-05 + 子主题）
-            self.assertIn("🌫 [m_launch]", report_room)
-            self.assertIn("子枝合拢", report_room)
+            # 1. m_launch 作为同期共爆中层节点合并出现，且带稀疏月度分布与子主题
+            self.assertIn('<leaf id="m_launch" n="12" hist="05:12" merged="3"', report_room)
             self.assertIn("[room] 文档定稿 0", report_room)
-            # 2. 近期强叶 l_room_hot 清晰展开关键卡与折叠过程卡，并附带房间标记
-            self.assertIn("🔥 [l_room_hot]", report_room)
-            self.assertIn("折叠", report_room)
+            # 2. 近期强叶 l_room_hot 清晰展开关键卡（无折叠噪音），并附带房间标记
+            self.assertIn('<leaf id="l_room_hot" n="6" hist="11:6"', report_room)
+            self.assertNotIn("折叠", report_room)
             self.assertIn("[room] 主线进展 2", report_room)
-            # 3. card_access 翻热卡在顶部与枝条标记出现
-            self.assertIn("近期被 recall 翻热", report_room)
-            self.assertIn("rec#1(↻3) [room]", report_room)
+            # 3. card_access 翻热卡在顶部 <recalled> 与枝条属性出现
+            self.assertIn("<recalled>", report_room)
+            self.assertIn("rec#1 r=3 [room]", report_room)
             # 4. other-room 私有卡及其私密 tag 绝不出现在 room 视角里
             self.assertNotIn("外房私密标题", report_room)
             self.assertNotIn("外房机密tag", report_room)
             self.assertNotIn("l_other_priv", report_room)
-            # 5. 冷枝折叠为 tag
-            self.assertIn("🧊 冷枝", report_room)
+            # 5. 冷枝收拢在 <cold> 标签中
+            self.assertIn("<cold ", report_room)
 
             # other-room 视角可以看到自己的私有枝
             report_other = treesnap.render_report(

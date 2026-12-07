@@ -896,8 +896,9 @@ def _run_curate_stage(
             queue_dir=getattr(args, "queue_dir", None),
         )
         for item in res["imported"]:
+            fb = f" [+feedback {item['feedback_chars']}字]" if item.get("feedback_chars") else ""
             print(
-                f"imported {item['job_id']} [{item['room']}] ({item['digest_chars']}字)"
+                f"imported {item['job_id']} [{item['room']}] ({item['digest_chars']}字){fb}"
             )
         for item in res["failed"]:
             print(f"FAILED {item.get('job_id', '?')}: {item.get('error', 'unknown error')}")
@@ -954,7 +955,8 @@ def _run_curate_stage(
                     print(f"curate {r['room']}: queued ({r['job_id']} -> {r['queue_dir']})")
                     continue
                 via = "submit" if r.get("submitted") else "stdout-fallback"
-                print(f"curate {r['room']}: digest {r['digest_chars']}字 [{via}]")
+                fb = f" [+feedback {r['feedback_chars']}字]" if r.get("feedback_chars") else ""
+                print(f"curate {r['room']}: digest {r['digest_chars']}字 [{via}]{fb}")
 
         target_rooms = curator.curate_rooms(cfg=cfg)
         provider_override = getattr(args, "provider", None)

@@ -16,9 +16,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
+from zoneinfo import ZoneInfo
+
 import config
 import policy
 import submitcheck
+import timefmt
 import treesnap
 import workbench
 from config import MEMORY, Config, ModelProfile, fill_username, load_settings, read_persona_text, strip_file_includes
@@ -28,6 +31,7 @@ from policy import Field, parse_view
 
 CURATOR_DIR = MEMORY / "data" / "curator"
 PROMPT_FILE = MEMORY / "prompts" / "night-curator.md"
+STRUCTURE_FILE = MEMORY / "prompts" / "structure.md"
 
 
 def _midlayer_settings(cfg: Config | None = None) -> dict:
@@ -155,6 +159,75 @@ def _workbench_text(dest: Path, name: str, fallback: str = "（无）") -> str:
     return text or fallback
 
 
+def _read_stripped_file(path: Path | None) -> str:
+    if path is None or not path.is_file():
+        return ""
+    return strip_file_includes(path.read_text(encoding="utf-8"))
+
+
+def _structure_file_path(*, cfg: Config | None = None) -> Path | None:
+    settings = (cfg.settings if cfg and cfg.settings else load_settings()) or {}
+    for section in ("midlayer", "last24_summary"):
+        raw = (settings.get(section) or {}).get("structure_file")
+        if isinstance(raw, str) and raw.strip():
+            p = Path(raw.strip()).expanduser()
+            if not p.is_absolute():
+                base = cfg.base_dir if cfg is not None else MEMORY
+                p = base / p
+            return p.resolve() if p.is_file() else None
+    return STRUCTURE_FILE.resolve() if STRUCTURE_FILE.is_file() else None
+
+
+def _render_structure(*, cfg: Config) -> str:
+    content = _read_stripped_file(_structure_file_path(cfg=cfg))
+    return content or "（无）"
+
+
+def _summary_last24_path(room: str, *, cfg: Config) -> Path | None:
+    room_cfg = cfg.room(room)
+    if room_cfg is None:
+        return None
+    if room_cfg.dir is not None:
+        candidate = room_cfg.dir / "summary-last-24.md"
+        if candidate.is_file():
+            return candidate.resolve()
+    for ctx_path in room_cfg.curator_context:
+        if ctx_path.name == "summary-last-24.md" and ctx_path.is_file():
+            return ctx_path.resolve()
+    return None
+
+
+def _render_summary_last24(room: str, *, cfg: Config) -> str:
+    content = _read_stripped_file(_summary_last24_path(room, cfg=cfg))
+    return content or "（无）"
+
+
+def _render_long_term(room: str, *, cfg: Config) -> str:
+    room_cfg = cfg.room(room)
+    if room_cfg is None or not room_cfg.curator_context:
+        return "（无）"
+    excluded: set[Path] = set()
+    if room_cfg.dir is not None:
+        excluded.add((room_cfg.dir / "digest.md").resolve())
+    struct_path = _structure_file_path(cfg=cfg)
+    if struct_path is not None:
+        excluded.add(struct_path)
+    summary_path = _summary_last24_path(room, cfg=cfg)
+    if summary_path is not None:
+        excluded.add(summary_path)
+
+    sections: list[str] = []
+    for ctx_path in room_cfg.curator_context:
+        if ctx_path.name == "summary-last-24.md":
+            continue
+        if ctx_path.resolve() in excluded or not ctx_path.is_file():
+            continue
+        content = _read_stripped_file(ctx_path)
+        if content:
+            sections.append(f"### {ctx_path.name}\n\n{content}")
+    return "\n\n".join(sections) if sections else "（无）"
+
+
 def _render_room_context(room: str, persona: str, *, cfg: Config) -> str:
     """Assemble persona plus optional read-only curator_context files (never digest.md)."""
     sections = [persona] if persona else []
@@ -168,9 +241,7 @@ def _render_room_context(room: str, persona: str, *, cfg: Config) -> str:
         for ctx_path in room_cfg.curator_context:
             if digest_path is not None and ctx_path.resolve() == digest_path:
                 continue
-            if not ctx_path.is_file():
-                continue
-            content = strip_file_includes(ctx_path.read_text(encoding="utf-8"))
+            content = _read_stripped_file(ctx_path)
             if not content:
                 continue
             sections.append(f"### {ctx_path.name}\n\n{content}")
@@ -183,19 +254,30 @@ def _fill_prompt(
     active_cfg = cfg or config.load()
     persona = read_persona_text(_agent_persona_file(room, cfg=active_cfg))
     room_context = _render_room_context(room, persona, cfg=active_cfg)
+    structure = _render_structure(cfg=active_cfg)
+    long_term = _render_long_term(room, cfg=active_cfg)
+    summary_last24 = _render_summary_last24(room, cfg=active_cfg)
     tree_view = _workbench_text(dest, "tree-view.md")
     settings = active_cfg.settings or load_settings()
     template = fill_username(_prompt_template(), settings=settings)
     max_tok = str(digest_max_tokens(cfg=active_cfg))
-    template = template.replace("{digest-max}", max_tok).replace("{digest_max}", max_tok)
-    body = (
-        template.replace("{room-context}", room_context)
-        .replace("{room_context}", room_context)
-        .replace("{agent-persona}", persona)
-        .replace("{agent_persona}", persona)
-        .replace("{tree-view}", tree_view)
-        .replace("{tree_view}", tree_view)
-    )
+    replacements = {
+        "{digest-max}": max_tok,
+        "{digest_max}": max_tok,
+        "{room-context}": room_context,
+        "{room_context}": room_context,
+        "{agent-persona}": persona,
+        "{agent_persona}": persona,
+        "{structure}": structure,
+        "{long-term}": long_term,
+        "{long_term}": long_term,
+        "{summary-last-24}": summary_last24,
+        "{summary_last_24}": summary_last24,
+        "{tree-view}": tree_view,
+        "{tree_view}": tree_view,
+    }
+    pattern = re.compile("|".join(re.escape(k) for k in replacements))
+    body = pattern.sub(lambda m: replacements[m.group(0)], template)
     return f"# 今晚 {night}，房间：{room}\n\n{body}"
 
 
@@ -302,15 +384,19 @@ def run_curation(
             digest = _limit_digest(parsed.get("digest") or "", max_tokens=limit_tokens)
             if digest:
                 _write_digest(conn, room, night, digest, model.name, cfg=active_cfg)
+            feedback = _extract_feedback(parsed)
+            if feedback:
+                _write_feedback(room, night, feedback, model.name, cfg=active_cfg)
 
             conn.commit()
-            results.append(
-                {
-                    "room": room,
-                    "digest_chars": len(digest),
-                    "submitted": submitted,
-                }
-            )
+            entry: dict[str, Any] = {
+                "room": room,
+                "digest_chars": len(digest),
+                "submitted": submitted,
+            }
+            if feedback:
+                entry["feedback_chars"] = len(feedback)
+            results.append(entry)
         except Exception as exc:
             if not error_recorded:
                 conn.rollback()
@@ -457,6 +543,42 @@ def _write_digest(
     )
 
 
+def _extract_feedback(parsed: dict) -> str:
+    raw = parsed.get("feedback")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _feedback_path(*, cfg: Config | None = None) -> Path:
+    base = cfg.base_dir if cfg is not None else MEMORY
+    return base / "reports" / "curator-feedback.md"
+
+
+def _write_feedback(
+    room: str,
+    night: str,
+    feedback: str,
+    model: str,
+    *,
+    cfg: Config | None = None,
+) -> Path | None:
+    """将 curator 附带的使用反馈追加写入 reports/curator-feedback.md（不污染 digest）。"""
+    text = feedback.strip()
+    if not text:
+        return None
+    tz_name = (cfg.settings or {}).get("timezone") if cfg is not None else None
+    tz = ZoneInfo(str(tz_name)) if isinstance(tz_name, str) and tz_name.strip() else timefmt.configured_timezone()
+    stamp = dt.datetime.now(tz).strftime("%Y-%m-%d %H:%M %z")
+    path = _feedback_path(cfg=cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = ""
+    if not path.exists() or path.stat().st_size == 0:
+        header = "# Curator 反馈记录\n\n"
+    block = f"## {night} · {room}（{stamp}）\n\n> model: `{model}`\n\n{text}\n\n"
+    with path.open("a", encoding="utf-8") as f:
+        f.write(header + block)
+    return path
+
+
 def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
@@ -530,7 +652,7 @@ def export_curate_job(
         "<queue_output>\n"
         f"- 工作台目录：`{dest}`（内含 `tree-view.md`、只读 `./recall` 和门禁 `./submit`）。\n"
         f"- 如需核实旧卡细节，请先在 `{dest}` 下运行 `./recall ...`。\n"
-        f"- 完成后（可选先在 `{dest}` 跑 `./submit` 验证），务必把最终 JSON（`{{\"digest\": \"...\"}}`）写入 `{result_path}`（UTF-8；支持裸 JSON 或 ```json 代码块）。\n"
+        f"- 完成后（可选先在 `{dest}` 跑 `./submit` 验证），务必把最终 JSON（`{{\"digest\": \"...\"}}`，若有顺手反馈可加可选字段 `\"feedback\"`）写入 `{result_path}`（UTF-8；支持裸 JSON 或 ```json 代码块）。\n"
         "</queue_output>\n"
     )
     meta = {
@@ -651,6 +773,9 @@ def import_curate_jobs(
                 digest = _limit_digest(parsed.get("digest") or "", max_tokens=limit_tokens)
                 if digest:
                     _write_digest(conn, room, night, digest, f"queue:{model_name}", cfg=active_cfg)
+                feedback = _extract_feedback(parsed)
+                if feedback:
+                    _write_feedback(room, night, feedback, f"queue:{model_name}", cfg=active_cfg)
                 record_model_call(
                     conn, run_id, f"curate:{room}", prompt_text, raw_text, parsed, session_id=room
                 )
@@ -678,14 +803,15 @@ def import_curate_jobs(
                 continue
 
             _unlink_job_files(meta_path, prompt_path, result_path)
-            imported.append(
-                {
-                    "job_id": job_id,
-                    "room": room,
-                    "night": night,
-                    "digest_chars": len(digest),
-                    "model": model_name,
-                }
-            )
+            item: dict[str, Any] = {
+                "job_id": job_id,
+                "room": room,
+                "night": night,
+                "digest_chars": len(digest),
+                "model": model_name,
+            }
+            if feedback:
+                item["feedback_chars"] = len(feedback)
+            imported.append(item)
 
     return {"imported": imported, "failed": failed}

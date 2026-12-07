@@ -242,6 +242,12 @@ def render_recall(
                     out.append(
                         f"  📁 [{b['cluster_id']}] ({b['hit_count']}卡命中)  {b.get('summary', '')}"
                     )
+                    top_hit = b.get("top_hit")
+                    if top_hit:
+                        out.append(
+                            f"      ↳ {top_hit['card_id']}  {top_hit['local_time']}  "
+                            f"[{top_hit['room']}] {top_hit['headline']}"
+                        )
             other_hits = res.get("other_hits") or []
             if other_hits:
                 out.append("\n── 其他命中 ──")

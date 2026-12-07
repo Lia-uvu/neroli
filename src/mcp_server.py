@@ -33,6 +33,7 @@ DEFAULT_PROTOCOL_VERSION = "2025-11-25"
 MAX_QUERY_CHARS = 500
 MAX_CARD_FIELD_CHARS = 12_000
 MAX_EXPANDED_CARDS = 6
+MAX_BATCH_CARDS = 12
 MAX_RAW_CHARS = 48_000
 MAX_RAW_CONTEXT_TURNS = 10
 DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -75,20 +76,26 @@ TOOLS: tuple[dict[str, Any], ...] = (
             "   - query: topic, entity, or fuzzy clue (hybrid lexical + Z-calibrated semantic).\n"
             "   - since / until / hours: time slice (accepts YYYY-MM-DD or local-offset "
             "RFC 3339 like 2026-10-31T22:00:00+08:00; Z also accepted).\n"
-            "   - cluster_id: drill into one tree branch.\n"
+            "   - cluster_id: drill into one tree branch (defaults to select='full' "
+            "when select is omitted so all headlines appear as a directory, while "
+            "expand still caps full card bodies).\n"
             "   - rooms: narrow results without expanding viewer access.\n"
             "   Routing & fallback: pass query when the clue is a specific topic/entity; "
             "omit query and browse by time when the clue is mainly temporal (e.g. 'last "
             "night', 'yesterday') OR when a query missed an event that likely exists "
             "(screenshots, colloquial references, or wording absent from card text). For "
             "query mode, Neroli dynamically picks 1..max_lines genuinely relevant branches "
-            "instead of forcing 3. When locating a specific event by time, narrow "
-            "since/until to a few hours or raise max_lines (up to 12) so default "
-            "max_lines=6 does not hide lower-salience branches.\n"
+            "instead of forcing 3, and runner-up branches under '其他相关枝条' include a "
+            "top matching headline preview so you can judge relevance before drilling in. "
+            "When locating a specific event by time, narrow since/until to a few hours or "
+            "raise max_lines (up to 12) so default max_lines=6 does not hide "
+            "lower-salience branches.\n"
             "2. Strategy (select):\n"
-            "   - 'platter' (default): 3 salience tiers (expanded key/hit cards, "
-            "headline context, folded low-salience filler; falls back cleanly when unscored).\n"
-            "   - 'full': unfold every headline in scope without folding.\n"
+            "   - 'platter' (default unless cluster_id is set): 3 salience tiers "
+            "(expanded key/hit cards, headline context, folded low-salience filler; "
+            "falls back cleanly when unscored).\n"
+            "   - 'full' (default when cluster_id is set): unfold every headline in scope "
+            "without folding.\n"
             "   - 'sample': cross-branch cold-card sampling within scope (optional seed).\n"
             "3. Detail switches:\n"
             "   - expand (0..6, default 3): total full card payloads expanded across lines.\n"
@@ -133,12 +140,11 @@ TOOLS: tuple[dict[str, Any], ...] = (
                 "select": {
                     "type": "string",
                     "enum": ["platter", "full", "sample"],
-                    "default": "platter",
                     "description": (
-                        "'platter': 3-tier salience layout (key/hit cards expanded, "
-                        "context headlines, low-salience filler folded); "
-                        "'full': unfold every headline without folding; "
-                        "'sample': cross-branch cold-card sampling within scope."
+                        "'platter' (default without cluster_id): 3-tier salience layout "
+                        "(key/hit cards expanded, context headlines, low-salience filler folded); "
+                        "'full' (default when cluster_id is set): unfold every headline without "
+                        "folding; 'sample': cross-branch cold-card sampling within scope."
                     ),
                 },
                 "max_lines": {
@@ -196,20 +202,37 @@ TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "neroli_card",
-        "title": "Read a Neroli card, raw transcript, and siblings",
+        "title": "Read one or more Neroli cards, raw transcripts, and siblings",
         "description": (
-            "Deep-read one visible event card along with its primary event cluster and "
-            "salience metadata. Keep include_raw=false by default because verbatim "
-            "transcripts are very long—read the card body first, and only set "
-            "include_raw=true (with optional raw_context_turns) for room-owned verbatim "
-            "transcript nodes when exact original wording is needed. Use context_window>0 "
-            "to fetch chronological sibling cards from the same conversation/branch."
+            "Deep-read one visible event card (card_id) or batch-read up to "
+            f"{MAX_BATCH_CARDS} visible cards in one call (card_ids), along with "
+            "primary event cluster and salience metadata. Keep include_raw=false by "
+            "default because verbatim transcripts are very long—read the card body "
+            "first, and only set include_raw=true (with optional raw_context_turns) "
+            "for room-owned verbatim transcript nodes when exact original wording is "
+            "needed. Use context_window>0 to fetch chronological sibling cards from "
+            "the same conversation/branch."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "viewer": VIEWER_SCHEMA,
-                "card_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                "card_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "Single card ID to read (mutually exclusive with card_ids).",
+                },
+                "card_ids": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "minItems": 1,
+                    "maxItems": MAX_BATCH_CARDS,
+                    "description": (
+                        f"Batch-read 1..{MAX_BATCH_CARDS} visible cards in one call "
+                        "(mutually exclusive with card_id)."
+                    ),
+                },
                 "include_raw": {
                     "type": "boolean",
                     "default": False,
@@ -240,7 +263,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "description": "Sibling card window direction when context_window > 0.",
                 },
             },
-            "required": ["viewer", "card_id"],
+            "required": ["viewer"],
             "additionalProperties": False,
         },
         "annotations": dict(_READ_ONLY_ANNOTATIONS),
@@ -251,7 +274,8 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "description": (
             "Navigate the hierarchical Leiden event tree. Omit cluster_id to list top-level "
             "topic directories; pass cluster_id to inspect its ancestor path, child branches, "
-            "and chronological platter (or select='full' for all headlines)."
+            "and chronological timeline (defaults to select='full' so all headlines appear "
+            "as a directory while expand caps full bodies; pass select='platter' to fold filler)."
         ),
         "inputSchema": {
             "type": "object",
@@ -266,8 +290,10 @@ TOOLS: tuple[dict[str, Any], ...] = (
                 "select": {
                     "type": "string",
                     "enum": ["platter", "full"],
-                    "default": "platter",
-                    "description": "'platter' folds low-salience filler; 'full' shows every headline.",
+                    "description": (
+                        "'full' (default when cluster_id is set): shows every headline; "
+                        "'platter': folds low-salience filler."
+                    ),
                 },
                 "rooms": ROOMS_SCHEMA,
                 "since": {"type": "string", "maxLength": 64, "description": TIME_INPUT_DESCRIPTION},
@@ -454,6 +480,32 @@ def _viewer_notes(
     return notes
 
 
+def _parse_card_ids(arguments: dict[str, Any]) -> tuple[list[str], bool]:
+    has_single = arguments.get("card_id") is not None
+    has_batch = arguments.get("card_ids") is not None
+    if has_single and has_batch:
+        raise ToolInputError("provide either card_id or card_ids, not both")
+    if not has_single and not has_batch:
+        raise ToolInputError("card_id or card_ids is required")
+    if has_single:
+        return [_required_text(arguments, "card_id", maximum=200)], False
+
+    raw = arguments["card_ids"]
+    if not isinstance(raw, list) or not raw:
+        raise ToolInputError(f"card_ids must be a non-empty array of 1..{MAX_BATCH_CARDS} card IDs")
+    if len(raw) > MAX_BATCH_CARDS:
+        raise ToolInputError(f"card_ids supports at most {MAX_BATCH_CARDS} entries")
+    cleaned: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ToolInputError("card_ids entries must be non-empty strings")
+        s = entry.strip()
+        if len(s) > 200:
+            raise ToolInputError("card_ids entry exceeds 200 characters")
+        cleaned.append(s)
+    return list(dict.fromkeys(cleaned)), True
+
+
 def _handle_recall(
     conn: sqlite3.Connection,
     view: View,
@@ -489,8 +541,8 @@ def _handle_recall(
     mode = arguments.get("mode", "auto")
     if mode not in {"auto", "keyword", "semantic"}:
         raise ToolInputError("mode must be 'auto', 'keyword', or 'semantic'")
-    select = arguments.get("select", "platter")
-    if select not in {"platter", "full", "sample"}:
+    select = arguments.get("select")
+    if select is not None and select not in {"platter", "full", "sample"}:
         raise ToolInputError("select must be 'platter', 'full', or 'sample'")
     max_lines = _optional_int(arguments, "max_lines", default=None, minimum=1, maximum=12)
     expand = _optional_int(
@@ -561,13 +613,14 @@ def _handle_card(
         {
             "viewer",
             "card_id",
+            "card_ids",
             "include_raw",
             "raw_context_turns",
             "context_window",
             "context_direction",
         },
     )
-    card_id = _required_text(arguments, "card_id", maximum=200)
+    ids, is_batch = _parse_card_ids(arguments)
     include_raw = _optional_bool(arguments, "include_raw", False)
     raw_context_turns = _optional_int(
         arguments, "raw_context_turns", default=0, minimum=0, maximum=MAX_RAW_CONTEXT_TURNS
@@ -579,44 +632,99 @@ def _handle_card(
     if context_direction not in {"around", "before"}:
         raise ToolInputError("context_direction must be 'around' or 'before'")
 
-    card_obj = retrieval.card(
-        conn, view, card_id, include_raw=include_raw, raw_context_turns=raw_context_turns
-    )
-    if card_obj is None:
+    if not is_batch:
+        card_id = ids[0]
+        card_obj = retrieval.card(
+            conn, view, card_id, include_raw=include_raw, raw_context_turns=raw_context_turns
+        )
+        if card_obj is None:
+            return _tool_error("card not found or not visible")
+
+        retrieval.record_card_access(
+            retrieval._db_path_from_conn(conn),
+            [card_obj.card_id],
+            view.label(),
+        )
+        meta = retrieval.card_metadata(conn, view, card_id)
+        sibs = (
+            retrieval.card_siblings(
+                conn,
+                view,
+                card_id,
+                direction=context_direction,
+                limit=context_window,
+            )
+            or []
+            if context_window
+            else None
+        )
+        notes = _viewer_notes(
+            view, cfg, raw_unavailable=card_obj.raw_unavailable if include_raw else None
+        )
+        rendered, _ = retrieval.format_card_detail(
+            card_obj,
+            show_raw=include_raw,
+            max_field_chars=MAX_CARD_FIELD_CHARS,
+            max_raw_chars=MAX_RAW_CHARS,
+            meta=meta,
+            siblings=sibs,
+            selected_card_id=card_id if sibs is not None else None,
+            notes=notes,
+        )
+        return _tool_result(rendered)
+
+    found_ids: list[str] = []
+    blocks: list[str] = []
+    remaining_raw = MAX_RAW_CHARS
+    raw_unavailable_hint: str | None = None
+
+    for card_id in ids:
+        card_obj = retrieval.card(
+            conn, view, card_id, include_raw=include_raw, raw_context_turns=raw_context_turns
+        )
+        if card_obj is None:
+            blocks.append(f"== {card_id} ==\n（卡片不存在或当前视角不可见）")
+            continue
+        found_ids.append(card_obj.card_id)
+        if include_raw and card_obj.raw is None and card_obj.raw_unavailable and raw_unavailable_hint is None:
+            raw_unavailable_hint = card_obj.raw_unavailable
+        meta = retrieval.card_metadata(conn, view, card_id)
+        sibs = (
+            retrieval.card_siblings(
+                conn,
+                view,
+                card_id,
+                direction=context_direction,
+                limit=context_window,
+            )
+            or []
+            if context_window
+            else None
+        )
+        block, used = retrieval.format_card_detail(
+            card_obj,
+            show_raw=include_raw,
+            max_field_chars=MAX_CARD_FIELD_CHARS,
+            max_raw_chars=remaining_raw,
+            meta=meta,
+            siblings=sibs,
+            selected_card_id=card_id if sibs is not None else None,
+        )
+        remaining_raw = max(0, remaining_raw - used)
+        blocks.append(block)
+
+    if not found_ids:
         return _tool_error("card not found or not visible")
 
     retrieval.record_card_access(
         retrieval._db_path_from_conn(conn),
-        [card_obj.card_id],
+        found_ids,
         view.label(),
     )
-    meta = retrieval.card_metadata(conn, view, card_id)
-    sibs = (
-        retrieval.card_siblings(
-            conn,
-            view,
-            card_id,
-            direction=context_direction,
-            limit=context_window,
-        )
-        or []
-        if context_window
-        else None
-    )
-    notes = _viewer_notes(
-        view, cfg, raw_unavailable=card_obj.raw_unavailable if include_raw else None
-    )
-    rendered, _ = retrieval.format_card_detail(
-        card_obj,
-        show_raw=include_raw,
-        max_field_chars=MAX_CARD_FIELD_CHARS,
-        max_raw_chars=MAX_RAW_CHARS,
-        meta=meta,
-        siblings=sibs,
-        selected_card_id=card_id if sibs is not None else None,
-        notes=notes,
-    )
-    return _tool_result(rendered)
+    notes = _viewer_notes(view, cfg, raw_unavailable=raw_unavailable_hint)
+    if notes:
+        blocks.append("\n".join(f"注：{note}" for note in notes))
+    return _tool_result("\n\n".join(blocks))
 
 
 def _handle_cluster(
@@ -631,8 +739,8 @@ def _handle_cluster(
         {"viewer", "cluster_id", "select", "rooms", "since", "until", "expand"},
     )
     cluster_id = _optional_text(arguments, "cluster_id", maximum=64)
-    select = arguments.get("select", "platter")
-    if select not in {"platter", "full"}:
+    select = arguments.get("select")
+    if select is not None and select not in {"platter", "full"}:
         raise ToolInputError("select must be 'platter' or 'full'")
     rooms = _optional_rooms(arguments)
     since, until = _time_range(arguments)
@@ -767,22 +875,27 @@ def dispatch(
                     "(1) Scope (equal priority: query, since/until/hours with YYYY-MM-DD "
                     "or local offset e.g. 2026-10-31T22:00:00+08:00, cluster_id, rooms) — "
                     "pass query for topic/entity clues (dynamically picks 1..max_lines "
-                    "genuinely relevant branches); omit query and browse by time for "
-                    "temporal clues ('last night'/'yesterday') or when a query missed; "
-                    "for specific events by time, narrow since/until to a few hours or "
-                    "raise max_lines up to 12 so default 6 does not truncate branches. "
-                    "(2) Strategy select ('platter' default, 'full', 'sample'). "
-                    "(3) Detail (expand 0..6, include_raw=false, include_history=false).\n"
+                    "genuinely relevant branches, and runner-up branches under '其他相关枝条' "
+                    "include a top matching headline preview); omit query and browse by time "
+                    "for temporal clues ('last night'/'yesterday') or when a query missed; "
+                    "pass cluster_id to drill into one branch (defaults to select='full' "
+                    "so all headlines unfold as a directory while expand still caps full "
+                    "bodies); for specific events by time, narrow since/until to a few hours "
+                    "or raise max_lines up to 12 so default 6 does not truncate branches. "
+                    "(2) Strategy select ('platter' default unless cluster_id is set, 'full', "
+                    "'sample'). (3) Detail (expand 0..6, include_raw=false, include_history=false).\n"
                     "- Platter tiers: default select='platter' outputs 3 salience tiers "
                     "(expanded cards, headline context, folded filler) without raw "
                     "transcripts. include_raw defaults to false—avoid enabling it on "
                     "initial recall because verbatim transcripts are very long.\n"
-                    "- neroli_card: deep-read one card with primary cluster & salience, "
-                    "optional include_raw=true (default false; use only when exact wording "
-                    "is needed) for room-owned transcript nodes, and context_window>0 "
-                    "for conversation siblings.\n"
+                    f"- neroli_card: deep-read one card (card_id) or up to {MAX_BATCH_CARDS} "
+                    "cards at once (card_ids) with primary cluster & salience, optional "
+                    "include_raw=true (default false; use only when exact wording is needed) "
+                    "for room-owned transcript nodes, and context_window>0 for conversation "
+                    "siblings.\n"
                     "- neroli_cluster: omit cluster_id to list top-level directories, or "
-                    "pass cluster_id to drill down branches and event timelines."
+                    "pass cluster_id to drill down branches and event timelines (defaults to "
+                    "select='full' to show all headlines; pass select='platter' to fold)."
                 ),
             },
         )

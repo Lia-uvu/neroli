@@ -355,8 +355,22 @@ def _rank_and_select_branches(
             if len(other_branches) >= 3:
                 break
             if cl_score_map[cl] >= 0.35 * top1:
+                best_hit = max(
+                    grouped[cl],
+                    key=lambda h: (h.score, h.timestamp or "", h.card_id),
+                )
                 other_branches.append(
-                    {"cluster_id": cl, "hit_count": len(grouped[cl])}
+                    {
+                        "cluster_id": cl,
+                        "hit_count": len(grouped[cl]),
+                        "top_hit": {
+                            "card_id": best_hit.card_id,
+                            "timestamp": best_hit.timestamp,
+                            "local_time": best_hit.local_time,
+                            "room": best_hit.room,
+                            "headline": best_hit.headline,
+                        },
+                    }
                 )
         if (
             warning is None
@@ -781,7 +795,7 @@ def recall_platter(
     cluster_id: str | None = None,
     rooms: Collection[str] | None = None,
     mode: str = "auto",
-    select: str = "platter",
+    select: str | None = None,
     max_lines: int | None = None,
     expand: int = 3,
     seed: int | None = None,
@@ -793,8 +807,11 @@ def recall_platter(
     _require_view(view)
     if mode not in {"auto", "keyword", "semantic"}:
         raise ValueError(f"unknown search mode: {mode!r}")
-    if select not in {"platter", "full", "sample"}:
-        raise ValueError(f"unknown select mode: {select!r}")
+    effective_select = (
+        select if select is not None else ("full" if cluster_id is not None else "platter")
+    )
+    if effective_select not in {"platter", "full", "sample"}:
+        raise ValueError(f"unknown select mode: {effective_select!r}")
 
     if hours is not None and since is None:
         since = (
@@ -805,7 +822,7 @@ def recall_platter(
     if cluster_id is not None:
         cluster_subtree = set(_subtree_ids(conn, cluster_id))
 
-    if select == "sample":
+    if effective_select == "sample":
         sample_count = max_lines if max_lines is not None else max(expand, 3)
         return _sample_platter(
             conn,
@@ -830,7 +847,7 @@ def recall_platter(
             cluster_subtree=cluster_subtree,
             rooms=rooms,
             mode=mode,
-            select=select,
+            select=effective_select,
             max_lines=max_lines,
             expand=expand,
             include_raw=include_raw,
@@ -846,7 +863,7 @@ def recall_platter(
         cluster_id=cluster_id,
         cluster_subtree=cluster_subtree,
         rooms=rooms,
-        select=select,
+        select=effective_select,
         max_lines=max_lines,
         expand=expand,
         include_raw=include_raw,
@@ -872,7 +889,7 @@ def cluster_view(
     view: View,
     *,
     cluster_id: str | None = None,
-    select: str = "platter",
+    select: str | None = None,
     rooms: Collection[str] | None = None,
     since: str | None = None,
     until: str | None = None,
@@ -881,8 +898,11 @@ def cluster_view(
 ) -> dict[str, Any] | None:
     """List visible top-level topic clusters or inspect one cluster's lineage, children, and timeline."""
     _require_view(view)
-    if select not in {"platter", "full"}:
-        raise ValueError(f"unknown select mode: {select!r}")
+    effective_select = (
+        select if select is not None else ("full" if cluster_id is not None else "platter")
+    )
+    if effective_select not in {"platter", "full"}:
+        raise ValueError(f"unknown select mode: {effective_select!r}")
     if cluster_id is None:
         comms = communities(conn, view, parent=None)
         return {
@@ -933,7 +953,7 @@ def cluster_view(
         "parent_cluster_id": row["parent_cluster_id"],
         "path": _cluster_lineage(conn, cluster_id),
         "children": [_format_community_entry(c) for c in children],
-        "select": select,
+        "select": effective_select,
         "total_cards": len(cards_chrono),
         "date_range": [dates[0], dates[-1]] if dates else ["", ""],
         "timeline": _build_platter_timeline(
@@ -941,7 +961,7 @@ def cluster_view(
             hit_map={},
             salience_map=salience_map,
             expanded_ids=expanded_set,
-            select=select,
+            select=effective_select,
         ),
         "expanded_cards": [details[cid] for cid in expanded_order if cid in details],
     }

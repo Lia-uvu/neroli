@@ -4,6 +4,7 @@
 用假的 model_factory 跑通 run_curation 的解析→落盘链路，Config 打到临时目录，
 绝不写真实 agent room，也绝不碰 data/fragments.db。
 """
+import json
 import shutil
 import sys
 import tempfile
@@ -298,6 +299,102 @@ class RunCurationRenderTest(unittest.TestCase):
         finally:
             conn.close()
             db_path.unlink(missing_ok=True)
+            shutil.rmtree(rooms_root, ignore_errors=True)
+
+    def test_split_placeholders_dedup_and_fallbacks(self):
+        rooms_root = Path(tempfile.mkdtemp())
+        room_dir = rooms_root / "room"
+        room_dir.mkdir(parents=True, exist_ok=True)
+        struct_file = rooms_root / "YARDS.md"
+        struct_file.write_text("Yard layout text.\n", encoding="utf-8")
+        (room_dir / "AGENTS.md").write_text(
+            "Pure persona.\n\n@kept.md\n",
+            encoding="utf-8",
+        )
+        (room_dir / "MEMORY.md").write_text("Long-term memory.", encoding="utf-8")
+        (room_dir / "kept.md").write_text(
+            "Manual kept with literal {tree-view}.", encoding="utf-8"
+        )
+        (room_dir / "summary-last-24.md").write_text(
+            "Recent 24h summary.", encoding="utf-8"
+        )
+        (room_dir / "digest.md").write_text("OLD DIGEST MUST NOT APPEAR", encoding="utf-8")
+
+        cfg = config.from_dicts(
+            {
+                "rooms": [
+                    {
+                        "name": "room",
+                        "dir": str(room_dir),
+                        "persona": str(room_dir / "AGENTS.md"),
+                        "curator_context": [
+                            str(struct_file),
+                            "MEMORY.md",
+                            "kept.md",
+                            "summary-last-24.md",
+                        ],
+                        "outputs": {"midlayer": True},
+                    }
+                ]
+            },
+            settings_data={
+                "midlayer": {"enabled": True, "structure_file": str(struct_file)}
+            },
+            base_dir=rooms_root,
+        )
+        wb = rooms_root / "wb"
+        wb.mkdir()
+        (wb / "tree-view.md").write_text("# TREE_CONTENT\n", encoding="utf-8")
+        split_tmpl = (
+            "P:[{agent-persona}]\n"
+            "S:[{structure}]\n"
+            "L:[{long-term}]\n"
+            "R:[{summary-last-24}]\n"
+            "T:[{tree-view}]"
+        )
+        try:
+            with mock.patch("curator._prompt_template", return_value=split_tmpl):
+                rendered = curator._fill_prompt("room", "2026-07-02", wb, cfg=cfg)
+            self.assertIn("P:[Pure persona.]", rendered)
+            self.assertIn("S:[Yard layout text.]", rendered)
+            self.assertIn(
+                "L:[### MEMORY.md\n\nLong-term memory.\n\n"
+                "### kept.md\n\nManual kept with literal {tree-view}.]",
+                rendered,
+            )
+            self.assertIn("R:[Recent 24h summary.]", rendered)
+            self.assertIn("T:[# TREE_CONTENT]", rendered)
+            self.assertNotIn("OLD DIGEST MUST NOT APPEAR", rendered)
+            self.assertEqual(rendered.count("Yard layout text."), 1)
+            self.assertEqual(rendered.count("Recent 24h summary."), 1)
+
+            bare_cfg = config.from_dicts(
+                {
+                    "rooms": [
+                        {
+                            "name": "room",
+                            "dir": str(rooms_root / "bare"),
+                            "persona": str(room_dir / "AGENTS.md"),
+                            "outputs": {"midlayer": True},
+                        }
+                    ]
+                },
+                settings_data={
+                    "midlayer": {
+                        "enabled": True,
+                        "structure_file": str(rooms_root / "missing-yards.md"),
+                    }
+                },
+                base_dir=rooms_root,
+            )
+            with mock.patch("curator._prompt_template", return_value=split_tmpl):
+                fallback_rendered = curator._fill_prompt(
+                    "room", "2026-07-02", wb, cfg=bare_cfg
+                )
+            self.assertIn("S:[（无）]", fallback_rendered)
+            self.assertIn("L:[（无）]", fallback_rendered)
+            self.assertIn("R:[（无）]", fallback_rendered)
+        finally:
             shutil.rmtree(rooms_root, ignore_errors=True)
 
     def test_per_room_midlayer_model_override_and_validation(self):
@@ -628,20 +725,24 @@ class CurateQueueTest(unittest.TestCase):
             ).fetchone()
             self.assertEqual(err_row["step"], "curate:other-room:error")
 
-            # Valid result: writes digest.md + digests row and unlinks queue files
+            # Valid result with optional feedback: writes digest.md + digests row + reports/curator-feedback.md and unlinks queue files
             result_path.write_text(
-                '```json\n{"digest": "queue room digest"}\n```', encoding="utf-8"
+                '```json\n{"digest": "queue room digest", "feedback": "cold 枝条看不出日期范围"}\n```',
+                encoding="utf-8",
             )
             good_res = curator.import_curate_jobs(conn, cfg=cfg)
             self.assertEqual(len(good_res["imported"]), 1)
             self.assertEqual(good_res["failed"], [])
+            self.assertGreater(good_res["imported"][0]["feedback_chars"], 0)
             self.assertFalse(meta_path.exists())
             self.assertFalse(prompt_path.exists())
             self.assertFalse(result_path.exists())
-            self.assertIn(
-                "queue room digest",
-                (rooms_root / "other-room" / "digest.md").read_text(encoding="utf-8"),
-            )
+            digest_text = (rooms_root / "other-room" / "digest.md").read_text(encoding="utf-8")
+            self.assertIn("queue room digest", digest_text)
+            self.assertNotIn("cold 枝条", digest_text)
+            fb_text = (rooms_root / "reports" / "curator-feedback.md").read_text(encoding="utf-8")
+            self.assertIn("2026-07-02 · other-room", fb_text)
+            self.assertIn("cold 枝条看不出日期范围", fb_text)
             row = conn.execute(
                 "SELECT body, model FROM digests WHERE room='other-room' AND night='2026-07-02'"
             ).fetchone()
@@ -651,6 +752,73 @@ class CurateQueueTest(unittest.TestCase):
             conn.close()
             path.unlink(missing_ok=True)
             shutil.rmtree(rooms_root, ignore_errors=True)
+
+
+class FeedbackTest(unittest.TestCase):
+    def test_run_curation_writes_feedback_only_when_non_empty(self):
+        conn, path = _tmp_conn()
+        rooms = Path(tempfile.mkdtemp())
+        cfg = _test_cfg(rooms)
+        wb = Path(tempfile.mkdtemp())
+        (wb / "tree-view.md").write_text("# tree\n", encoding="utf-8")
+        try:
+            conn.execute(
+                "INSERT INTO cards (card_id, session_id, share, timestamp, room) "
+                "VALUES ('t#1', 's1', 'card', '2026-07-02T12:00:00+00:00', 'room')"
+            )
+            conn.commit()
+
+            class _ModelNoFb:
+                name = "fake"
+
+                def run(self, _prompt):
+                    return '{"digest": "d1", "feedback": "   "}'
+
+            with mock.patch("curator.curate_rooms", return_value=["room"]), \
+                 mock.patch("curator.export_workbench", return_value=wb), \
+                 mock.patch("curator.cleanup_old_workbenches", return_value=[]):
+                res1 = curator.run_curation(conn, lambda _cwd: _ModelNoFb(), night="2026-07-02", cfg=cfg)
+            self.assertNotIn("feedback_chars", res1[0])
+            self.assertFalse((rooms / "reports" / "curator-feedback.md").exists())
+
+            conn.execute(
+                "INSERT INTO cards (card_id, session_id, share, timestamp, room) "
+                "VALUES ('t#2', 's2', 'card2', '2026-07-03T12:00:00+00:00', 'room')"
+            )
+            conn.commit()
+
+            class _ModelWithFb:
+                name = "fake"
+
+                def run(self, _prompt):
+                    (wb / "submission.json").write_text(
+                        json.dumps(
+                            {
+                                "digest": "d2",
+                                "feedback": "recall --cluster 希望能直接带出首尾日期",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                    return ""
+
+            with mock.patch("curator.curate_rooms", return_value=["room"]), \
+                 mock.patch("curator.export_workbench", return_value=wb), \
+                 mock.patch("curator.cleanup_old_workbenches", return_value=[]):
+                res2 = curator.run_curation(conn, lambda _cwd: _ModelWithFb(), night="2026-07-03", cfg=cfg)
+            self.assertGreater(res2[0]["feedback_chars"], 0)
+            fb_file = rooms / "reports" / "curator-feedback.md"
+            self.assertTrue(fb_file.is_file())
+            fb_text = fb_file.read_text(encoding="utf-8")
+            self.assertIn("2026-07-03 · room", fb_text)
+            self.assertIn("recall --cluster 希望能直接带出首尾日期", fb_text)
+            self.assertNotIn("recall --cluster", (rooms / "room" / "digest.md").read_text(encoding="utf-8"))
+        finally:
+            conn.close()
+            path.unlink(missing_ok=True)
+            shutil.rmtree(rooms, ignore_errors=True)
+            shutil.rmtree(wb, ignore_errors=True)
 
 
 if __name__ == "__main__":

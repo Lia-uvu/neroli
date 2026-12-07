@@ -1,11 +1,22 @@
 """Offline Jev NONE-sentinel zero-sum peeling for per-card salience scoring."""
 from __future__ import annotations
 
+import concurrent.futures
 import copy
+import hashlib
+import json
 import math
+import os
 import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
+
+from config import MEMORY
 
 ScorerFn = Callable[
     [str, Sequence[dict[str, Any]], list[int], list[int], int],
@@ -314,6 +325,268 @@ def build_choice_suffix(
     return suffix, keys
 
 
+def format_cluster_state(cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
+    """Format a cluster's chronological card timeline (headline + truncated share, never private)."""
+    lines = [
+        f"下面是一条按时间正序排列的事件线（共 {len(cards)} 张记忆卡，主题词：{cluster_summary}）："
+    ]
+    for idx, c in enumerate(cards, 1):
+        s = " ".join((c.get("share") or "").split())
+        if len(s) > 140:
+            s = s[:140] + "…"
+        ts = (c.get("timestamp") or "")[:10]
+        lines.append(f"[{idx}] {ts} ({c.get('room', '')}) {c.get('headline', '')}｜{s}")
+    return "\n".join(lines)
+
+
+def _load_dotenv() -> None:
+    env_file = MEMORY / ".env"
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def _logsumexp(vals: Sequence[float]) -> float:
+    m = max(vals)
+    return m + math.log(sum(math.exp(v - m) for v in vals))
+
+
+def cluster_fingerprint(
+    cards: Sequence[dict[str, Any]],
+    *,
+    model_name: str,
+    key_threshold: float,
+    max_keys: int,
+) -> str:
+    """Compute a stable SHA-1 fingerprint over cluster members and scoring parameters."""
+    payload = {
+        "model": model_name,
+        "key_threshold": round(float(key_threshold), 6),
+        "max_keys": int(max_keys),
+        "cards": [
+            [
+                c.get("card_id", ""),
+                c.get("headline", ""),
+                " ".join((c.get("share") or "").split())[:140],
+            ]
+            for c in cards
+        ],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+class ApiNoulScorer:
+    """API-backed per-card Yes/No log-odds scorer with cluster prefix caching."""
+
+    _RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+
+    _SYSTEM_HEADER = (
+        "你是一个严格、克制的记忆时间线分析器。你需要判断某张记忆卡是否属于整条事件线中真正的关键转折点或里程碑"
+        "（例如：核心决定、架构/方向拐点、关系或状态的实质性变化、首次跑通或重要收尾），而不是常规过程、日常重复或细枝末节。"
+        "如果整条线都偏日常流水账，没有任何里程碑，请全部判断为 No。请只输出 Yes 或 No，不要输出其他任何内容。\n\n"
+    )
+
+    def __init__(
+        self,
+        model: str = "deepseek-flash",
+        *,
+        base_url: str = "https://api.deepseek.com/v1",
+        api_key_env: str = "DEEPSEEK_API_KEY",
+        api_key: str | None = None,
+        temperature: float = 1.0,
+        top_logprobs: int = 20,
+        thinking_disabled: bool = True,
+        timeout: float = 30.0,
+        max_workers: int = 4,
+        max_retries: int = 2,
+        backoff_base: float = 1.0,
+    ) -> None:
+        _load_dotenv()
+        resolved_key = api_key if api_key is not None else os.environ.get(api_key_env, "")
+        if not resolved_key:
+            raise RuntimeError(f"missing API key env var {api_key_env!r} for salience scoring")
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.api_key = resolved_key
+        self.temperature = float(temperature)
+        self.top_logprobs = int(top_logprobs)
+        self.thinking_disabled = bool(thinking_disabled)
+        self.timeout = float(timeout)
+        self.max_workers = max(1, int(max_workers))
+        self.max_retries = max(0, int(max_retries))
+        self.backoff_base = float(backoff_base)
+        self._lock = threading.Lock()
+        self.calls = 0
+        self.prompt_tokens = 0
+        self.cache_hit_tokens = 0
+
+    def __enter__(self) -> ApiNoulScorer:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        return None
+
+    @classmethod
+    def _system_prompt(cls, cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
+        return cls._SYSTEM_HEADER + format_cluster_state(cluster_summary, cards)
+
+    @staticmethod
+    def _user_prompt(idx: int, card: dict[str, Any]) -> str:
+        ts = (card.get("timestamp") or "")[:10]
+        hl = card.get("headline") or ""
+        return f"请判断卡片 [{idx}]（{ts}：{hl}）是否属于整条事件线中的关键转折点/里程碑？只回答 Yes 或 No。"
+
+    def _post_json(self, payload: dict[str, Any]) -> dict[str, Any]:
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+        for attempt in range(self.max_retries + 1):
+            req = urllib.request.Request(
+                f"{self.base_url}/chat/completions", data=body, headers=headers
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", errors="replace").strip()[:400]
+                except Exception:
+                    pass
+                if exc.code in self._RETRYABLE_STATUS and attempt < self.max_retries:
+                    time.sleep(self.backoff_base * (2**attempt))
+                    continue
+                raise RuntimeError(
+                    f"salience API failed with HTTP {exc.code} (model={self.model}): {detail or exc.reason}"
+                ) from exc
+            except (urllib.error.URLError, TimeoutError) as exc:
+                if attempt < self.max_retries:
+                    time.sleep(self.backoff_base * (2**attempt))
+                    continue
+                raise RuntimeError(
+                    f"salience API request failed (model={self.model}): {exc}"
+                ) from exc
+        raise AssertionError("unreachable")
+
+    @staticmethod
+    def extract_log_odds(resp: dict[str, Any]) -> tuple[float, int, int]:
+        """Extract continuous log(P(Yes)/P(No)) and token usage from chat completion logprobs."""
+        choice = resp["choices"][0]
+        lp_block = (choice.get("logprobs") or {}).get("content") or []
+        if not lp_block:
+            raise RuntimeError("salience API returned empty logprobs.content")
+        top_lp = lp_block[0].get("top_logprobs") or []
+        yes_lps = [
+            float(t["logprob"])
+            for t in top_lp
+            if (t.get("token") or "").strip().lower() == "yes" and float(t["logprob"]) > -9000.0
+        ]
+        no_lps = [
+            float(t["logprob"])
+            for t in top_lp
+            if (t.get("token") or "").strip().lower() == "no" and float(t["logprob"]) > -9000.0
+        ]
+        valid_lps = [float(t["logprob"]) for t in top_lp if float(t["logprob"]) > -9000.0]
+        floor_lp = (min(valid_lps) - 1.0) if valid_lps else -20.0
+
+        if yes_lps and no_lps:
+            lo = _logsumexp(yes_lps) - _logsumexp(no_lps)
+        elif yes_lps:
+            lo = _logsumexp(yes_lps) - floor_lp
+        elif no_lps:
+            lo = floor_lp - _logsumexp(no_lps)
+        else:
+            lo = 0.0
+
+        usage = resp.get("usage") or {}
+        return (
+            lo,
+            int(usage.get("prompt_tokens") or 0),
+            int(usage.get("prompt_cache_hit_tokens") or 0),
+        )
+
+    def _score_one_card(
+        self, sys_prompt: str, idx: int, card: dict[str, Any]
+    ) -> float:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": self._user_prompt(idx, card)},
+            ],
+            "max_tokens": 1,
+            "temperature": self.temperature,
+            "logprobs": True,
+            "top_logprobs": self.top_logprobs,
+        }
+        if self.thinking_disabled:
+            payload["thinking"] = {"type": "disabled"}
+        resp = self._post_json(payload)
+        lo, p_toks, h_toks = self.extract_log_odds(resp)
+        with self._lock:
+            self.calls += 1
+            self.prompt_tokens += p_toks
+            self.cache_hit_tokens += h_toks
+        return lo
+
+    def score_cluster(
+        self,
+        cluster_summary: str,
+        cards: Sequence[dict[str, Any]],
+        *,
+        key_threshold: float = 1.0,
+        max_keys: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Score every card in one cluster independently, reusing prefix cache."""
+        n = len(cards)
+        if n == 0:
+            return []
+        sys_prompt = self._system_prompt(cluster_summary, cards)
+        scores = [0.0] * n
+        # Warm up prefix cache on the first card before fanning out remaining cards.
+        scores[0] = self._score_one_card(sys_prompt, 1, cards[0])
+        if n > 1:
+            if self.max_workers == 1:
+                for i in range(1, n):
+                    scores[i] = self._score_one_card(sys_prompt, i + 1, cards[i])
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(self.max_workers, n - 1)
+                ) as pool:
+                    futs = {
+                        pool.submit(self._score_one_card, sys_prompt, i + 1, cards[i]): i
+                        for i in range(1, n)
+                    }
+                    for fut in concurrent.futures.as_completed(futs):
+                        scores[futs[fut]] = fut.result()
+
+        key_candidates = sorted(
+            (i for i, sc in enumerate(scores) if sc >= key_threshold),
+            key=lambda i: (-scores[i], cards[i].get("timestamp") or "", cards[i]["card_id"]),
+        )[: max(0, int(max_keys))]
+        pick_rank = {idx: rank for rank, idx in enumerate(key_candidates, 1)}
+
+        return [
+            {
+                "card_id": cards[i]["card_id"],
+                "salience": float(scores[i]),
+                "is_key": 1 if i in pick_rank else 0,
+                "pick_round": pick_rank.get(i),
+                "cluster_size": n,
+            }
+            for i in range(n)
+        ]
+
+
 class MlxSentinelScorer:
     """In-process MLX Jev scorer with bounded cache, backbone-only prefill, and zero-copy rollback."""
 
@@ -377,16 +650,7 @@ class MlxSentinelScorer:
 
     @staticmethod
     def _format_state(cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
-        lines = [
-            f"下面是一条按时间正序排列的事件线（共 {len(cards)} 张记忆卡，主题词：{cluster_summary}）："
-        ]
-        for idx, c in enumerate(cards, 1):
-            s = " ".join((c.get("share") or "").split())
-            if len(s) > 140:
-                s = s[:140] + "…"
-            ts = (c.get("timestamp") or "")[:10]
-            lines.append(f"[{idx}] {ts} ({c.get('room', '')}) {c.get('headline', '')}｜{s}")
-        return "\n".join(lines)
+        return format_cluster_state(cluster_summary, cards)
 
     @staticmethod
     def _cluster_key(cluster_summary: str, cards: Sequence[dict[str, Any]]) -> tuple[Any, ...]:
@@ -569,60 +833,153 @@ def prune_stale_salience(conn: sqlite3.Connection, keep_card_ids: Sequence[str])
     return int(cur.rowcount)
 
 
+def _load_fingerprints(path: Path | None) -> dict[str, str]:
+    if path is None or not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_fingerprints(path: Path | None, fps: dict[str, str]) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(fps, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _scored_card_models(conn: sqlite3.Connection, card_ids: Sequence[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    unique = list(dict.fromkeys(card_ids))
+    for i in range(0, len(unique), 900):
+        chunk = unique[i : i + 900]
+        ph = ",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"SELECT card_id, model FROM card_salience WHERE card_id IN ({ph})", chunk
+        ).fetchall():
+            out[r["card_id"]] = r["model"] or ""
+    return out
+
+
 def score_clusters(
     conn: sqlite3.Connection,
-    scorer: ScorerFn,
+    scorer: Any,
     *,
     min_size: int = 4,
     max_rounds: int = 5,
     limit: int | None = None,
     force: bool = False,
     model_name: str = "",
+    key_threshold: float = 1.0,
+    changed_only: bool = False,
+    fingerprint_path: Path | None = None,
+    cluster_workers: int = 1,
 ) -> dict[str, int]:
-    """Score leaf clusters via NONE-sentinel peeling and persist to card_salience.
+    """Score leaf clusters and persist to card_salience.
 
-    Snapshots target leaf clusters and their card payloads up front before scoring
-    so a concurrent index rebuild during long MLX inference cannot corrupt the run.
-    Full unbounded passes (``force=True`` with no limit) also prune stale rows
-    whose cards moved out of valid leaves once all clusters complete.
+    Supports both per-card ``score_cluster`` scorers (e.g. ``ApiNoulScorer``)
+    and legacy ``peel_cluster_salience`` callables (e.g. ``MlxSentinelScorer``).
+    In ``changed_only`` mode (or unbounded ``force=True``), stale rows whose
+    cards moved out of valid leaves are pruned once all clusters complete.
     """
     effective_limit = limit if (limit is not None and limit > 0) else None
-    targets = candidate_clusters(conn, min_size=min_size, force=force)
-    if effective_limit is not None:
-        targets = targets[:effective_limit]
+    targets = candidate_clusters(conn, min_size=min_size, force=(force or changed_only))
 
-    plans = [
-        (target["summary"], load_cluster_cards(conn, target["cluster_id"]))
+    all_plans = [
+        (target["cluster_id"], target["summary"], load_cluster_cards(conn, target["cluster_id"]))
         for target in targets
     ]
+    valid_plans = [
+        (cid, summary, cards) for cid, summary, cards in all_plans if len(cards) >= min_size
+    ]
+    all_valid_card_ids = [c["card_id"] for _cid, _s, cards in valid_plans for c in cards]
+
+    saved_fps = _load_fingerprints(fingerprint_path) if fingerprint_path is not None else {}
+    existing_models = _scored_card_models(conn, all_valid_card_ids) if changed_only else {}
+
+    clusters_skipped = 0
+    work_items: list[tuple[str, str, list[dict[str, Any]], str]] = []
+    current_fps: dict[str, str] = {}
+    for cid, summary, cards in valid_plans:
+        fp = cluster_fingerprint(
+            cards, model_name=model_name, key_threshold=key_threshold, max_keys=max_rounds
+        )
+        current_fps[fp] = cid
+        if changed_only and not force:
+            all_current = all(existing_models.get(c["card_id"]) == model_name for c in cards)
+            if all_current and fp in saved_fps:
+                clusters_skipped += 1
+                continue
+        work_items.append((cid, summary, cards, fp))
+
+    if effective_limit is not None:
+        work_items = work_items[:effective_limit]
+
+    use_cluster_api = hasattr(scorer, "score_cluster")
+
+    def _run_one(item: tuple[str, str, list[dict[str, Any]], str]) -> tuple[str, str, list[dict[str, Any]]]:
+        cid, summary, cards, fp = item
+        if use_cluster_api:
+            recs = scorer.score_cluster(
+                summary, cards, key_threshold=key_threshold, max_keys=max_rounds
+            )
+        else:
+            recs = peel_cluster_salience(summary, cards, scorer, max_rounds=max_rounds)
+        return cid, fp, recs
 
     clusters_done = 0
     cards_scored = 0
     key_cards = 0
-    scored_card_ids: list[str] = []
+    scored_fps: dict[str, str] = {}
+    if effective_limit is None:
+        new_fps: dict[str, str] = {fp: cid for fp, cid in saved_fps.items() if fp in current_fps}
+    else:
+        new_fps = dict(saved_fps)
+
     try:
-        for summary, cards in plans:
-            if len(cards) < min_size:
-                continue
-            recs = peel_cluster_salience(
-                summary, cards, scorer, max_rounds=max_rounds
-            )
-            upsert_salience(conn, recs, model_name=model_name)
-            clusters_done += 1
-            cards_scored += len(recs)
-            key_cards += sum(1 for r in recs if r["is_key"])
-            scored_card_ids.extend(r["card_id"] for r in recs)
+        workers = max(1, int(cluster_workers)) if use_cluster_api else 1
+        if workers == 1 or len(work_items) <= 1:
+            for item in work_items:
+                cid, fp, recs = _run_one(item)
+                upsert_salience(conn, recs, model_name=model_name)
+                clusters_done += 1
+                cards_scored += len(recs)
+                key_cards += sum(1 for r in recs if r["is_key"])
+                scored_fps[fp] = cid
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(workers, len(work_items))
+            ) as pool:
+                futs = [pool.submit(_run_one, item) for item in work_items]
+                for fut in concurrent.futures.as_completed(futs):
+                    cid, fp, recs = fut.result()
+                    upsert_salience(conn, recs, model_name=model_name)
+                    clusters_done += 1
+                    cards_scored += len(recs)
+                    key_cards += sum(1 for r in recs if r["is_key"])
+                    scored_fps[fp] = cid
     finally:
         if hasattr(scorer, "release_cache"):
             scorer.release_cache()
 
-    pruned_stale = 0
-    if force and effective_limit is None:
-        pruned_stale = prune_stale_salience(conn, scored_card_ids)
+    if fingerprint_path is not None and (changed_only or force):
+        new_fps.update(scored_fps)
+        _save_fingerprints(fingerprint_path, new_fps)
 
-    return {
+    pruned_stale = 0
+    if (force or changed_only) and effective_limit is None:
+        pruned_stale = prune_stale_salience(conn, all_valid_card_ids)
+
+    out = {
         "clusters_scored": clusters_done,
         "cards_scored": cards_scored,
         "key_cards": key_cards,
         "pruned_stale": pruned_stale,
     }
+    if changed_only:
+        out["clusters_skipped"] = clusters_skipped
+    return out

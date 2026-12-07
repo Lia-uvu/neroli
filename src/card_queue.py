@@ -12,6 +12,7 @@ from typing import Any
 import config
 import gen_cards
 import pipeline
+import tree_cards
 from config import Config, ModelProfile
 from context import rebuild_context
 from db import create_pipeline_run, record_model_call, room_for_session, source_for_session
@@ -22,6 +23,26 @@ def _atomic_write_text(path: Path, content: str) -> None:
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     tmp.write_text(content, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _has_fast_session_metadata(conn: sqlite3.Connection, session_id: str) -> bool:
+    if conn.execute(
+        "SELECT 1 FROM cards WHERE session_id = ? AND source IS NOT NULL LIMIT 1",
+        (session_id,),
+    ).fetchone() is not None:
+        return True
+    has_legacy_branches = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_card_branches'"
+    ).fetchone() is not None
+    if has_legacy_branches and conn.execute(
+        "SELECT 1 FROM conversation_card_branches WHERE session_id = ? LIMIT 1",
+        (session_id,),
+    ).fetchone() is not None:
+        return True
+    return conn.execute(
+        "SELECT 1 FROM turns WHERE session_id = ? LIMIT 1",
+        (session_id,),
+    ).fetchone() is not None
 
 
 def _pending_session_ids(queue_dir: Path) -> set[str]:
@@ -142,14 +163,21 @@ def export_card_jobs(
             )
 
     candidates: list[tuple[str, str, str | None, ModelProfile, Path]] = []
+    all_branches: dict[str, tree_cards.TreeBranch] | None = None
     if session_ids is not None:
         for sid in session_ids:
-            room = room_for_session(conn, sid, cfg=active_cfg)
+            if all_branches is None and not _has_fast_session_metadata(conn, sid):
+                all_branches = tree_cards.decompose_forest(conn)
+            room = room_for_session(
+                conn, sid, cfg=active_cfg, branches_by_id=all_branches
+            )
             if not room:
                 raise ValueError(
                     f"cannot resolve room for session {sid!r}; refusing default-room fallback"
                 )
-            source = source_for_session(conn, sid, cfg=active_cfg)
+            source = source_for_session(
+                conn, sid, cfg=active_cfg, branches_by_id=all_branches
+            )
             profile = _resolve_export_profile(
                 active_cfg, profile_name=profile_name, source=source, room=room
             )
@@ -183,8 +211,9 @@ def export_card_jobs(
                 return []
 
     pending_by_dir: dict[Path, set[str]] = {}
+    forest_by_scope: dict[tuple[str, str], dict[str, tree_cards.TreeBranch]] = {}
     exported: list[dict[str, Any]] = []
-    for sid, room, _source, profile, dest in candidates:
+    for sid, room, source, profile, dest in candidates:
         if len(exported) >= limit:
             break
         pending = pending_by_dir.get(dest)
@@ -194,8 +223,28 @@ def export_card_jobs(
         if sid in pending:
             continue
 
+        if all_branches is not None:
+            branches_for_sid: dict[str, tree_cards.TreeBranch] | None = all_branches
+        elif source and source != "legacy":
+            scope_key = (source, room)
+            branches_for_sid = forest_by_scope.get(scope_key)
+            if branches_for_sid is None:
+                branches_for_sid = tree_cards.decompose_forest(
+                    conn, source_rooms=[scope_key]
+                )
+                forest_by_scope[scope_key] = branches_for_sid
+        else:
+            branches_for_sid = None
+
         prepared = gen_cards.prepare_session_tail_window(
-            conn, sid, room, allow_noop=True, build_prompt=True, cfg=active_cfg
+            conn,
+            sid,
+            room,
+            allow_noop=True,
+            build_prompt=True,
+            cfg=active_cfg,
+            source=source,
+            branches_by_id=branches_for_sid,
         )
         if prepared is None or prepared.prompt is None:
             continue
@@ -298,8 +347,15 @@ def import_card_jobs(
                 failed.append({"job_id": job_id, "session_id": session_id, "room": room, "error": str(exc)})
                 continue
 
+            meta_source = str(meta["source"]) if meta.get("source") else None
             prepared = gen_cards.prepare_session_tail_window(
-                conn, session_id, room, allow_noop=False, build_prompt=False, cfg=active_cfg
+                conn,
+                session_id,
+                room,
+                allow_noop=False,
+                build_prompt=False,
+                cfg=active_cfg,
+                source=meta_source,
             )
             if prepared is None or prepared.plan.owned_tail_card_id != meta.get("expected_tail_card_id"):
                 stale.append(
@@ -368,6 +424,7 @@ def import_card_jobs(
                     prepared.branch,
                     window_messages,
                     cards,
+                    window_end_round=window_end_round,
                 )
             except Exception as exc:
                 conn.rollback()

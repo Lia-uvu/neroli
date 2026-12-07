@@ -41,6 +41,7 @@ DOMAINS: dict[str, frozenset[str]] = {
         "agy_adapter",
         "claude_ai_adapter",
         "claude_code_adapter",
+        "kelivo_adapter",
         "loaders",
         "incremental",
     }),

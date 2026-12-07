@@ -15,7 +15,7 @@ import re
 DIGEST_MAX_TOKENS = 1000
 # 校验比 prompt 里告知的上限放宽 10%：本地估算和真实分词器有出入，余地给分词器
 TOKEN_SLACK = 1.1
-ALLOWED_KEYS = {"digest"}
+ALLOWED_KEYS = {"digest", "feedback"}
 
 _CJK = re.compile(r"[　-〿㐀-䶿一-鿿豈-﫿＀-￯]")
 
@@ -36,7 +36,7 @@ def check(data: object, max_tokens: int = DIGEST_MAX_TOKENS) -> list[str]:
 
     unknown = set(data) - ALLOWED_KEYS
     if unknown:
-        errors.append(f"不认识的字段：{', '.join(sorted(unknown))}（只收 digest）")
+        errors.append(f"不认识的字段：{', '.join(sorted(unknown))}（只收 digest / 可选 feedback）")
 
     digest = data.get("digest")
     if not isinstance(digest, str) or not digest.strip():
@@ -50,10 +50,17 @@ def check(data: object, max_tokens: int = DIGEST_MAX_TOKENS) -> list[str]:
                 f"超出 {n - allowed}——压到线内再交"
             )
 
+    if "feedback" in data and data["feedback"] is not None and not isinstance(data["feedback"], str):
+        errors.append("feedback 必须是字符串（没有可不填）")
+
     return errors
 
 
 def summary(data: dict) -> str:
     """通过后的一行回执，让模型确认提交内容和它想的一致。"""
     digest = (data.get("digest") or "").strip()
-    return f"digest 约 {estimate_tokens(digest)} token"
+    msg = f"digest 约 {estimate_tokens(digest)} token"
+    raw_fb = data.get("feedback")
+    if isinstance(raw_fb, str) and raw_fb.strip():
+        msg += f"，附带 feedback（{len(raw_fb.strip())} 字）"
+    return msg

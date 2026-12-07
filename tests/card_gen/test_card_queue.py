@@ -94,7 +94,15 @@ class CardQueueTest(unittest.TestCase):
         self.conn.close()
         self._tmp.cleanup()
 
-    def _ingest_rounds(self, num_rounds: int, *, prefix: str = "r") -> str:
+    def _ingest_rounds(
+        self,
+        num_rounds: int,
+        *,
+        prefix: str = "r",
+        source: str = "porch",
+        room: str = "den",
+        cfg: config.Config | None = None,
+    ) -> str:
         nodes = []
         parent_id: str | None = None
         now = datetime.now(timezone.utc)
@@ -133,13 +141,13 @@ class CardQueueTest(unittest.TestCase):
         batch = load_conversation_tree(
             {
                 "format": "neroli-conversation-tree-v1",
-                "source": "porch",
-                "room": "den",
+                "source": source,
+                "room": room,
                 "nodes": nodes,
                 "observations": [],
             },
             Path(f"{prefix}-tree.json"),
-            cfg=self.cfg,
+            cfg=cfg or self.cfg,
         )
         db.ingest_conversation_tree(self.conn, batch, project_cards=False)
         root_node_id = batch.nodes[0].node_id
@@ -536,6 +544,213 @@ class CardQueueTest(unittest.TestCase):
         self.assertEqual(res["last24_queued"][0]["job_id"], "last24-den")
         self.assertTrue((l24_queue_dir / "last24-den.meta.json").is_file())
         self.assertTrue((l24_queue_dir / "last24-den.prompt.md").is_file())
+
+    def test_batch_export_session_ids_uncarded_trees_decomposes_once(self) -> None:
+        loft_dir = self.root / "loft"
+        loft_dir.mkdir()
+        loft_persona = self.root / "prompts" / "personas" / "loft.md"
+        loft_persona.write_text("loft persona\n", encoding="utf-8")
+        cfg = config.from_dicts(
+            {
+                "rooms": [
+                    {
+                        "name": "den",
+                        "dir": str(self.den_dir),
+                        "persona": str(self.persona_path),
+                        "outputs": {"cards_last24": True},
+                    },
+                    {
+                        "name": "loft",
+                        "dir": str(loft_dir),
+                        "persona": str(loft_persona),
+                        "outputs": {"cards_last24": False},
+                    },
+                ],
+                "sources": [
+                    {
+                        "adapter": "claude-ai",
+                        "rooms": ["den"],
+                        "cards": False,
+                        "card_model": "gemini-app",
+                    },
+                    {
+                        "adapter": "porch",
+                        "rooms": ["loft"],
+                        "cards": True,
+                        "card_model": "gemini-app",
+                    },
+                ],
+            },
+            self.settings_dict,
+            base_dir=self.root,
+        )
+        sid1 = self._ingest_rounds(3, prefix="cai-1", source="claude-ai", room="den", cfg=cfg)
+        sid2 = self._ingest_rounds(3, prefix="cai-2", source="claude-ai", room="den", cfg=cfg)
+        sid3 = self._ingest_rounds(3, prefix="cai-3", source="claude-ai", room="den", cfg=cfg)
+        self._ingest_rounds(3, prefix="loft-1", source="porch", room="loft", cfg=cfg)
+
+        with mock.patch.object(
+            tree_cards, "decompose_forest", wraps=tree_cards.decompose_forest
+        ) as spy:
+            exported = card_queue.export_card_jobs(
+                self.conn,
+                cfg=cfg,
+                profile_name="gemini-app",
+                session_ids=[sid1, sid2, sid3],
+                max_jobs=10,
+                respect_threshold=False,
+            )
+
+        self.assertEqual([j["session_id"] for j in exported], [sid1, sid2, sid3])
+        self.assertEqual(spy.call_count, 1)
+
+    def test_import_card_jobs_uncarded_session_uses_scoped_forest_only(self) -> None:
+        sid = self._ingest_rounds(3, prefix="imp-1", source="porch", room="den")
+        exported = card_queue.export_card_jobs(
+            self.conn, cfg=self.cfg, respect_threshold=False
+        )
+        self.assertEqual(len(exported), 1)
+        job_id = exported[0]["job_id"]
+        (self.queue_dir / f"{job_id}.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "turns": "1-3",
+                        "headline": "Scoped import",
+                        "share": "Shared note",
+                        "private": "",
+                        "tags": ["scoped"],
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        with mock.patch.object(
+            tree_cards, "decompose_forest", wraps=tree_cards.decompose_forest
+        ) as spy:
+            res = card_queue.import_card_jobs(self.conn, cfg=self.cfg, no_index=True)
+
+        self.assertEqual(len(res["imported"]), 1)
+        self.assertEqual(res["imported"][0]["session_id"], sid)
+        self.assertGreaterEqual(spy.call_count, 1)
+        for call in spy.call_args_list:
+            self.assertIsNotNone(call.kwargs.get("source_rooms"))
+
+    def test_resolve_tree_branch_with_room_scope_never_scans_full_db(self) -> None:
+        self._ingest_rounds(2, prefix="scoped-1", source="porch", room="den")
+
+        with mock.patch.object(
+            tree_cards, "decompose_forest", wraps=tree_cards.decompose_forest
+        ) as spy:
+            branch, _ = tree_cards.resolve_tree_branch(
+                self.conn, "nonexistent-session", room="den"
+            )
+            self.assertIsNone(branch)
+
+            branch2, _ = tree_cards.resolve_tree_branch(
+                self.conn, "nonexistent-session", source="porch", room="den"
+            )
+            self.assertIsNone(branch2)
+
+            branch3, _ = tree_cards.resolve_tree_branch(
+                self.conn, "nonexistent-session", room="empty-room"
+            )
+            self.assertIsNone(branch3)
+
+        for call in spy.call_args_list:
+            self.assertIsNotNone(call.kwargs.get("source_rooms"))
+
+    def test_plan_tail_rewrite_skips_frozen_round_when_tail_starts_after_prev_end(self) -> None:
+        sid = self._ingest_rounds(6, prefix="plan-gap", source="porch", room="den")
+        plan_gap = gen_cards._plan_tail_rewrite(
+            sid,
+            [
+                {"card_id": f"{sid[:8]}#1", "session_id": sid, "turn_start": 1, "turn_end": 4},
+                {"card_id": f"{sid[:8]}#2", "session_id": sid, "turn_start": 5, "turn_end": 6},
+            ],
+            initial_context_round=1,
+        )
+        self.assertEqual(plan_gap.context_start_round, 5)
+
+        plan_overlap = gen_cards._plan_tail_rewrite(
+            sid,
+            [
+                {"card_id": f"{sid[:8]}#1", "session_id": sid, "turn_start": 1, "turn_end": 2},
+                {"card_id": f"{sid[:8]}#2", "session_id": sid, "turn_start": 2, "turn_end": 4},
+            ],
+            initial_context_round=1,
+        )
+        self.assertEqual(plan_overlap.context_start_round, 2)
+
+    def test_import_drops_frozen_prefix_duplicate_and_advances_tail_to_window_end(self) -> None:
+        sid = self._ingest_rounds(7, prefix="dup-loop", source="porch", room="den")
+        exp1 = card_queue.export_card_jobs(self.conn, cfg=self.cfg, respect_threshold=False)
+        self.assertEqual(len(exp1), 1)
+        (self.queue_dir / f"{exp1[0]['job_id']}.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "turns": "1-4",
+                        "headline": "Opening topic",
+                        "share": "Opening",
+                        "private": "",
+                        "tags": ["open"],
+                    },
+                    {
+                        "turns": "5-6",
+                        "headline": "Tail topic",
+                        "share": "Tail",
+                        "private": "",
+                        "tags": ["tail"],
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        res1 = card_queue.import_card_jobs(self.conn, cfg=self.cfg, no_index=True)
+        self.assertEqual(len(res1["imported"]), 1)
+
+        exp2 = card_queue.export_card_jobs(self.conn, cfg=self.cfg, respect_threshold=False)
+        self.assertEqual(len(exp2), 1)
+        self.assertEqual(exp2[0]["context_start_round"], 5)
+        self.assertEqual(exp2[0]["window_end_round"], 7)
+
+        (self.queue_dir / f"{exp2[0]['job_id']}.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "turns": "4-4",
+                        "headline": "Duplicate frozen round 4",
+                        "share": "Dup",
+                        "private": "",
+                        "tags": ["dup"],
+                    },
+                    {
+                        "turns": "5-6",
+                        "headline": "Tail topic updated",
+                        "share": "Tail updated",
+                        "private": "",
+                        "tags": ["tail"],
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        res2 = card_queue.import_card_jobs(self.conn, cfg=self.cfg, no_index=True)
+        self.assertEqual(len(res2["imported"]), 1)
+
+        cards = self.conn.execute(
+            "SELECT card_id, turn_start, turn_end, headline FROM cards WHERE session_id = ? ORDER BY turn_start",
+            (sid,),
+        ).fetchall()
+        self.assertEqual(
+            [(c["turn_start"], c["turn_end"], c["headline"]) for c in cards],
+            [(1, 4, "Opening topic"), (5, 7, "Tail topic updated")],
+        )
+        branch, _ = tree_cards.resolve_tree_branch(self.conn, sid, source="porch", room="den")
+        self.assertIsNotNone(branch)
+        self.assertEqual(tree_cards.branch_uncovered_rounds(self.conn, branch), [])
 
 
 if __name__ == "__main__":

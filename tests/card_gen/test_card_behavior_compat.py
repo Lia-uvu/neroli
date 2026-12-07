@@ -269,6 +269,36 @@ class CardBehaviorCompatibilityTest(unittest.TestCase):
         self.assertIn("round 6", model.prompts[1])
         self.assertEqual([card["headline"] for card in cards], ["a", "c"])
 
+    def test_single_card_mid_session_keeps_frozen_boundary_instead_of_rewinding(self) -> None:
+        model = FakeModel([
+            (
+                "turns:1-2\nheadline:a\nshare:a\nprivate:\ntags:a\n\n"
+                "turns:2-4\nheadline:b\nshare:b\nprivate:\ntags:b"
+            ),
+            "turns:2-6\nheadline:c\nshare:c\nprivate:\ntags:c",
+            "turns:2-8\nheadline:c2\nshare:c2\nprivate:\ntags:c2",
+        ])
+        with patch.object(
+            gen_cards,
+            "_prompt_template",
+            return_value="{existing_summary}\n---\n{conversation}",
+        ):
+            cards = gen_cards.generate(
+                messages("no-rewind-session", range(1, 9)),
+                model,
+                init_rounds=4,
+                grow=2,
+                room="den",
+                cfg=self.cfg,
+            )
+
+        self.assertEqual(len(model.prompts), 3)
+        # Window 3 must resume from the frozen boundary (round 2), NOT rewind to round 1.
+        self.assertNotIn("round 1\n", model.prompts[2])
+        self.assertIn("round 2", model.prompts[2])
+        self.assertIn("round 8", model.prompts[2])
+        self.assertEqual([card["headline"] for card in cards], ["a", "c2"])
+
     def test_phone_card_attaches_claude_code_tree_nodes(self) -> None:
         session_id = "phone000-session"
         phone_file = str(self.proj_dir / "phone-20260816-0435-abcd1234.jsonl")

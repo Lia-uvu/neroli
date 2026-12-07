@@ -326,6 +326,7 @@ def generate(
 
     frozen: list[dict] = []
     seen_hi_idx = init_rounds - 1
+    refeed_lo = rounds[0]
     conv = _render_window(messages, rounds[0], rounds[seen_hi_idx], turn_cap)
     cards = call(prior_summary or "（无）", conv)
 
@@ -333,10 +334,12 @@ def generate(
         if len(cards) >= 2:
             frozen = frozen + cards[:-1]
             refeed_lo = cards[-2]["turns"][1] or cards[-1]["turns"][0] or rounds[seen_hi_idx]
-        else:
+        elif not frozen:
             # Bootstrap: until the model has split the opening into at least
             # two cards, keep the whole current raw prefix in view.
             refeed_lo = rounds[0]
+        # Else: frozen already holds earlier cards, so keep refeed_lo at the
+        # existing frozen boundary rather than rewinding to rounds[0].
         new_hi_idx = min(seen_hi_idx + grow, n - 1)
         conv = _render_window(messages, refeed_lo, rounds[new_hi_idx], turn_cap)
         all_frozen = ([{"raw": prior_summary}] if prior_summary else []) + frozen
@@ -384,12 +387,20 @@ def prepare_session_tail_window(
     allow_noop: bool = True,
     build_prompt: bool = True,
     cfg: Config | None = None,
+    source: str | None = None,
+    branches_by_id: dict[str, tree_cards.TreeBranch] | None = None,
 ) -> TailWindowPlan | None:
     """Resolve branch/legacy tail rewrite state and slice the leading single window."""
     if not room or not room.strip():
         raise ValueError(f"room is required for session {session_id!r}")
     own_cards = get_session_cards(conn, session_id)
-    branch, branches_by_id = tree_cards.resolve_tree_branch(conn, session_id)
+    branch, branches_by_id = tree_cards.resolve_tree_branch(
+        conn,
+        session_id,
+        source=source,
+        room=room,
+        branches_by_id=branches_by_id,
+    )
     if branch is not None:
         if not branch.rounds:
             return None
@@ -469,6 +480,51 @@ def prepare_session_tail_window(
     )
 
 
+def _sanitize_tail_commit_cards(
+    plan: _TailRewritePlan,
+    new_cards: list[dict],
+    *,
+    window_end_round: int | None = None,
+) -> list[dict]:
+    """Drop cards wholly inside frozen context and ensure forward coverage to window_end_round."""
+    cards: list[dict] = []
+    for card in new_cards:
+        copied = dict(card)
+        turns = list(card.get("turns") or [None, None])
+        if len(turns) < 2:
+            turns = (turns + [None, None])[:2]
+        copied["turns"] = turns
+        cards.append(copied)
+
+    frozen_max_end = max(
+        ((c["turn_end"] or c["turn_start"] or 0) for c in plan.context_cards),
+        default=0,
+    )
+    if frozen_max_end > 0 and len(cards) > 1:
+        has_new = any(
+            (c["turns"][1] or c["turns"][0] or 0) > frozen_max_end for c in cards
+        )
+        if has_new:
+            cards = [
+                c
+                for c in cards
+                if not (
+                    c["turns"][1] is not None
+                    and c["turns"][1] <= frozen_max_end
+                    and (c["turns"][0] is None or c["turns"][0] <= frozen_max_end)
+                )
+            ]
+
+    if cards and window_end_round is not None:
+        max_end = max(((c["turns"][1] or c["turns"][0] or 0) for c in cards), default=0)
+        if max_end < window_end_round:
+            if cards[-1]["turns"][0] is None:
+                cards[-1]["turns"][0] = window_end_round
+            cards[-1]["turns"][1] = window_end_round
+
+    return cards
+
+
 def commit_session_cards(
     conn: sqlite3.Connection,
     run_id: str,
@@ -480,8 +536,19 @@ def commit_session_cards(
     branch: tree_cards.TreeBranch | None,
     messages: list[Message],
     new_cards: list[dict],
+    *,
+    window_end_round: int | None = None,
 ) -> list[dict]:
     """Atomically replace the owned tail card, insert new cards, bind nodes, and audit."""
+    target_end = (
+        window_end_round
+        if window_end_round is not None
+        else max((m.round for m in messages), default=None)
+    )
+    new_cards = _sanitize_tail_commit_cards(
+        plan, new_cards, window_end_round=target_end
+    )
+
     if plan.owned_tail_card_id is not None:
         delete_card(conn, plan.owned_tail_card_id)
 
@@ -599,7 +666,12 @@ def _plan_tail_rewrite(
     """Separate readable context from the child/session-owned replacement tail."""
     if len(effective_cards) >= 2:
         context_cards = tuple(effective_cards[:-1])
-        context_start_round = context_cards[-1]["turn_end"] or 1
+        prev_end = context_cards[-1]["turn_end"] or 1
+        tail_start = effective_cards[-1]["turn_start"]
+        if tail_start is not None and tail_start > prev_end:
+            context_start_round = min(tail_start, prev_end + 1)
+        else:
+            context_start_round = prev_end
     else:
         context_cards = ()
         context_start_round = initial_context_round

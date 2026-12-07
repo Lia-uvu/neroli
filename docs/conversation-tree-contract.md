@@ -128,6 +128,11 @@ source harness logs
 - Each captured component root gets an `archive-root` observation under the conversation UUID.
 - `scripts/backfill_claude_ai_history.py` ingests history-only (dry-run by default, `--apply` to write).
 
+### Kelivo backup archive (`src/kelivo_adapter.py`)
+- Reads `database/kelivo.db` inside `.zip` backups (or `.db` directly), filters to the configured assistant (default `Claude`), excludes assistant messages outside the allowed model substring (default `claude`), and picks the selected (or latest valid) revision per `group_id` slot.
+- Linearly chains selected messages per conversation with portable `text` blocks (`kind="event"` when text is empty) and emits an `archive-root` observation under the conversation ID.
+- `scripts/backfill_kelivo_history.py` is dry-run by default (`--apply` writes canonical nodes/observations).
+
 ## 4. Card generation on the conversation tree (`src/tree_cards.py`)
 
 When a tree source has `cards: true`, `tree_cards.decompose_forest` deterministically partitions each `(source, room)` forest into single-chain branches and pairs completed user-led logical rounds (`user` followed on that branch by one or more portable `assistant` messages). Unanswered user messages and tool/event nodes remain in the canonical tree/history without entering Card material or advancing Card eligibility; structural updates never increment `change_watermarks('nodes')`.

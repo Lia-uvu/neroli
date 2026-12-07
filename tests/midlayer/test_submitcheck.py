@@ -47,6 +47,18 @@ class CheckTest(unittest.TestCase):
         errors = submitcheck.check(dict(GOOD, constants=[]))
         self.assertTrue(any("constants" in e and "不认识" in e for e in errors))
 
+    def test_optional_feedback_passes_and_excludes_token_budget(self):
+        self.assertEqual(submitcheck.check(dict(GOOD, feedback=None)), [])
+        self.assertEqual(submitcheck.check(dict(GOOD, feedback="   ")), [])
+        long_fb = "觉得时间线折叠太深了。" * 100
+        self.assertEqual(submitcheck.check({"digest": "短文", "feedback": long_fb}, max_tokens=20), [])
+        self.assertIn("附带 feedback", submitcheck.summary({"digest": "短文", "feedback": "好用"}))
+        self.assertNotIn("feedback", submitcheck.summary(GOOD))
+
+    def test_invalid_feedback_type_rejected(self):
+        errors = submitcheck.check(dict(GOOD, feedback=["not", "a", "string"]))
+        self.assertTrue(any("feedback" in e for e in errors))
+
     def test_not_a_dict(self):
         self.assertTrue(submitcheck.check([GOOD]))
 

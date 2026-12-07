@@ -879,6 +879,7 @@ def room_for_session(
     session_id: str,
     *,
     cfg: config.Config | None = None,
+    branches_by_id: dict[str, Any] | None = None,
 ) -> str | None:
     """Resolve room from tree branch ownership or source file path under configured sources.
 
@@ -913,7 +914,9 @@ def room_for_session(
         return None
     import tree_cards
 
-    branch, _ = tree_cards.resolve_tree_branch(conn, session_id)
+    branch, _ = tree_cards.resolve_tree_branch(
+        conn, session_id, branches_by_id=branches_by_id
+    )
     if branch is not None and active_cfg.room(branch.room) is not None:
         return branch.room
     return None
@@ -924,6 +927,7 @@ def source_for_session(
     session_id: str,
     *,
     cfg: Config | None = None,
+    branches_by_id: dict[str, Any] | None = None,
 ) -> str:
     """Return stable adapter provenance for Card policy and persistence."""
     card_row = conn.execute(
@@ -957,7 +961,9 @@ def source_for_session(
         return "legacy"
     import tree_cards
 
-    branch, _ = tree_cards.resolve_tree_branch(conn, session_id)
+    branch, _ = tree_cards.resolve_tree_branch(
+        conn, session_id, branches_by_id=branches_by_id
+    )
     if branch is not None:
         return branch.source
     return "legacy"

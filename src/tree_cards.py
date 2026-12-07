@@ -283,9 +283,18 @@ def decompose_forest(
 def resolve_tree_branch(
     conn: sqlite3.Connection,
     session_id: str,
+    *,
+    source: str | None = None,
+    room: str | None = None,
+    branches_by_id: dict[str, TreeBranch] | None = None,
 ) -> tuple[TreeBranch | None, dict[str, TreeBranch]]:
     """Locate one ``TreeBranch`` by ``session_id`` with a scoped forest lookup when possible."""
+    if branches_by_id is not None:
+        return branches_by_id.get(session_id), branches_by_id
+
     scoped_pairs: set[tuple[str, str]] = set()
+    if source and room:
+        scoped_pairs.add((source, room))
     for row in conn.execute(
         "SELECT DISTINCT source, room FROM cards WHERE session_id = ? AND source IS NOT NULL",
         (session_id,),
@@ -303,10 +312,28 @@ def resolve_tree_branch(
         if row is not None:
             scoped_pairs.add((row["source"], row["room"]))
 
+    branches: dict[str, TreeBranch] = {}
     if scoped_pairs:
         branches = decompose_forest(conn, source_rooms=scoped_pairs)
         if session_id in branches:
             return branches[session_id], branches
+
+    if room:
+        room_sql, room_params = policy.room_filter_sql([room])
+        room_pairs = {
+            (row["source"], row["room"])
+            for row in conn.execute(
+                f"SELECT DISTINCT source, room FROM conversation_nodes WHERE {room_sql}",
+                room_params,
+            ).fetchall()
+        }
+        remaining_pairs = room_pairs - scoped_pairs
+        if remaining_pairs:
+            room_branches = decompose_forest(conn, source_rooms=remaining_pairs)
+            if session_id in room_branches:
+                return room_branches[session_id], room_branches
+            return None, room_branches
+        return None, branches if scoped_pairs else {}
 
     all_branches = decompose_forest(conn)
     return all_branches.get(session_id), all_branches
