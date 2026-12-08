@@ -33,6 +33,9 @@ import_queue_kind() {
   rc=$?
   echo "[$label] $(date '+%F %T') import-jobs rc=$rc"
   [[ -z "$out" ]] || printf '%s\n' "$out" | sed 's/^/  /'
+  if [[ "$subcmd" == "curate" ]]; then
+    neroli_check_curator_feedback "$out"
+  fi
 
   if (( rc != 0 )); then
     held="$(neroli_alert_lock_held_seconds "$out")"

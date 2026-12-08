@@ -15,6 +15,7 @@ bin/recall.py --viewer "*" --readonly --top
 bin/recall.py --viewer ROOM --readonly --cluster CL_ID
 bin/recall.py --viewer ROOM --readonly --card CARD_ID [--raw --raw-context 2]
 bin/recall.py --viewer ROOM --readonly --hours 24 [--select platter|full]
+bin/recall.py --viewer ROOM --readonly --time 2026-12-07 2026-12-08 --room ROOM
 bin/recall.py --viewer ROOM --readonly --wander 3 --seed 42
 ```
 

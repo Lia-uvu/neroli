@@ -1169,9 +1169,14 @@ def _exec_last24(
             print(
                 f"imported {item['job_id']} [{item['room']}] ({item['summary_chars']}字)"
             )
+        for item in res.get("retried", []):
+            print(
+                f"retrying {item['job_id']} [{item['room']}] "
+                f"({item['attempt']}/{item['max_retries']}): {item['error']}"
+            )
         for item in res["failed"]:
             print(f"FAILED {item.get('job_id', '?')}: {item.get('error', 'unknown error')}")
-        if not (res["imported"] or res["failed"]):
+        if not (res["imported"] or res.get("retried") or res["failed"]):
             print("import-jobs: no completed jobs")
         return 1 if res["failed"] else 0
 

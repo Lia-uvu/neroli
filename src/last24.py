@@ -16,7 +16,7 @@ import config
 import policy
 import summarycheck
 import workbench
-from config import MEMORY, Config, ModelProfile, default_persona_path, load_settings, read_persona_text
+from config import MEMORY, Config, ModelProfile, default_persona_path, fill_username, load_settings, read_persona_text
 from context import render_cards_last_24
 from db import DB, create_pipeline_run, record_model_call
 from model import ModelRunner, model_attempts
@@ -26,6 +26,8 @@ from timefmt import configured_timezone
 WORKBENCH_DIR = MEMORY / "data" / "last24-summary"
 PROMPT_FILE = MEMORY / "prompts" / "last24-summary.md"
 STRUCTURE_FILE = MEMORY / "prompts" / "structure.md"
+MAX_QUEUE_RETRIES = 2
+_RETRY_MARKER = "<!-- neroli-queue-retry -->"
 
 
 def summary_settings(*, cfg: Config | None = None) -> dict:
@@ -145,7 +147,7 @@ def _prompt_template() -> str:
 
 
 _CLI_EXECUTION_INSTRUCTIONS = """核实与提交：
-- 核实命令（最多调用 8 次）：`./recall --card ID`（可加 `--around` 或 `--before N|all --expand M`）、`./recall <关键词> --expand 3`、`./recall --time <起> [止]`。如果摘要里提到更早的事或因果、指代没看明白，先用 `./recall` 展开原卡核实再写。
+- 核实命令（最多调用 8 次）：`./recall --card ID`（可加 `--around` 或 `--before N|all --expand M`）、`./recall <关键词> --expand 3`、`./recall --time <起> [止] [--room 房间]`。如果摘要里提到更早的事或因果、指代没看明白，先用 `./recall` 展开原卡核实再写。
 - 写好后把 JSON 写入 `result.json` 并运行 `./submit result.json` 提交：
 
 ```json
@@ -178,7 +180,9 @@ def fill_prompt(
         raise ValueError(f"unsupported last24 prompt mode: {mode!r}")
 
     active_cfg = cfg or config.load()
-    template = _prompt_template()
+    settings = active_cfg.settings or load_settings()
+    # {username} 只在模板层替换，先于注入——卡片/persona/structure 里的字面文本不受波及。
+    template = fill_username(_prompt_template(), settings=settings)
     rendered = (
         template.replace("{room}", room)
         .replace("{structure}", _structure_text(cfg=active_cfg))
@@ -421,6 +425,25 @@ def _unlink_job_files(*paths: Path) -> None:
             pass
 
 
+def _append_retry_feedback(
+    prompt_path: Path,
+    errors: Sequence[str],
+    attempt: int,
+    max_retries: int,
+) -> None:
+    """Replace any previous retry note at the end of prompt_path and append the new failure."""
+    raw = prompt_path.read_text(encoding="utf-8")
+    marker_idx = raw.find(_RETRY_MARKER)
+    base = raw[:marker_idx].rstrip() if marker_idx != -1 else raw.rstrip()
+    err_text = "; ".join(errors)
+    note = (
+        f"\n\n{_RETRY_MARKER}\n"
+        f"> 上一次提交未通过校验（第 {attempt}/{max_retries} 次自动重试）：{err_text}\n"
+        '> 请直接修正上述问题后重新输出完整 JSON（仅含 `{"summary": "..."}`）。\n'
+    )
+    _atomic_write_text(prompt_path, base + note)
+
+
 def _db_path_for_conn(conn: sqlite3.Connection, fallback: Path = DB) -> Path:
     try:
         rows = conn.execute("PRAGMA database_list").fetchall()
@@ -573,6 +596,7 @@ def import_last24_jobs(
         active_cfg, profile_name=profile_name, queue_dir=queue_dir
     )
     imported: list[dict[str, Any]] = []
+    retried: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     run_ids_by_model: dict[str, str] = {}
 
@@ -639,11 +663,38 @@ def import_last24_jobs(
                     session_id=room,
                 )
                 conn.commit()
+                retry_count = int(meta.get("retry_count") or 0)
+                max_retries = int(
+                    meta.get("max_retries")
+                    if meta.get("max_retries") is not None
+                    else MAX_QUEUE_RETRIES
+                )
+                err_msg = "; ".join(errors)
+                if prompt_path.is_file() and retry_count < max_retries:
+                    next_attempt = retry_count + 1
+                    _append_retry_feedback(prompt_path, errors, next_attempt, max_retries)
+                    meta["retry_count"] = next_attempt
+                    meta["last_error"] = err_msg
+                    meta["retried_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                    _atomic_write_text(
+                        meta_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n"
+                    )
+                    _unlink_job_files(result_path)
+                    retried.append(
+                        {
+                            "job_id": job_id,
+                            "room": room,
+                            "attempt": next_attempt,
+                            "max_retries": max_retries,
+                            "error": err_msg,
+                        }
+                    )
+                    continue
                 failed.append(
                     {
                         "job_id": job_id,
                         "room": room,
-                        "error": "; ".join(errors),
+                        "error": err_msg,
                     }
                 )
                 continue
@@ -686,4 +737,4 @@ def import_last24_jobs(
                 }
             )
 
-    return {"imported": imported, "failed": failed}
+    return {"imported": imported, "retried": retried, "failed": failed}

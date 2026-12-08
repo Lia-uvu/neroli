@@ -18,11 +18,18 @@ import summarycheck  # noqa: E402
 
 
 class SummaryCheckTest(unittest.TestCase):
-    def test_enforces_exact_character_limit(self):
+    def test_enforces_character_limit_with_10pct_slack(self):
         self.assertEqual(summarycheck.check({"summary": "这" * 700}), [])
-        errors = summarycheck.check({"summary": "这" * 701})
+        self.assertEqual(summarycheck.check({"summary": "这" * 770}), [])
+        errors = summarycheck.check({"summary": "这" * 771})
         self.assertEqual(len(errors), 1)
         self.assertIn("超出 1 字", errors[0])
+
+        self.assertEqual(summarycheck.check({"summary": "这" * 603}, max_chars=600), [])
+        self.assertEqual(summarycheck.check({"summary": "这" * 660}, max_chars=600), [])
+        errors_600 = summarycheck.check({"summary": "这" * 661}, max_chars=600)
+        self.assertEqual(len(errors_600), 1)
+        self.assertIn("超出 1 字", errors_600[0])
 
     def test_only_accepts_nonempty_summary(self):
         self.assertTrue(summarycheck.check({"summary": ""}))
@@ -108,6 +115,7 @@ class Last24RunTest(unittest.TestCase):
         self.assertNotIn("{structure}", prompt)
         self.assertNotIn("{time}", prompt)
         self.assertNotIn("{cards-last-24}", prompt)
+        self.assertNotIn("{username}", prompt)
         self.assertNotIn("{execution-instructions}", prompt)
 
         self.assertIn("700 字", queue_prompt)
@@ -115,6 +123,7 @@ class Last24RunTest(unittest.TestCase):
         self.assertIn('{"summary":', queue_prompt)
         self.assertNotIn("./recall", queue_prompt)
         self.assertNotIn("./submit", queue_prompt)
+        self.assertNotIn("{username}", queue_prompt)
         self.assertNotIn("{execution-instructions}", queue_prompt)
 
     def test_structure_file_setting_overrides_default(self):
@@ -145,6 +154,36 @@ class Last24RunTest(unittest.TestCase):
         )
         prompt = last24.fill_prompt("room", cards_text="- 12:00 test", cfg=cfg)
         self.assertIn("custom yard overview", prompt)
+
+    def test_prompt_replaces_template_username_only(self):
+        persona = self.root / "persona_u.md"
+        persona.write_text("persona literal {username}\n", encoding="utf-8")
+        cfg = config.from_dicts(
+            {
+                "rooms": [
+                    {
+                        "name": "room",
+                        "dir": str(self.room_dir),
+                        "persona": str(persona),
+                        "outputs": {"cards_last24": True, "last24_summary": True},
+                    }
+                ]
+            },
+            settings_data={
+                "timezone": "Asia/Shanghai",
+                "user": {"name": "Alice"},
+                "last24_summary": {"enabled": True, "max_chars": 700},
+            },
+            base_dir=self.root,
+        )
+        prompt = last24.fill_prompt(
+            "room",
+            cards_text="- 12:00 card literal {username}",
+            cfg=cfg,
+        )
+        self.assertIn("用第三人称指代Alice。", prompt)
+        self.assertIn("persona literal {username}", prompt)
+        self.assertIn("card literal {username}", prompt)
 
     def test_valid_submission_is_rechecked_and_written(self):
         from unittest import mock
@@ -186,7 +225,7 @@ class Last24RunTest(unittest.TestCase):
 
             def run(self, _prompt):
                 (self.cwd / "submission.json").write_text(
-                    json.dumps({"summary": "太" * 701}), encoding="utf-8")
+                    json.dumps({"summary": "太" * 771}), encoding="utf-8")
                 return "done"
 
         with mock.patch.object(last24, "WORKBENCH_DIR", self.workbenches):
@@ -571,8 +610,7 @@ class Last24RunTest(unittest.TestCase):
             )
         self.assertEqual([item["room"] for item in enqueued], ["room"])
 
-        # Invalid result: records error, preserves files, does not write summary-last-24.md
-        result_path.write_text('{"summary": ""}', encoding="utf-8")
+        # Invalid result: first two attempts bounce back for retry; third exhausts retries and fails
         self.assertFalse(card_queue.has_completed_jobs(cfg=cfg))
         self.assertEqual(
             card_queue.import_card_jobs(conn=self.conn, cfg=cfg, no_index=True),
@@ -580,10 +618,39 @@ class Last24RunTest(unittest.TestCase):
         )
         self.assertEqual(curator.import_curate_jobs(self.conn, cfg=cfg), {"imported": [], "failed": []})
 
+        result_path.write_text('{"summary": ""}', encoding="utf-8")
+        retry1 = last24.import_last24_jobs(self.conn, cfg=cfg)
+        self.assertEqual(retry1["imported"], [])
+        self.assertEqual(retry1["failed"], [])
+        self.assertEqual(len(retry1["retried"]), 1)
+        self.assertEqual(retry1["retried"][0]["attempt"], 1)
+        self.assertFalse(result_path.exists())
+        self.assertTrue(meta_path.is_file())
+        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["retry_count"], 1)
+        prompt_after_1 = prompt_path.read_text(encoding="utf-8")
+        self.assertEqual(prompt_after_1.count(last24._RETRY_MARKER), 1)
+        self.assertIn("第 1/2 次自动重试", prompt_after_1)
+        self.assertFalse((self.room_dir / "summary-last-24.md").exists())
+
+        result_path.write_text(json.dumps({"summary": "超" * 771}, ensure_ascii=False), encoding="utf-8")
+        retry2 = last24.import_last24_jobs(self.conn, cfg=cfg)
+        self.assertEqual(retry2["imported"], [])
+        self.assertEqual(retry2["failed"], [])
+        self.assertEqual(len(retry2["retried"]), 1)
+        self.assertEqual(retry2["retried"][0]["attempt"], 2)
+        self.assertFalse(result_path.exists())
+        self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["retry_count"], 2)
+        prompt_after_2 = prompt_path.read_text(encoding="utf-8")
+        self.assertEqual(prompt_after_2.count(last24._RETRY_MARKER), 1)
+        self.assertIn("第 2/2 次自动重试", prompt_after_2)
+
+        result_path.write_text('{"summary": ""}', encoding="utf-8")
         bad_res = last24.import_last24_jobs(self.conn, cfg=cfg)
         self.assertEqual(bad_res["imported"], [])
+        self.assertEqual(bad_res["retried"], [])
         self.assertEqual(len(bad_res["failed"]), 1)
         self.assertTrue(meta_path.is_file())
+        self.assertTrue(result_path.is_file())
         self.assertFalse((self.room_dir / "summary-last-24.md").exists())
         err_row = self.conn.execute(
             "SELECT step FROM model_calls WHERE session_id='room' ORDER BY id DESC LIMIT 1"

@@ -115,7 +115,12 @@ with_lock python3 cli.py --summarize-last24 \
 #    调用方式与模型按 settings.model_profiles + settings.midlayer.model_profile，CLI 自建。
 #    midlayer.enabled=false 时整体跳过；只想攒快照不调模型，把这行换成 --curate-snapshot。
 echo "[7/7] midlayer curate (snapshot + curator)"
-with_lock python3 cli.py --curate \
-  || alert "curate 失败，digest 今晚没更新（continuing）"
+if CURATE_OUT="$(with_lock python3 cli.py --curate 2>&1)"; then
+  [[ -z "$CURATE_OUT" ]] || printf '%s\n' "$CURATE_OUT"
+else
+  [[ -z "$CURATE_OUT" ]] || printf '%s\n' "$CURATE_OUT"
+  alert "curate 失败，digest 今晚没更新（continuing）"
+fi
+neroli_check_curator_feedback "$CURATE_OUT"
 
 echo "==== $(date '+%Y-%m-%d %H:%M:%S %z') nightly done ===="

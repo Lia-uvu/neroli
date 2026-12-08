@@ -304,6 +304,78 @@ class AlertingTest(unittest.TestCase):
         self.assertEqual(len(lines_final), 2)
         self.assertIn("not configured", lines_final[1])
 
+    def test_curator_feedback_alerts_under_bash_and_zsh_without_cooldown_suppression(self) -> None:
+        for shell in ("bash", "zsh"):
+            self.alert_log.unlink(missing_ok=True)
+            state_dir = self.root / f"fb-state-{shell}"
+            script = (
+                f'set -euo pipefail; '
+                f'PIPELINE="{ROOT}"; '
+                f'source "{ALERT_LIB}"; '
+                f'neroli_check_curator_feedback "curate den: digest 900字 [submit]"; '
+                f'neroli_check_curator_feedback "$(printf "curate den: digest 900字 [submit] [+feedback 42字]\\ncurate greenhouse: digest 800字 [submit] [+feedback 18字]\\ncurate den: digest 900字 [submit] [+feedback 42字]")"; '
+                f'neroli_check_curator_feedback "imported 2026-12-08-den [den] (900字) [+feedback 42字]"; '
+                f'neroli_check_curator_feedback "imported 2026-12-08-den [den] (900字) [+feedback 42字]"'
+            )
+            res = subprocess.run(
+                [shell, "-c", script],
+                env=self._env(NEROLI_ALERT_STATE_DIR=str(state_dir)),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"{shell} stderr={res.stderr}")
+            lines = self.alert_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                lines,
+                [
+                    "收到新的 curator 反馈（den, greenhouse），详见 reports/curator-feedback.md",
+                    "收到新的 curator 反馈（den），详见 reports/curator-feedback.md",
+                    "收到新的 curator 反馈（den），详见 reports/curator-feedback.md",
+                ],
+                msg=f"unexpected feedback alerts for {shell}: {lines}",
+            )
+
+    def test_import_card_queue_alerts_on_curate_feedback_even_with_partial_failure(self) -> None:
+        fake_pipeline = self.root / "fake-queue-pipeline"
+        (fake_pipeline / "bin").mkdir(parents=True)
+        (fake_pipeline / "data" / "curate-queue").mkdir(parents=True)
+        (fake_pipeline / "data" / "card-queue").mkdir(parents=True)
+        (fake_pipeline / "data" / "last24-queue").mkdir(parents=True)
+
+        for name in ("import-card-queue.sh", "lock-lib.sh", "alert-lib.sh"):
+            target = fake_pipeline / "bin" / name
+            target.write_text((ROOT / "bin" / name).read_text(encoding="utf-8"), encoding="utf-8")
+            target.chmod(0o755)
+
+        fake_cli = fake_pipeline / "bin" / "cli.py"
+        fake_cli.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "print('imported 2026-12-08-den [den] (900字) [+feedback 42字]')\n"
+            "print('FAILED 2026-12-08-loft: bad json')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_cli.chmod(0o755)
+
+        (fake_pipeline / "data" / "curate-queue" / "2026-12-08-den.json").write_text(
+            "{}\n", encoding="utf-8"
+        )
+
+        res = subprocess.run(
+            [str(fake_pipeline / "bin" / "import-card-queue.sh")],
+            env=self._env(PIPELINE=str(fake_pipeline)),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 1)
+        lines = self.alert_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("收到新的 curator 反馈（den）", lines[0])
+        self.assertIn("队列收摘要失败", lines[1])
+
 
 if __name__ == "__main__":
     unittest.main()

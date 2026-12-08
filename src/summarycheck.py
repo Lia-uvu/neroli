@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 SUMMARY_MAX_CHARS = 700
+# 校验比 prompt 里告知的上限放宽 10%，避免擦边几字触发无意义重跑
+CHAR_SLACK = 1.1
 ALLOWED_KEYS = {"summary"}
 
 
@@ -15,9 +17,13 @@ def check(data: object, max_chars: int = SUMMARY_MAX_CHARS) -> list[str]:
     summary = data.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         errors.append("summary 缺失或为空")
-    elif len(summary.strip()) > max_chars:
+    else:
         n = len(summary.strip())
-        errors.append(f"summary 共 {n} 字，上限 {max_chars}，超出 {n - max_chars} 字")
+        allowed = int(max_chars * CHAR_SLACK)
+        if n > allowed:
+            errors.append(
+                f"summary 共 {n} 字，上限 {max_chars}（校验宽限到 {allowed}），超出 {n - allowed} 字"
+            )
     return errors
 
 

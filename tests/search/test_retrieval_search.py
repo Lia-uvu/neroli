@@ -161,6 +161,72 @@ class SearchAndPolicyTest(unittest.TestCase):
             [],
         )
 
+    def test_cli_time_filters_by_room_and_rooms_without_widening_visibility(self):
+        out_a = io.StringIO()
+        with mock.patch("sys.stdout", out_a):
+            retrieval._main(
+                [
+                    "--db",
+                    str(self.path),
+                    "--viewer",
+                    "roomA",
+                    "--readonly",
+                    "--time",
+                    "2026-07-01",
+                    "2026-07-01",
+                    "--room",
+                    "roomA",
+                ]
+            )
+        text_a = out_a.getvalue()
+        self.assertIn("a#1", text_a)
+        self.assertIn("a#2", text_a)
+        self.assertIn("a#3", text_a)
+        self.assertNotIn("b#1", text_a)
+        self.assertNotIn("b#2", text_a)
+
+        out_b = io.StringIO()
+        with mock.patch("sys.stdout", out_b):
+            retrieval._main(
+                [
+                    "--db",
+                    str(self.path),
+                    "--viewer",
+                    "roomA",
+                    "--readonly",
+                    "--time",
+                    "2026-07-01",
+                    "2026-07-01",
+                    "--room",
+                    "roomB",
+                ]
+            )
+        text_b = out_b.getvalue()
+        self.assertIn("b#2", text_b)
+        self.assertNotIn("b#1", text_b)
+        self.assertNotIn("a#1", text_b)
+
+        out_both = io.StringIO()
+        with mock.patch("sys.stdout", out_both):
+            retrieval._main(
+                [
+                    "--db",
+                    str(self.path),
+                    "--viewer",
+                    "roomA",
+                    "--readonly",
+                    "--time",
+                    "2026-07-01",
+                    "2026-07-01",
+                    "--rooms",
+                    "roomA,roomB",
+                ]
+            )
+        text_both = out_both.getvalue()
+        self.assertIn("a#1", text_both)
+        self.assertIn("b#2", text_both)
+        self.assertNotIn("b#1", text_both)
+
 
 class TrajectoryAndCommunitiesTest(unittest.TestCase):
     def setUp(self):

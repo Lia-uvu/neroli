@@ -98,9 +98,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--rooms",
+        "--room",
+        dest="rooms",
         nargs="+",
         default=None,
-        help="结果房间过滤（不扩展权限，只缩窄结果）",
+        help="结果房间过滤（可配合 --time / --cluster / 查询缩窄结果，支持多房或逗号分隔；不扩展权限）",
     )
     ap.add_argument("--top", action="store_true", help="列可见顶层社区")
     ap.add_argument("--cluster", metavar="ID", help="展开社区（拼盘时间线 + 展开卡）")

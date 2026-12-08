@@ -82,3 +82,38 @@ neroli_check_index_degraded() {
   fi
   return 0
 }
+
+neroli_check_curator_feedback() {
+  local out="${1:-}"
+  local rooms
+  [[ -n "$out" ]] || return 0
+  rooms="$(printf '%s\n' "$out" | awk '
+    /\[\+feedback / {
+      matched = 1
+      r = ""
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line ~ /^curate [^:]+:/) {
+        r = line
+        sub(/^curate /, "", r)
+        sub(/:.*/, "", r)
+      } else if (line ~ /^imported [^ ]+ \[[^]]+\]/) {
+        r = line
+        sub(/^imported [^ ]+ \[/, "", r)
+        sub(/\].*/, "", r)
+      }
+      if (r != "" && !seen[r]++) {
+        out = (out == "" ? r : out ", " r)
+      }
+    }
+    END {
+      if (matched) {
+        print (out != "" ? out : "curator")
+      }
+    }
+  ')"
+  if [[ -n "$rooms" ]]; then
+    neroli_alert "收到新的 curator 反馈（${rooms}），详见 reports/curator-feedback.md"
+  fi
+  return 0
+}
