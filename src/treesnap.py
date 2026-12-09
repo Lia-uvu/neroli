@@ -878,7 +878,7 @@ def render_report(
         lines.append("  <recalled>")
         for n, cid, rm, hl in recent_reads[:5]:
             rpart = f"[{rm}] " if rm else ""
-            lines.append(f"    {cid} r={n} {rpart}{hl[:48]}")
+            lines.append(f"    {cid} r={n} {rpart}{hl}")
         lines.append("  </recalled>")
 
     def walk(cid: str, depth: int) -> None:

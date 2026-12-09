@@ -244,7 +244,7 @@ class MultiscaleHippocampusRenderTest(unittest.TestCase):
             self._seed_card(
                 conn, "rec#1", "l_recalled",
                 ts="2026-06-01T10:00:00+00:00",
-                headline="六月的旧设计关键卡", share="旧设计",
+                headline="六月的旧设计关键卡：这是一段超过四十八个字符的完整标题用于验证 recalled 区域不再把标题截断到半句", share="旧设计",
                 tags=["旧设计"], salience=2.0, is_key=1,
             )
             for k in range(3):
@@ -302,7 +302,10 @@ class MultiscaleHippocampusRenderTest(unittest.TestCase):
             self.assertIn("[room] 主线进展 2", report_room)
             # 3. card_access 翻热卡在顶部 <recalled> 与枝条属性出现
             self.assertIn("<recalled>", report_room)
-            self.assertIn("rec#1 r=3 [room]", report_room)
+            self.assertIn(
+                "rec#1 r=3 [room] 六月的旧设计关键卡：这是一段超过四十八个字符的完整标题用于验证 recalled 区域不再把标题截断到半句",
+                report_room,
+            )
             # 4. other-room 私有卡及其私密 tag 绝不出现在 room 视角里
             self.assertNotIn("外房私密标题", report_room)
             self.assertNotIn("外房机密tag", report_room)
