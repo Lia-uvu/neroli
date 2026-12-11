@@ -629,10 +629,16 @@ def render_report(
             for ym in sorted(counts)
         )
 
-    def _node_attrs(cid: str, *, merged: int | None = None) -> str:
+    def _node_attrs(
+        cid: str, *, merged: int | None = None, show_own: bool = False
+    ) -> str:
         st = stats[cid]
         cards = sub_cards[cid]
         parts = [f'id="{_xml_attr(cid)}"', f'n="{st["n"]}"']
+        if show_own and not viewer.all_rooms:
+            own_cnt = sum(1 for c in cards if viewer.includes(c.get("room") or ""))
+            if own_cnt < st["n"]:
+                parts.append(f'own="{own_cnt}/{st["n"]}"')
         hist = _format_hist(cards)
         if hist:
             parts.append(f'hist="{hist}"')
@@ -674,7 +680,7 @@ def render_report(
                 reverse=True,
             )[:4]
         }
-        out = [f"{indent}<leaf {_node_attrs(cid)}>"]
+        out = [f"{indent}<leaf {_node_attrs(cid, show_own=True)}>"]
         for c in cards:
             cid_c = c["card_id"]
             is_fresh = (c.get("timestamp") or "") >= fresh_cutoff
@@ -761,7 +767,7 @@ def render_report(
             show_latest = dist_age <= 21.0 or st["fresh"] > 0
 
         merged_cnt = len(desc_leaves) if not st["is_leaf"] else None
-        out = [f"{indent}<leaf {_node_attrs(cid, merged=merged_cnt)}>"]
+        out = [f"{indent}<leaf {_node_attrs(cid, merged=merged_cnt, show_own=True)}>"]
 
         key_cands = [c for c in cards if c["is_key"]] or list(cards)
 

@@ -322,6 +322,89 @@ class MultiscaleHippocampusRenderTest(unittest.TestCase):
             conn.close()
             path.unlink(missing_ok=True)
 
+    def test_leaf_own_ratio_attribute(self):
+        conn, path = _tmp_conn()
+        now = dt.datetime(2026, 11, 27, 0, 0, tzinfo=dt.UTC)
+        try:
+            # 1. 混合 merged 叶子：2 个同爆子叶，共 8 张（2 张 room + 6 张 other-room share）
+            self._seed_cluster(conn, "r_mix", None, 1, "混合话题")
+            self._seed_cluster(conn, "m_mix", "r_mix", 2, "联合项目(8)")
+            self._seed_cluster(conn, "l_m1", "m_mix", 3, "子枝一(4)")
+            self._seed_cluster(conn, "l_m2", "m_mix", 3, "子枝二(4)")
+            for i in range(4):
+                self._seed_card(
+                    conn, f"m1#{i}", "l_m1",
+                    ts=f"2026-08-1{i}T10:00:00+00:00",
+                    room=("room" if i == 0 else "other-room"),
+                    headline=f"联合一 {i}", share=f"共享一 {i}",
+                    tags=["联合"], salience=1.0, is_key=(1 if i == 1 else 0),
+                )
+                self._seed_card(
+                    conn, f"m2#{i}", "l_m2",
+                    ts=f"2026-08-1{i}T12:00:00+00:00",
+                    room=("room" if i == 0 else "other-room"),
+                    headline=f"联合二 {i}", share=f"共享二 {i}",
+                    tags=["联合"], salience=1.0, is_key=(1 if i == 2 else 0),
+                )
+
+            # 2. 混合普通（非 merged）叶子：4 张（3 张 room + 1 张 other-room share）
+            self._seed_cluster(conn, "l_crisp_mix", "r_mix", 2, "近期混卡(4)")
+            for i in range(4):
+                self._seed_card(
+                    conn, f"cm#{i}", "l_crisp_mix",
+                    ts=f"2026-11-2{i+1}T10:00:00+00:00",
+                    room=("other-room" if i == 0 else "room"),
+                    headline=f"混卡 {i}", share=f"混卡共享 {i}",
+                    tags=["近期"], salience=1.0, is_key=(1 if i == 0 else 0),
+                )
+
+            # 3. 纯旁观叶子：4 张全为 other-room 共享卡
+            self._seed_cluster(conn, "l_bystander", "r_mix", 2, "旁观枝(4)")
+            for i in range(4):
+                self._seed_card(
+                    conn, f"by#{i}", "l_bystander",
+                    ts=f"2026-11-2{i+1}T11:00:00+00:00",
+                    room="other-room",
+                    headline=f"旁观 {i}", share=f"旁观共享 {i}",
+                    tags=["旁观"], salience=1.0, is_key=(1 if i == 0 else 0),
+                )
+
+            # 4. 纯本房叶子：4 张全为 room 卡
+            self._seed_cluster(conn, "l_pure_own", "r_mix", 2, "纯本房(4)")
+            for i in range(4):
+                self._seed_card(
+                    conn, f"po#{i}", "l_pure_own",
+                    ts=f"2026-11-2{i+1}T12:00:00+00:00",
+                    room="room",
+                    headline=f"纯本房 {i}", share=f"纯本房 {i}",
+                    tags=["本房"], salience=1.0, is_key=(1 if i == 0 else 0),
+                )
+
+            self._link_entities(conn)
+            conn.commit()
+
+            report_room = treesnap.render_report(
+                conn, night="2026-11-27", viewer=parse_view("room"), now=now
+            )
+            self.assertIn('<leaf id="m_mix" n="8" own="2/8" hist="08:8" merged="2"', report_room)
+            self.assertIn('<leaf id="l_crisp_mix" n="4" own="3/4" hist="11:4"', report_room)
+            self.assertIn('<leaf id="l_bystander" n="4" own="0/4" hist="11:4"', report_room)
+            self.assertIn('<leaf id="l_pure_own" n="4" hist="11:4"', report_room)
+            # topic / group 不应出现 own
+            topic_line = next(
+                ln for ln in report_room.splitlines() if '<topic id="r_mix"' in ln
+            )
+            self.assertNotIn("own=", topic_line)
+
+            # View.ALL 视角不标 own
+            report_all = treesnap.render_report(
+                conn, night="2026-11-27", viewer=View.ALL, now=now
+            )
+            self.assertNotIn("own=", report_all)
+        finally:
+            conn.close()
+            path.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

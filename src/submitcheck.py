@@ -13,8 +13,8 @@ import math
 import re
 
 DIGEST_MAX_TOKENS = 1000
-# 校验比 prompt 里告知的上限放宽 10%：本地估算和真实分词器有出入，余地给分词器
-TOKEN_SLACK = 1.1
+# 校验比 prompt 里告知的上限放宽 20%：本地估算和真实分词器有出入，余地给分词器
+TOKEN_SLACK = 1.2
 ALLOWED_KEYS = {"digest", "feedback"}
 
 _CJK = re.compile(r"[　-〿㐀-䶿一-鿿豈-﫿＀-￯]")

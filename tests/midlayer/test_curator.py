@@ -70,7 +70,7 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(curator._parse_output("no json here"), {})
 
     def test_digest_limit_prefers_paragraphs(self):
-        # CJK 1 字≈1 token：每段 23 token，宽限线 50*1.1=55 → 留两段裁第三段
+        # CJK 1 字≈1 token：每段 23 token，宽限线 50*1.2=60 → 留两段裁第三段
         text = "第一段" + "这" * 20 + "\n\n" + "第二段" + "这" * 20 + "\n\n" + "第三段" + "这" * 20
         limited = curator._limit_digest(text, max_tokens=50)
         self.assertIn("第一段", limited)

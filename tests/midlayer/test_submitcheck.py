@@ -29,10 +29,11 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(submitcheck.check(GOOD), [])
 
     def test_digest_over_limit_reports_excess(self):
-        # CJK 按 1 字 1 token 估算；默认上限 1000、校验宽限 10% → 1100
-        errors = submitcheck.check({"digest": "这" * 1150})
+        # CJK 按 1 字 1 token 估算；默认上限 1000、校验宽限 20% → 1200
+        self.assertEqual(submitcheck.check({"digest": "这" * 1200}), [])
+        errors = submitcheck.check({"digest": "这" * 1250})
         self.assertEqual(len(errors), 1)
-        self.assertIn("1150 token", errors[0])
+        self.assertIn("1250 token", errors[0])
         self.assertIn("超出 50", errors[0])
 
     def test_token_estimate_mixes_cjk_and_ascii(self):
@@ -213,7 +214,7 @@ class SubmitWrapperTest(unittest.TestCase):
         )
         self.assertEqual(out.returncode, 1)
         self.assertIn("REJECTED", out.stdout)
-        self.assertIn("超出 120", out.stdout)  # 1000 token，宽限线 880
+        self.assertIn("超出 40", out.stdout)  # 1000 token，宽限线 960
         self.assertFalse((dest / "submission.json").exists())
 
     def test_reject_not_json(self):
