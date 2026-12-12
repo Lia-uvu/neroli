@@ -242,7 +242,7 @@ class NeroliMcpServerTest(unittest.TestCase):
     def test_input_schema_snapshots_for_three_tools_and_old_tools_removed(self) -> None:
         listed = mcp_server.dispatch(
             self.conn,
-            "den",
+            None,
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
             cfg=self.cfg,
         )
@@ -276,6 +276,28 @@ class NeroliMcpServerTest(unittest.TestCase):
             self.assertEqual(set(schema["properties"]), props, tool_name)
             self.assertFalse(schema["additionalProperties"], tool_name)
             self.assertIn("oneOf", schema["properties"]["viewer"], tool_name)
+            self.assertNotIn("default", schema["properties"]["viewer"], tool_name)
+
+        # When default_viewer is configured (--viewer), viewer becomes optional with default advertised
+        listed_with_default = mcp_server.dispatch(
+            self.conn,
+            "den",
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            cfg=self.cfg,
+        )
+        for tool in listed_with_default["result"]["tools"]:
+            schema = tool["inputSchema"]
+            self.assertEqual(schema["required"], [], tool["name"])
+            self.assertEqual(schema["properties"]["viewer"]["default"], "den", tool["name"])
+            self.assertIn("override", schema["properties"]["viewer"]["description"], tool["name"])
+
+        init_with_default = mcp_server.dispatch(
+            self.conn,
+            "den",
+            {"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}},
+            cfg=self.cfg,
+        )
+        self.assertIn("defaults to 'den'", init_with_default["result"]["instructions"])
 
         self.assertIs(tools["neroli_recall"]["properties"]["include_raw"]["default"], False)
         self.assertIs(tools["neroli_card"]["properties"]["include_raw"]["default"], False)
@@ -675,6 +697,61 @@ class NeroliMcpServerTest(unittest.TestCase):
         ):
             res = mcp_server.call_tool(self.conn, "den", "neroli_card", bad_args, cfg=self.cfg)
             self.assertTrue(res["isError"], bad_args)
+
+    def test_default_viewer_omitted_null_and_override(self) -> None:
+        # Omitted viewer falls back to default_viewer
+        omitted = self.call(
+            "neroli_card",
+            {"card_id": "den#1"},
+            default_viewer="den",
+        )
+        self.assertIsInstance(omitted, str)
+        self.assertIn("只有 den 能看的细节", omitted)
+
+        # Explicit null viewer also falls back to default_viewer
+        null_viewer = self.call(
+            "neroli_card",
+            {"viewer": None, "card_id": "den#1"},
+            default_viewer="den",
+        )
+        self.assertIsInstance(null_viewer, str)
+        self.assertIn("只有 den 能看的细节", null_viewer)
+
+        # Hidden card stays invisible under default_viewer
+        hidden = self.call(
+            "neroli_card",
+            {"card_id": "loft#2"},
+            default_viewer="den",
+        )
+        self.assertIsInstance(hidden, dict)
+        self.assertTrue(hidden["isError"])
+
+        # Explicit viewer overrides default_viewer
+        overridden = self.call(
+            "neroli_card",
+            {"viewer": "loft", "card_id": "loft#2"},
+            default_viewer="den",
+        )
+        self.assertIsInstance(overridden, str)
+        self.assertIn("绝对秘密", overridden)
+
+        # Empty string viewer still fails validation rather than falling back silently
+        empty_err = self.call(
+            "neroli_card",
+            {"viewer": "", "card_id": "den#1"},
+            default_viewer="den",
+        )
+        self.assertIsInstance(empty_err, dict)
+        self.assertTrue(empty_err["isError"])
+
+        # Without default_viewer, omitting viewer fails
+        missing_err = self.call(
+            "neroli_card",
+            {"card_id": "den#1"},
+            default_viewer=None,
+        )
+        self.assertIsInstance(missing_err, dict)
+        self.assertTrue(missing_err["isError"])
 
 
 if __name__ == "__main__":

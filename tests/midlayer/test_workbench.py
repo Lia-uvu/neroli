@@ -158,6 +158,27 @@ class WorkbenchAndRecallToleranceTest(unittest.TestCase):
             0,
         )
 
+    def test_render_recall_guide_single_source_and_curator_injection(self) -> None:
+        import workbench
+
+        cli_guide = workbench.render_recall_guide("cli")
+        mcp_guide = workbench.render_recall_guide("mcp", viewer_hint="viewer defaults to 'den'")
+
+        for expected in ("其他相关枝条", "--cluster", "--select platter", "--raw", "--card"):
+            self.assertIn(expected, cli_guide)
+        for expected in ("其他相关枝条", "neroli_recall", "neroli_card", "neroli_cluster", "viewer defaults to 'den'"):
+            self.assertIn(expected, mcp_guide)
+
+        with self.assertRaises(ValueError):
+            workbench.render_recall_guide("unknown")
+
+        dest = curator.export_workbench(self.conn, "room", "2026-10-05", self.db_path, cfg=self.cfg)
+        filled = curator._fill_prompt("room", "2026-10-05", dest, cfg=self.cfg)
+        self.assertNotIn("{recall-tools}", filled)
+        self.assertNotIn("{recall_tools}", filled)
+        self.assertIn("其他相关枝条", filled)
+        self.assertIn("./recall --cluster <ID>", filled)
+
 
 if __name__ == "__main__":
     unittest.main()

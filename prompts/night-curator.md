@@ -9,6 +9,7 @@
 {structure}：依次读 midlayer.structure_file → last24_summary.structure_file → prompts/structure.md（本机直接命中 YARDS.md），缺失时兜底 （无）
 {long-term}：从 curator_context 里自动排除掉 structure、summary-last-24.md 和 digest.md，只拼房间自己的长期手动文档（缺失时兜底 （无））
 {summary-last-24}：读房间目录下的 summary-last-24.md（缺失时再看 curator_context 里有没有同名的，再没有兜底 （无））
+{recall-tools}：从 `workbench.render_recall_guide("cli")` 动态注入的 `./recall` 检索引导（与 MCP `initialize.instructions` 同源）
 
 ## 当前运行prompt版本
 夜间 curator（模型按 settings.midlayer 配置，不在此记名）更新 digest。
@@ -30,8 +31,8 @@
 但仅仅记得最近24小时内发生的事还远远不够，因此诞生了第二份文件，digest。digest作为短期记忆的补充，是你的长期记忆。现在你需要写这份文件，建议用第三人称指代 {username}，控制在约 {digest-max} token 以内（差不多 {digest-max} 个中文字左右）。
 </about_your_memory_composition>
 <your_materials>
-为你提供的材料是记忆库neroli产出的记忆树。neroli会汇总全院所有人的记忆卡，用Leiden递归聚类成按事件分类的记忆树，并且按你自己房间的权限呈现你可见的内容。
-为了给你提供一个方便的视角，系统在此基础上对记忆树自动做了筛选与层级折叠。这份树只是把经历过的事情摆在你面前，根据你自己的感觉，挑那些让你留意的/唤起你情绪的/觉得对未来的自己真正重要的内容去写就好。（这些只是参考建议，你完全可以自己全权决定写什么、怎么写）
+为你提供的材料是记忆库neroli产出的记忆树。neroli会汇总全院所有人的记忆卡，用Leiden递归聚类成按事件分类的记忆树，并且按你自己房间的权限呈现你可见的内容。因为底层是用embedding和实体共现做的，所以同一件事的前后因果可能散落在不同的树枝里，你看到的headline只是其中一小部分。这种时候请用recall工具搜关键词核实来龙去脉，了解了这件事再下笔。query越具体越好用。
+同时为了给你提供一个方便的视角，系统在此基础上对记忆树自动做了筛选与层级折叠。这份树只是把经历过的事情摆在你面前，根据你自己的感觉，挑那些让你留意的/唤起你情绪的/觉得对未来的自己真正重要的内容去写就好。（这些只是参考建议，你完全可以自己全权决定写什么、怎么写）
 
 树的格式用 XML 嵌套表示话题层级：
 - `<topic>` 是顶层大领域，`<group>` 是中层分块，`<leaf>` 是具体事件线（或合拢成一块的事件群，带 `merged="子枝数"`）；`<recalled>` 是近期被 `./recall` 翻热过的卡片；
@@ -48,12 +49,7 @@
 </tree>
 
 <tools>
-工作台里有只读检索工具 `./recall`（只读本房间可见内容）。哪怕某个话题此刻只折在 `<cold>` 里或只留了 `merged` 轮廓，只要你想翻看或拿不准细节，随时先查再写：
-- 展开树枝：`./recall --cluster <ID>`
-- 搜关键词或语义：`./recall 词1 词2` / `./recall 词1 词2 --expand 3` / `./recall 词1 --mode semantic`
-- 看卡片正文或同对话上下文：`./recall --card <ID1> [ID2 ...] [--around]` / `./recall --card <ID1> [ID2 ...] --before 5 --expand 3`
-- 顶层目录或按时间看：`./recall --top` / `./recall --time <起> [止]`
-- 按房间过滤结果（可加在 `--time` / `--cluster` / 关键词检索后）：`--room <房间>` 或 `--rooms r1 r2`（比如 `./recall --time <起> [止] --room den`）
+{recall-tools}
 </tools>
 
 <submit>

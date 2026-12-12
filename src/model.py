@@ -212,6 +212,9 @@ class OllamaModel:
 
 
 class APIChatModel:
+    RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+    RETRY_DELAYS = (2.0, 5.0)
+
     def __init__(
         self,
         name: str,
@@ -246,16 +249,30 @@ class APIChatModel:
             },
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                body = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")[:1000]
-            raise RuntimeError(f"API request failed with HTTP {error.code}: {detail}") from error
-        except urllib.error.URLError as error:
-            raise RuntimeError(f"API request failed: {error.reason}") from error
+        body: dict[str, Any] | None = None
+        for attempt, delay in enumerate((0.0,) + self.RETRY_DELAYS, 1):
+            if delay:
+                time.sleep(delay)
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    body = json.loads(response.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as error:
+                try:
+                    detail = error.read().decode("utf-8", errors="replace")[:1000]
+                finally:
+                    error.close()
+                if error.code in self.RETRYABLE_STATUS and attempt <= len(self.RETRY_DELAYS):
+                    continue
+                raise RuntimeError(f"API request failed with HTTP {error.code}: {detail}") from error
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+                if attempt <= len(self.RETRY_DELAYS):
+                    continue
+                reason = error.reason if isinstance(error, urllib.error.URLError) else str(error)
+                raise RuntimeError(f"API request failed: {reason}") from error
 
         try:
+            assert body is not None
             text = body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as error:
             raise RuntimeError(f"API response did not contain message content: {body}") from error

@@ -955,8 +955,9 @@ def _run_curate_stage(
                     print(f"curate {r['room']}: queued ({r['job_id']} -> {r['queue_dir']})")
                     continue
                 via = "submit" if r.get("submitted") else "stdout-fallback"
+                rc = f" [recall={r['recall_calls']}]" if "recall_calls" in r else ""
                 fb = f" [+feedback {r['feedback_chars']}字]" if r.get("feedback_chars") else ""
-                print(f"curate {r['room']}: digest {r['digest_chars']}字 [{via}]{fb}")
+                print(f"curate {r['room']}: digest {r['digest_chars']}字 [{via}]{rc}{fb}")
 
         target_rooms = curator.curate_rooms(cfg=cfg)
         provider_override = getattr(args, "provider", None)

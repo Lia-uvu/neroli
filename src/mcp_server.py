@@ -19,6 +19,7 @@ from urllib.parse import quote
 import config
 import db
 import retrieval
+import workbench
 from policy import View, parse_view
 
 SERVER_INFO = {"name": "neroli", "version": "2.0.0"}
@@ -336,8 +337,38 @@ def connect_readonly(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _normalize_default_viewer(default_viewer: str | None) -> str | None:
+    if default_viewer is None:
+        return None
+    stripped = default_viewer.strip()
+    return stripped or None
+
+
+def _tools_for_viewer(default_viewer: str | None) -> list[dict[str, Any]]:
+    normalized = _normalize_default_viewer(default_viewer)
+    if normalized is None:
+        return list(TOOLS)
+    rendered: list[dict[str, Any]] = []
+    for tool in TOOLS:
+        schema = dict(tool["inputSchema"])
+        props = dict(schema["properties"])
+        viewer_prop = dict(props["viewer"])
+        viewer_prop["default"] = normalized
+        viewer_prop["description"] = (
+            f"Optional room viewer name, list of rooms, comma-separated rooms, or '*' "
+            f"for all rooms. Defaults to {normalized!r} when omitted; pass explicitly to override."
+        )
+        props["viewer"] = viewer_prop
+        schema["properties"] = props
+        schema["required"] = [key for key in schema.get("required", []) if key != "viewer"]
+        rendered.append({**tool, "inputSchema": schema})
+    return rendered
+
+
 def _parse_viewer(arguments: dict[str, Any], default_viewer: Any) -> View:
-    raw = arguments["viewer"] if "viewer" in arguments else default_viewer
+    raw = arguments.get("viewer")
+    if raw is None:
+        raw = _normalize_default_viewer(default_viewer) if isinstance(default_viewer, str) else default_viewer
     if raw is None:
         raise ToolInputError("viewer must be a non-empty string or list of strings")
     if isinstance(raw, str) and len(raw.strip()) > 200:
@@ -861,48 +892,30 @@ def dispatch(
             if requested in SUPPORTED_PROTOCOL_VERSIONS
             else DEFAULT_PROTOCOL_VERSION
         )
+        normalized_viewer = _normalize_default_viewer(default_viewer)
+        viewer_hint = (
+            f"viewer defaults to {normalized_viewer!r} when omitted, or pass a room name, "
+            "room list, or '*' to override"
+            if normalized_viewer is not None
+            else "viewer is a room name, room list, or '*'"
+        )
         return _response(
             request_id,
             {
                 "protocolVersion": protocol,
                 "capabilities": {"tools": {}},
                 "serverInfo": SERVER_INFO,
-                "instructions": (
-                    "Neroli tools are view-first and return compact plain text aligned with "
-                    "bin/recall.py (viewer is a room name, room list, or '*'; rooms narrows "
-                    "results without granting access).\n"
-                    "- neroli_recall: one-shot entry point with 3 orthogonal axes: "
-                    "(1) Scope (equal priority: query, since/until/hours with YYYY-MM-DD "
-                    "or local offset e.g. 2026-10-31T22:00:00+08:00, cluster_id, rooms) — "
-                    "pass query for topic/entity clues (dynamically picks 1..max_lines "
-                    "genuinely relevant branches, and runner-up branches under '其他相关枝条' "
-                    "include a top matching headline preview); omit query and browse by time "
-                    "for temporal clues ('last night'/'yesterday') or when a query missed; "
-                    "pass cluster_id to drill into one branch (defaults to select='full' "
-                    "so all headlines unfold as a directory while expand still caps full "
-                    "bodies); for specific events by time, narrow since/until to a few hours "
-                    "or raise max_lines up to 12 so default 6 does not truncate branches. "
-                    "(2) Strategy select ('platter' default unless cluster_id is set, 'full', "
-                    "'sample'). (3) Detail (expand 0..6, include_raw=false, include_history=false).\n"
-                    "- Platter tiers: default select='platter' outputs 3 salience tiers "
-                    "(expanded cards, headline context, folded filler) without raw "
-                    "transcripts. include_raw defaults to false—avoid enabling it on "
-                    "initial recall because verbatim transcripts are very long.\n"
-                    f"- neroli_card: deep-read one card (card_id) or up to {MAX_BATCH_CARDS} "
-                    "cards at once (card_ids) with primary cluster & salience, optional "
-                    "include_raw=true (default false; use only when exact wording is needed) "
-                    "for room-owned transcript nodes, and context_window>0 for conversation "
-                    "siblings.\n"
-                    "- neroli_cluster: omit cluster_id to list top-level directories, or "
-                    "pass cluster_id to drill down branches and event timelines (defaults to "
-                    "select='full' to show all headlines; pass select='platter' to fold)."
+                "instructions": workbench.render_recall_guide(
+                    "mcp",
+                    viewer_hint=viewer_hint,
+                    max_batch_cards=MAX_BATCH_CARDS,
                 ),
             },
         )
     if method == "ping":
         return _response(request_id, {})
     if method == "tools/list":
-        return _response(request_id, {"tools": list(TOOLS)})
+        return _response(request_id, {"tools": _tools_for_viewer(default_viewer)})
     if method == "tools/call":
         params = request.get("params")
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):

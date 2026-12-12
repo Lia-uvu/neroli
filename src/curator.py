@@ -261,6 +261,7 @@ def _fill_prompt(
     settings = active_cfg.settings or load_settings()
     template = fill_username(_prompt_template(), settings=settings)
     max_tok = str(digest_max_tokens(cfg=active_cfg))
+    recall_tools = workbench.render_recall_guide("cli")
     replacements = {
         "{digest-max}": max_tok,
         "{digest_max}": max_tok,
@@ -275,6 +276,8 @@ def _fill_prompt(
         "{summary_last_24}": summary_last24,
         "{tree-view}": tree_view,
         "{tree_view}": tree_view,
+        "{recall-tools}": recall_tools,
+        "{recall_tools}": recall_tools,
     }
     pattern = re.compile("|".join(re.escape(k) for k in replacements))
     body = pattern.sub(lambda m: replacements[m.group(0)], template)
@@ -393,6 +396,7 @@ def run_curation(
                 "room": room,
                 "digest_chars": len(digest),
                 "submitted": submitted,
+                "recall_calls": workbench.count_recall_calls(dest),
             }
             if feedback:
                 entry["feedback_chars"] = len(feedback)

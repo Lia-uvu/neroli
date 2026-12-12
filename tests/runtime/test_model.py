@@ -1,11 +1,14 @@
 """Model runner retry semantics."""
 from __future__ import annotations
 
+import io
+import json
 import subprocess
 import shlex
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -14,6 +17,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from config import ModelProfile
 from model import (
+    APIChatModel,
     CLIModel,
     _build_codex_cmd_with_effort,
     _codex_bin,
@@ -128,6 +132,93 @@ class CodexCommandTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "provider='queue'"):
             build_model_from_profile(profile)
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: dict) -> None:
+        self._data = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._data
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, *_args) -> bool:
+        return False
+
+
+class APIChatModelRetryTest(unittest.TestCase):
+    def _runner(self) -> APIChatModel:
+        return APIChatModel("deepseek-flash", "https://api.example.com/v1", "test-key")
+
+    def test_retries_on_timeout_then_succeeds(self):
+        runner = self._runner()
+        ok_resp = _FakeHTTPResponse({"choices": [{"message": {"content": "ok"}}]})
+        with mock.patch(
+            "model.urllib.request.urlopen",
+            side_effect=[
+                TimeoutError("The read operation timed out"),
+                TimeoutError("The read operation timed out"),
+                ok_resp,
+            ],
+        ) as urlopen, mock.patch("model.time.sleep") as sleep:
+            output = runner.run("hello")
+
+        self.assertEqual(output, "ok")
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2.0, 5.0])
+
+    def test_retries_on_retryable_http_status_then_succeeds(self):
+        runner = self._runner()
+        err_503 = urllib.error.HTTPError(
+            "https://api.example.com/v1/chat/completions",
+            503,
+            "Service Unavailable",
+            hdrs=None,
+            fp=io.BytesIO(b"temporarily unavailable"),
+        )
+        ok_resp = _FakeHTTPResponse({"choices": [{"message": {"content": "recovered"}}]})
+        with mock.patch(
+            "model.urllib.request.urlopen",
+            side_effect=[err_503, ok_resp],
+        ) as urlopen, mock.patch("model.time.sleep") as sleep:
+            output = runner.run("hello")
+
+        self.assertEqual(output, "recovered")
+        self.assertEqual(urlopen.call_count, 2)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2.0])
+
+    def test_does_not_retry_on_402_insufficient_balance(self):
+        runner = self._runner()
+        err_402 = urllib.error.HTTPError(
+            "https://api.example.com/v1/chat/completions",
+            402,
+            "Payment Required",
+            hdrs=None,
+            fp=io.BytesIO(b"Insufficient Balance"),
+        )
+        with mock.patch(
+            "model.urllib.request.urlopen",
+            side_effect=err_402,
+        ) as urlopen, mock.patch("model.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 402"):
+                runner.run("hello")
+
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_exhausts_retries_on_persistent_timeout(self):
+        runner = self._runner()
+        with mock.patch(
+            "model.urllib.request.urlopen",
+            side_effect=TimeoutError("The read operation timed out"),
+        ) as urlopen, mock.patch("model.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "The read operation timed out"):
+                runner.run("hello")
+
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2.0, 5.0])
 
 
 if __name__ == "__main__":
