@@ -51,7 +51,7 @@
 工作台里有只读检索工具 `./recall`（只读本房间可见内容）。哪怕某个话题此刻只折在 `<cold>` 里或只留了 `merged` 轮廓，只要你想翻看或拿不准细节，随时先查再写：
 - 展开树枝：`./recall --cluster <ID>`
 - 搜关键词或语义：`./recall 词1 词2` / `./recall 词1 词2 --expand 3` / `./recall 词1 --mode semantic`
-- 看卡片正文或同对话上下文：`./recall --card <ID1> [ID2 ...]` / `./recall --card <ID> --around` / `./recall --card <ID> --before 5 --expand 3`
+- 看卡片正文或同对话上下文：`./recall --card <ID1> [ID2 ...] [--around]` / `./recall --card <ID1> [ID2 ...] --before 5 --expand 3`
 - 顶层目录或按时间看：`./recall --top` / `./recall --time <起> [止]`
 - 按房间过滤结果（可加在 `--time` / `--cluster` / 关键词检索后）：`--room <房间>` 或 `--rooms r1 r2`（比如 `./recall --time <起> [止] --room den`）
 </tools>

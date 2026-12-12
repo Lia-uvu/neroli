@@ -539,6 +539,33 @@ class CardRawAndSiblingsTest(unittest.TestCase):
         ]
         self.assertEqual(logged, ["a#2", "a#1"])
 
+    def test_multi_card_around_and_before(self):
+        around_out = io.StringIO()
+        with mock.patch("sys.stdout", around_out):
+            retrieval._main(
+                ["--db", str(self.path), "--card", "a#1", "b#2", "missing#1", "--around", "--viewer", "roomA", "--readonly"]
+            )
+        around_text = around_out.getvalue()
+        self.assertIn("== a#1 ==", around_text)
+        self.assertIn("── 同对话兄弟卡（3 张） ──", around_text)
+        self.assertIn("→ 📄 a#1", around_text)
+        self.assertIn("== b#2 ==", around_text)
+        self.assertIn("── 同对话兄弟卡（1 张） ──", around_text)
+        self.assertIn("→ 📄 b#2", around_text)
+        self.assertNotIn("b#1", around_text)
+        self.assertIn("not found: missing#1", around_text)
+
+        before_out = io.StringIO()
+        with mock.patch("sys.stdout", before_out):
+            retrieval._main(
+                ["--db", str(self.path), "--card", "a#2", "b#2", "--before", "1", "--expand", "1", "--viewer", "roomA", "--readonly"]
+            )
+        before_text = before_out.getvalue()
+        self.assertIn("── 此前卡片（最近 1 张，找到 1 张；远→近） ──", before_text)
+        self.assertIn("== a#1 ==", before_text)
+        self.assertIn("── 此前卡片（最近 1 张，找到 0 张；远→近） ──", before_text)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM card_access").fetchone()[0], 0)
+
 
 class WanderAndRecentTest(unittest.TestCase):
     def setUp(self):

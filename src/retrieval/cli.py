@@ -168,77 +168,57 @@ def _cmd_card(
     before_limit: int | None,
     log_expanded: Callable[[Sequence[CardHit | CardDetail]], None],
 ) -> None:
-    card_ids = list(args.card)
-    if len(card_ids) > 1:
-        blocks: list[str] = []
-        for cid in card_ids:
-            d = card(
-                conn,
-                view,
-                cid,
-                include_raw=args.raw,
-                raw_context_turns=args.raw_context,
-            )
-            if d is None:
-                blocks.append(f"not found: {cid}")
-                continue
-            log_expanded([d])
-            block, _ = format_card_detail(
-                d,
-                show_raw=args.raw,
-                meta=card_metadata(conn, view, cid),
-            )
-            blocks.append(block)
-        print("\n\n".join(blocks))
-        return
-
-    card_id = card_ids[0]
-    d = card(
-        conn,
-        view,
-        card_id,
-        include_raw=args.raw,
-        raw_context_turns=args.raw_context,
-    )
-    if d is None:
-        print(f"not found: {card_id}")
-        return
-    log_expanded([d])
-    siblings_to_show: list[CardDetail] | None = None
-    sibling_header: str | None = None
-    selected_cid: str | None = None
-    before_expanded: list[CardDetail] = []
-    if args.around:
-        siblings_to_show = card_siblings(conn, view, card_id, direction="around", limit=None) or []
-        selected_cid = d.card_id
-    elif args.before is not None:
-        previous = (
-            card_siblings(conn, view, card_id, direction="before", limit=before_limit)
-            or []
+    blocks: list[str] = []
+    for cid in args.card:
+        d = card(
+            conn,
+            view,
+            cid,
+            include_raw=args.raw,
+            raw_context_turns=args.raw_context,
         )
-        scope = "全部" if before_limit is None else f"最近 {before_limit} 张"
-        siblings_to_show = previous
-        sibling_header = f"此前卡片（{scope}，找到 {len(previous)} 张；远→近）"
-        expand_count = args.expand or 0
-        if expand_count and previous:
-            need_ids = [s.card_id for s in previous[-expand_count:]]
-            if args.raw:
-                fetched = _load_card_details(conn, view, need_ids, include_raw=True)
-                before_expanded = [fetched[cid] for cid in need_ids if cid in fetched]
-            else:
-                before_expanded = previous[-expand_count:]
-    main_block, _ = format_card_detail(
-        d,
-        show_raw=args.raw,
-        meta=card_metadata(conn, view, card_id),
-        siblings=siblings_to_show,
-        selected_card_id=selected_cid,
-        sibling_header=sibling_header,
-    )
-    print(main_block)
-    if before_expanded:
-        log_expanded(before_expanded)
-        print("\n".join(_format_expanded_cards(before_expanded, show_raw=args.raw)))
+        if d is None:
+            blocks.append(f"not found: {cid}")
+            continue
+        log_expanded([d])
+        siblings_to_show: list[CardDetail] | None = None
+        sibling_header: str | None = None
+        selected_cid: str | None = None
+        before_expanded: list[CardDetail] = []
+        if args.around:
+            siblings_to_show = card_siblings(conn, view, cid, direction="around", limit=None) or []
+            selected_cid = d.card_id
+        elif args.before is not None:
+            previous = (
+                card_siblings(conn, view, cid, direction="before", limit=before_limit)
+                or []
+            )
+            scope = "全部" if before_limit is None else f"最近 {before_limit} 张"
+            siblings_to_show = previous
+            sibling_header = f"此前卡片（{scope}，找到 {len(previous)} 张；远→近）"
+            expand_count = args.expand or 0
+            if expand_count and previous:
+                need_ids = [s.card_id for s in previous[-expand_count:]]
+                if args.raw:
+                    fetched = _load_card_details(conn, view, need_ids, include_raw=True)
+                    before_expanded = [fetched[need_id] for need_id in need_ids if need_id in fetched]
+                else:
+                    before_expanded = previous[-expand_count:]
+        main_block, _ = format_card_detail(
+            d,
+            show_raw=args.raw,
+            meta=card_metadata(conn, view, cid),
+            siblings=siblings_to_show,
+            selected_card_id=selected_cid,
+            sibling_header=sibling_header,
+        )
+        if before_expanded:
+            log_expanded(before_expanded)
+            expanded_lines = _format_expanded_cards(before_expanded, show_raw=args.raw)
+            blocks.append("\n".join([main_block, *expanded_lines]))
+        else:
+            blocks.append(main_block)
+    print("\n\n".join(blocks))
 
 
 def _cmd_wander(
@@ -351,8 +331,6 @@ def _main(argv: list[str] | None = None) -> None:
             ap.error("--before 需要正整数或 all")
     if args.before is not None and not args.card:
         ap.error("--before 需要配合 --card ID")
-    if args.card and len(args.card) > 1 and (args.around or args.before is not None):
-        ap.error("--around / --before 仅支持单张 --card ID")
 
     conn = _open_cli_db(args.db, readonly=args.readonly)
     db_path_for_log = _db_path_from_conn(conn) if not args.readonly else None
