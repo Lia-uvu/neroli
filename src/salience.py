@@ -338,21 +338,28 @@ def _normalize_excerpt(text: str | None, limit: int) -> str:
 
 
 def format_cluster_state(cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
-    """Format a cluster's chronological card timeline with separated share and private excerpts."""
+    """Format a cluster's chronological card timeline (headline + truncated share, never private)."""
     lines = [
         f"下面是一条按时间正序排列的事件线（共 {len(cards)} 张记忆卡，主题词：{cluster_summary}）："
     ]
     for idx, c in enumerate(cards, 1):
         s = _normalize_excerpt(c.get("share"), 140)
-        p = _normalize_excerpt(c.get("private"), 200)
-        parts: list[str] = []
-        if s:
-            parts.append(f"share: {s}")
-        if p:
-            parts.append(f"private: {p}")
         ts = (c.get("timestamp") or "")[:10]
         header = f"[{idx}] {ts} ({c.get('room', '')}) {c.get('headline', '')}"
-        lines.append(f"{header}｜{' ｜ '.join(parts)}" if parts else header)
+        lines.append(f"{header}｜{s}" if s else header)
+    return "\n".join(lines)
+
+
+def format_cluster_state_private(cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
+    """Format a cluster's chronological timeline with headline + private excerpts for Axis B."""
+    lines = [
+        f"下面是一条按时间正序排列的事件线（共 {len(cards)} 张记忆卡，主题词：{cluster_summary}）："
+    ]
+    for idx, c in enumerate(cards, 1):
+        p = _normalize_excerpt(c.get("private"), 200)
+        ts = (c.get("timestamp") or "")[:10]
+        header = f"[{idx}] {ts} ({c.get('room', '')}) {c.get('headline', '')}"
+        lines.append(f"{header}｜private: {p}" if p else header)
     return "\n".join(lines)
 
 
@@ -380,7 +387,7 @@ def cluster_fingerprint(
 ) -> str:
     """Compute a stable SHA-1 fingerprint over cluster members and scoring parameters."""
     payload = {
-        "scoring": "spn-v1",
+        "scoring": "dual-axis-v1",
         "model": model_name,
         "key_threshold": round(float(key_threshold), 6),
         "max_keys": int(max_keys) if max_keys is not None else None,
@@ -399,21 +406,22 @@ def cluster_fingerprint(
 
 
 class ApiNoulScorer:
-    """API-backed per-card 3-way (S/P/N) log-odds scorer with cluster prefix caching."""
+    """API-backed dual-axis (Axis A public milestone + Axis B private crisis) Yes/No log-odds scorer."""
 
-    _RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+    _RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504, 522, 524})
 
-    _SYSTEM_HEADER = (
-        "你是一个严格、克制的记忆时间线分析器。你需要判断某张记忆卡是否属于整条事件线中真正的关键卡。\n"
-        "关键卡包括以下三类：\n"
-        "1. 核心决定、方向/架构拐点、首次跑通或重要收尾；\n"
-        "2. 关系或协作边界的实质性变化、明确约定/雷点/承诺；\n"
-        "3. 严重情绪危机、自伤/轻生信号、重大安全或现实冲击（注意：同类事件多次出现仍算关键，不按日常重复压低）。\n\n"
-        "请只输出单个字母：\n"
-        "- S：关键卡，且关键信息已体现在公开层（headline/share）；\n"
-        "- P：关键卡，且关键信息主要在 private 层（仅看 headline/share 看不出关键性，或 share 为空）；\n"
-        "- N：非关键卡（常规过程、细节补充或普通日常）。\n"
-        "如果整条线偏日常流水账、没有关键卡，请全部输出 N。只输出单个字母 S、P 或 N，不要输出其他任何内容。\n\n"
+    _SYSTEM_HEADER_A = (
+        "你是一个严格、克制的记忆时间线分析器。你需要判断某张记忆卡是否属于整条事件线中的"
+        "核心决定、方向/架构拐点、明确约定、首次跑通或重要收尾，而不是常规过程、日常重复或细枝末节。"
+        "如果整条线偏日常流水账、没有这类里程碑，请全部判断为 No。请只输出 Yes 或 No，不要输出其他任何内容。\n\n"
+    )
+
+    _SYSTEM_HEADER_B = (
+        "你是一个严格、克制的记忆时间线分析器。你需要判断某张记忆卡的 private 内容是否包含"
+        "严重情绪危机、自伤/轻生信号、或重大安全/现实冲击。"
+        "注意：同类严重危机多次出现仍算 Yes，不按日常重复压低；"
+        "但普通情绪低落、日常吐槽、亲密互动、消费纠结、轻微烦躁一律判断为 No。"
+        "如果整条线都没有这类严重危机或重大冲击，请全部判断为 No。请只输出 Yes 或 No，不要输出其他任何内容。\n\n"
     )
 
     def __init__(
@@ -460,14 +468,30 @@ class ApiNoulScorer:
         return None
 
     @classmethod
-    def _system_prompt(cls, cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
-        return cls._SYSTEM_HEADER + format_cluster_state(cluster_summary, cards)
+    def _system_prompt_a(cls, cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
+        return cls._SYSTEM_HEADER_A + format_cluster_state(cluster_summary, cards)
+
+    @classmethod
+    def _system_prompt_b(cls, cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
+        return cls._SYSTEM_HEADER_B + format_cluster_state_private(cluster_summary, cards)
 
     @staticmethod
-    def _user_prompt(idx: int, card: dict[str, Any]) -> str:
+    def _user_prompt_a(idx: int, card: dict[str, Any]) -> str:
         ts = (card.get("timestamp") or "")[:10]
         hl = card.get("headline") or ""
-        return f"请判断卡片 [{idx}]（{ts}：{hl}）属于哪一类？只回答 S、P 或 N。"
+        return (
+            f"请判断卡片 [{idx}]（{ts}：{hl}）是否属于整条事件线中的核心决定、方向拐点、明确约定或重要收尾？"
+            "只回答 Yes 或 No。"
+        )
+
+    @staticmethod
+    def _user_prompt_b(idx: int, card: dict[str, Any]) -> str:
+        ts = (card.get("timestamp") or "")[:10]
+        hl = card.get("headline") or ""
+        return (
+            f"请判断卡片 [{idx}]（{ts}：{hl}）的 private 内容是否包含严重情绪危机、自伤/轻生信号或重大安全/现实冲击？"
+            "只回答 Yes 或 No。"
+        )
 
     def _post_json(self, payload: dict[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload).encode("utf-8")
@@ -504,63 +528,52 @@ class ApiNoulScorer:
         raise AssertionError("unreachable")
 
     @staticmethod
-    def extract_log_odds(resp: dict[str, Any]) -> tuple[float, str, int, int]:
-        """Extract log((P(S)+P(P))/P(N)), key_scope, and token usage from logprobs."""
+    def extract_log_odds(resp: dict[str, Any]) -> tuple[float, int, int]:
+        """Extract continuous log(P(Yes)/P(No)) and token usage from chat completion logprobs."""
         choice = resp["choices"][0]
         lp_block = (choice.get("logprobs") or {}).get("content") or []
         if not lp_block:
             raise RuntimeError("salience API returned empty logprobs.content")
         top_lp = lp_block[0].get("top_logprobs") or []
-        s_lps: list[float] = []
-        p_lps: list[float] = []
-        n_lps: list[float] = []
-        valid_lps: list[float] = []
-        for t in top_lp:
-            lp = float(t["logprob"])
-            if lp <= -9000.0:
-                continue
-            valid_lps.append(lp)
-            tok = (t.get("token") or "").strip().upper()
-            if tok == "S":
-                s_lps.append(lp)
-            elif tok == "P":
-                p_lps.append(lp)
-            elif tok == "N":
-                n_lps.append(lp)
-
+        yes_lps = [
+            float(t["logprob"])
+            for t in top_lp
+            if (t.get("token") or "").strip().lower() == "yes" and float(t["logprob"]) > -9000.0
+        ]
+        no_lps = [
+            float(t["logprob"])
+            for t in top_lp
+            if (t.get("token") or "").strip().lower() == "no" and float(t["logprob"]) > -9000.0
+        ]
+        valid_lps = [float(t["logprob"]) for t in top_lp if float(t["logprob"]) > -9000.0]
         floor_lp = (min(valid_lps) - 1.0) if valid_lps else -20.0
-        key_lps = s_lps + p_lps
 
-        if not key_lps and not n_lps:
-            lo = 0.0
-            scope = "share"
+        if yes_lps and no_lps:
+            lo = _logsumexp(yes_lps) - _logsumexp(no_lps)
+        elif yes_lps:
+            lo = _logsumexp(yes_lps) - floor_lp
+        elif no_lps:
+            lo = floor_lp - _logsumexp(no_lps)
         else:
-            lp_key = _logsumexp(key_lps) if key_lps else floor_lp
-            lp_n = _logsumexp(n_lps) if n_lps else floor_lp
-            lo = lp_key - lp_n
-            if p_lps and s_lps:
-                scope = "private" if _logsumexp(p_lps) > _logsumexp(s_lps) else "share"
-            elif p_lps:
-                scope = "private"
-            else:
-                scope = "share"
+            lo = 0.0
 
         usage = resp.get("usage") or {}
         return (
             lo,
-            scope,
             int(usage.get("prompt_tokens") or 0),
             int(usage.get("prompt_cache_hit_tokens") or 0),
         )
 
     def _score_one_card(
-        self, sys_prompt: str, idx: int, card: dict[str, Any]
-    ) -> tuple[float, str]:
+        self,
+        sys_prompt: str,
+        user_prompt: str,
+    ) -> float:
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": self._user_prompt(idx, card)},
+                {"role": "user", "content": user_prompt},
             ],
             "max_tokens": 1,
             "temperature": self.temperature,
@@ -570,14 +583,46 @@ class ApiNoulScorer:
         if self.thinking_disabled:
             payload["thinking"] = {"type": "disabled"}
         resp = self._post_json(payload)
-        lo, scope, p_toks, h_toks = self.extract_log_odds(resp)
-        if not (card.get("private") or "").strip():
-            scope = "share"
+        lo, p_toks, h_toks = self.extract_log_odds(resp)
         with self._lock:
             self.calls += 1
             self.prompt_tokens += p_toks
             self.cache_hit_tokens += h_toks
-        return lo, scope
+        return lo
+
+    def _score_axis(
+        self,
+        sys_prompt: str,
+        indices: Sequence[int],
+        cards: Sequence[dict[str, Any]],
+        prompt_fn: Callable[[int, dict[str, Any]], str],
+    ) -> dict[int, float]:
+        if not indices:
+            return {}
+        out: dict[int, float] = {}
+        first = indices[0]
+        # Warm up prefix cache on the first card before fanning out remaining cards.
+        out[first] = self._score_one_card(sys_prompt, prompt_fn(first + 1, cards[first]))
+        rest = indices[1:]
+        if rest:
+            if self.max_workers == 1:
+                for idx in rest:
+                    out[idx] = self._score_one_card(sys_prompt, prompt_fn(idx + 1, cards[idx]))
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(self.max_workers, len(rest))
+                ) as pool:
+                    futs = {
+                        pool.submit(
+                            self._score_one_card,
+                            sys_prompt,
+                            prompt_fn(idx + 1, cards[idx]),
+                        ): idx
+                        for idx in rest
+                    }
+                    for fut in concurrent.futures.as_completed(futs):
+                        out[futs[fut]] = fut.result()
+        return out
 
     def score_cluster(
         self,
@@ -587,34 +632,44 @@ class ApiNoulScorer:
         key_threshold: float = 1.0,
         max_keys: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Score every card in one cluster independently, reusing prefix cache."""
+        """Score one cluster on Axis A (public milestones) and Axis B (private crises)."""
         n = len(cards)
         if n == 0:
             return []
-        sys_prompt = self._system_prompt(cluster_summary, cards)
-        results: list[tuple[float, str]] = [(0.0, "share")] * n
-        # Warm up prefix cache on the first card before fanning out remaining cards.
-        results[0] = self._score_one_card(sys_prompt, 1, cards[0])
-        if n > 1:
-            if self.max_workers == 1:
-                for i in range(1, n):
-                    results[i] = self._score_one_card(sys_prompt, i + 1, cards[i])
-            else:
-                with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(self.max_workers, n - 1)
-                ) as pool:
-                    futs = {
-                        pool.submit(self._score_one_card, sys_prompt, i + 1, cards[i]): i
-                        for i in range(1, n)
-                    }
-                    for fut in concurrent.futures.as_completed(futs):
-                        results[futs[fut]] = fut.result()
+        sys_a = self._system_prompt_a(cluster_summary, cards)
+        scores_a = self._score_axis(sys_a, list(range(n)), cards, self._user_prompt_a)
 
-        scores = [r[0] for r in results]
-        scopes = [r[1] for r in results]
+        priv_indices = [i for i, c in enumerate(cards) if (c.get("private") or "").strip()]
+        scores_b: dict[int, float] = {}
+        if priv_indices:
+            sys_b = self._system_prompt_b(cluster_summary, cards)
+            scores_b = self._score_axis(sys_b, priv_indices, cards, self._user_prompt_b)
+
+        combined_scores: list[float] = []
+        scopes: list[str] = []
+        key_flags: list[bool] = []
+        for i in range(n):
+            sal_a = scores_a[i]
+            sal_b = scores_b.get(i)
+            key_a = sal_a >= key_threshold
+            key_b = sal_b is not None and sal_b >= key_threshold
+            if key_a:
+                combined_scores.append(max(sal_a, sal_b) if sal_b is not None else sal_a)
+                scopes.append("share")
+                key_flags.append(True)
+            elif key_b:
+                assert sal_b is not None
+                combined_scores.append(sal_b)
+                scopes.append("private")
+                key_flags.append(True)
+            else:
+                combined_scores.append(sal_a)
+                scopes.append("share")
+                key_flags.append(False)
+
         key_candidates = sorted(
-            (i for i, sc in enumerate(scores) if sc >= key_threshold),
-            key=lambda i: (-scores[i], cards[i].get("timestamp") or "", cards[i]["card_id"]),
+            (i for i, is_k in enumerate(key_flags) if is_k),
+            key=lambda i: (-combined_scores[i], cards[i].get("timestamp") or "", cards[i]["card_id"]),
         )
         if max_keys is not None:
             key_candidates = key_candidates[: max(0, int(max_keys))]
@@ -623,7 +678,7 @@ class ApiNoulScorer:
         return [
             {
                 "card_id": cards[i]["card_id"],
-                "salience": float(scores[i]),
+                "salience": float(combined_scores[i]),
                 "is_key": 1 if i in pick_rank else 0,
                 "key_scope": scopes[i],
                 "pick_round": pick_rank.get(i),
@@ -983,10 +1038,7 @@ def score_clusters(
     cards_scored = 0
     key_cards = 0
     scored_fps: dict[str, str] = {}
-    if effective_limit is None:
-        new_fps: dict[str, str] = {fp: cid for fp, cid in saved_fps.items() if fp in current_fps}
-    else:
-        new_fps = dict(saved_fps)
+    completed_all = False
 
     try:
         workers = max(1, int(cluster_workers)) if use_cluster_api else 1
@@ -1010,13 +1062,18 @@ def score_clusters(
                     cards_scored += len(recs)
                     key_cards += sum(1 for r in recs if r["is_key"])
                     scored_fps[fp] = cid
+        completed_all = True
     finally:
         if hasattr(scorer, "release_cache"):
             scorer.release_cache()
-
-    if fingerprint_path is not None and (changed_only or force):
-        new_fps.update(scored_fps)
-        _save_fingerprints(fingerprint_path, new_fps)
+        if fingerprint_path is not None and (changed_only or force) and (scored_fps or completed_all):
+            base_fps = (
+                {fp: cid for fp, cid in saved_fps.items() if fp in current_fps}
+                if (completed_all and effective_limit is None)
+                else dict(saved_fps)
+            )
+            base_fps.update(scored_fps)
+            _save_fingerprints(fingerprint_path, base_fps)
 
     pruned_stale = 0
     if (force or changed_only) and effective_limit is None:
