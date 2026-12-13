@@ -338,28 +338,22 @@ def _normalize_excerpt(text: str | None, limit: int) -> str:
 
 
 def format_cluster_state(cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
-    """Format a cluster's chronological card timeline (headline + truncated share, never private)."""
+    """Format a cluster's chronological card timeline with separated share and private excerpts."""
     lines = [
-        f"下面是一条按时间正序排列的事件线（共 {len(cards)} 张记忆卡，主题词：{cluster_summary}）："
+        f"下面是一条按时间正序排列的事件线（共 {len(cards)} 张记忆卡，主题词：{cluster_summary}），"
+        "每张卡包含标题（headline），以及可能存在的公开层（share）和私密层（private）："
     ]
     for idx, c in enumerate(cards, 1):
         s = _normalize_excerpt(c.get("share"), 140)
-        ts = (c.get("timestamp") or "")[:10]
-        header = f"[{idx}] {ts} ({c.get('room', '')}) {c.get('headline', '')}"
-        lines.append(f"{header}｜{s}" if s else header)
-    return "\n".join(lines)
-
-
-def format_cluster_state_private(cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
-    """Format a cluster's chronological timeline with headline + private excerpts for Axis B."""
-    lines = [
-        f"下面是一条按时间正序排列的事件线（共 {len(cards)} 张记忆卡，主题词：{cluster_summary}）："
-    ]
-    for idx, c in enumerate(cards, 1):
         p = _normalize_excerpt(c.get("private"), 200)
+        parts: list[str] = []
+        if s:
+            parts.append(f"share: {s}")
+        if p:
+            parts.append(f"private: {p}")
         ts = (c.get("timestamp") or "")[:10]
         header = f"[{idx}] {ts} ({c.get('room', '')}) {c.get('headline', '')}"
-        lines.append(f"{header}｜private: {p}" if p else header)
+        lines.append(f"{header}｜{' ｜ '.join(parts)}" if parts else header)
     return "\n".join(lines)
 
 
@@ -387,7 +381,7 @@ def cluster_fingerprint(
 ) -> str:
     """Compute a stable SHA-1 fingerprint over cluster members and scoring parameters."""
     payload = {
-        "scoring": "dual-axis-v1",
+        "scoring": "dual-axis-v2",
         "model": model_name,
         "key_threshold": round(float(key_threshold), 6),
         "max_keys": int(max_keys) if max_keys is not None else None,
@@ -406,23 +400,11 @@ def cluster_fingerprint(
 
 
 class ApiNoulScorer:
-    """API-backed dual-axis (Axis A public milestone + Axis B private crisis) Yes/No log-odds scorer."""
+    """API-backed shared-prefix dual-axis Yes/No log-odds scorer."""
 
     _RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504, 522, 524})
 
-    _SYSTEM_HEADER_A = (
-        "你是一个严格、克制的记忆时间线分析器。你需要判断某张记忆卡是否属于整条事件线中的"
-        "核心决定、方向/架构拐点、明确约定、首次跑通或重要收尾，而不是常规过程、日常重复或细枝末节。"
-        "如果整条线偏日常流水账、没有这类里程碑，请全部判断为 No。请只输出 Yes 或 No，不要输出其他任何内容。\n\n"
-    )
-
-    _SYSTEM_HEADER_B = (
-        "你是一个严格、克制的记忆时间线分析器。你需要判断某张记忆卡的 private 内容是否包含"
-        "严重情绪危机、自伤/轻生信号、或重大安全/现实冲击。"
-        "注意：同类严重危机多次出现仍算 Yes，不按日常重复压低；"
-        "但普通情绪低落、日常吐槽、亲密互动、消费纠结、轻微烦躁一律判断为 No。"
-        "如果整条线都没有这类严重危机或重大冲击，请全部判断为 No。请只输出 Yes 或 No，不要输出其他任何内容。\n\n"
-    )
+    _SYSTEM_HEADER = "你是一个严格、克制的记忆时间线分析器。"
 
     def __init__(
         self,
@@ -468,20 +450,18 @@ class ApiNoulScorer:
         return None
 
     @classmethod
-    def _system_prompt_a(cls, cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
-        return cls._SYSTEM_HEADER_A + format_cluster_state(cluster_summary, cards)
-
-    @classmethod
-    def _system_prompt_b(cls, cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
-        return cls._SYSTEM_HEADER_B + format_cluster_state_private(cluster_summary, cards)
+    def _system_prompt(cls, cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
+        return cls._SYSTEM_HEADER + format_cluster_state(cluster_summary, cards)
 
     @staticmethod
     def _user_prompt_a(idx: int, card: dict[str, Any]) -> str:
         ts = (card.get("timestamp") or "")[:10]
         hl = card.get("headline") or ""
         return (
-            f"请判断卡片 [{idx}]（{ts}：{hl}）是否属于整条事件线中的核心决定、方向拐点、明确约定或重要收尾？"
-            "只回答 Yes 或 No。"
+            "【任务：公开层里程碑判断】\n"
+            f"请仅依据卡片 [{idx}]（{ts}：{hl}）的公开层信息（headline 与 share，忽略 private 中的私密细节），"
+            "判断它是否属于整条事件线中的核心决定、方向/架构拐点、明确约定、首次跑通或重要收尾，而不是常规过程、日常重复或细枝末节。"
+            "如果该卡仅是日常流水或没有明显里程碑，请判断为 No。请只输出 Yes 或 No，不要输出其他任何内容。"
         )
 
     @staticmethod
@@ -489,8 +469,11 @@ class ApiNoulScorer:
         ts = (card.get("timestamp") or "")[:10]
         hl = card.get("headline") or ""
         return (
-            f"请判断卡片 [{idx}]（{ts}：{hl}）的 private 内容是否包含严重情绪危机、自伤/轻生信号或重大安全/现实冲击？"
-            "只回答 Yes 或 No。"
+            "【任务：严重危机与重大冲击判断】\n"
+            f"请判断卡片 [{idx}]（{ts}：{hl}）是否包含严重情绪危机、自伤/轻生信号、或重大安全/现实冲击。"
+            "注意：同类严重危机多次出现仍算 Yes，不按日常重复压低；"
+            "但普通情绪低落、日常吐槽、亲密互动、消费纠结、轻微烦躁一律判断为 No。"
+            "请只输出 Yes 或 No，不要输出其他任何内容。"
         )
 
     def _post_json(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -590,40 +573,6 @@ class ApiNoulScorer:
             self.cache_hit_tokens += h_toks
         return lo
 
-    def _score_axis(
-        self,
-        sys_prompt: str,
-        indices: Sequence[int],
-        cards: Sequence[dict[str, Any]],
-        prompt_fn: Callable[[int, dict[str, Any]], str],
-    ) -> dict[int, float]:
-        if not indices:
-            return {}
-        out: dict[int, float] = {}
-        first = indices[0]
-        # Warm up prefix cache on the first card before fanning out remaining cards.
-        out[first] = self._score_one_card(sys_prompt, prompt_fn(first + 1, cards[first]))
-        rest = indices[1:]
-        if rest:
-            if self.max_workers == 1:
-                for idx in rest:
-                    out[idx] = self._score_one_card(sys_prompt, prompt_fn(idx + 1, cards[idx]))
-            else:
-                with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(self.max_workers, len(rest))
-                ) as pool:
-                    futs = {
-                        pool.submit(
-                            self._score_one_card,
-                            sys_prompt,
-                            prompt_fn(idx + 1, cards[idx]),
-                        ): idx
-                        for idx in rest
-                    }
-                    for fut in concurrent.futures.as_completed(futs):
-                        out[futs[fut]] = fut.result()
-        return out
-
     def score_cluster(
         self,
         cluster_summary: str,
@@ -632,35 +581,61 @@ class ApiNoulScorer:
         key_threshold: float = 1.0,
         max_keys: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Score one cluster on Axis A (public milestones) and Axis B (private crises)."""
+        """Score one cluster across Axis A (public milestones) and Axis B (crises) sharing one system prefix."""
         n = len(cards)
         if n == 0:
             return []
-        sys_a = self._system_prompt_a(cluster_summary, cards)
-        scores_a = self._score_axis(sys_a, list(range(n)), cards, self._user_prompt_a)
+        sys_prompt = self._system_prompt(cluster_summary, cards)
+        scores_a = [0.0] * n
+        scores_b = [0.0] * n
 
-        priv_indices = [i for i, c in enumerate(cards) if (c.get("private") or "").strip()]
-        scores_b: dict[int, float] = {}
-        if priv_indices:
-            sys_b = self._system_prompt_b(cluster_summary, cards)
-            scores_b = self._score_axis(sys_b, priv_indices, cards, self._user_prompt_b)
+        # Warm up the shared cluster prefix cache on Axis A card 1 before fanning out.
+        scores_a[0] = self._score_one_card(sys_prompt, self._user_prompt_a(1, cards[0]))
+
+        tasks: list[tuple[str, int, str]] = [
+            ("A", i, self._user_prompt_a(i + 1, cards[i])) for i in range(1, n)
+        ] + [
+            ("B", i, self._user_prompt_b(i + 1, cards[i])) for i in range(n)
+        ]
+        if tasks:
+            if self.max_workers == 1:
+                for axis, idx, uprompt in tasks:
+                    val = self._score_one_card(sys_prompt, uprompt)
+                    if axis == "A":
+                        scores_a[idx] = val
+                    else:
+                        scores_b[idx] = val
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(self.max_workers, len(tasks))
+                ) as pool:
+                    futs = {
+                        pool.submit(self._score_one_card, sys_prompt, uprompt): (axis, idx)
+                        for axis, idx, uprompt in tasks
+                    }
+                    for fut in concurrent.futures.as_completed(futs):
+                        axis, idx = futs[fut]
+                        val = fut.result()
+                        if axis == "A":
+                            scores_a[idx] = val
+                        else:
+                            scores_b[idx] = val
 
         combined_scores: list[float] = []
         scopes: list[str] = []
         key_flags: list[bool] = []
         for i in range(n):
             sal_a = scores_a[i]
-            sal_b = scores_b.get(i)
+            sal_b = scores_b[i]
             key_a = sal_a >= key_threshold
-            key_b = sal_b is not None and sal_b >= key_threshold
+            key_b = sal_b >= key_threshold
             if key_a:
-                combined_scores.append(max(sal_a, sal_b) if sal_b is not None else sal_a)
+                combined_scores.append(max(sal_a, sal_b))
                 scopes.append("share")
                 key_flags.append(True)
             elif key_b:
-                assert sal_b is not None
                 combined_scores.append(sal_b)
-                scopes.append("private")
+                scopes.append("private" if (cards[i].get("private") or "").strip() else "share")
                 key_flags.append(True)
             else:
                 combined_scores.append(sal_a)

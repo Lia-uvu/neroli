@@ -606,16 +606,12 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
                 "private": "补充细节",
             },
         ]
-        pub_rendered = salience.format_cluster_state("情绪与约定", cards)
-        self.assertIn("[1] 2026-12-01 (den) 情绪崩溃", pub_rendered)
-        self.assertNotIn("深夜哭诉有轻生念头", pub_rendered)
-        self.assertIn("[2] 2026-12-02 (den) 定下约定｜约好每晚报平安", pub_rendered)
-        self.assertNotIn("补充细节", pub_rendered)
-
-        priv_rendered = salience.format_cluster_state_private("情绪与约定", cards)
-        self.assertIn("[1] 2026-12-01 (den) 情绪崩溃｜private: 深夜哭诉有轻生念头", priv_rendered)
-        self.assertIn("[2] 2026-12-02 (den) 定下约定｜private: 补充细节", priv_rendered)
-        self.assertNotIn("约好每晚报平安", priv_rendered)
+        rendered = salience.format_cluster_state("情绪与约定", cards)
+        self.assertIn("[1] 2026-12-01 (den) 情绪崩溃｜private: 深夜哭诉有轻生念头", rendered)
+        self.assertIn(
+            "[2] 2026-12-02 (den) 定下约定｜share: 约好每晚报平安 ｜ private: 补充细节",
+            rendered,
+        )
 
         fp1 = salience.cluster_fingerprint(
             cards, model_name="api:deepseek-flash", key_threshold=1.0
@@ -672,13 +668,13 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
         # floor_lp = min(-0.01, -11.0) - 1.0 = -12.0; lo = -12.0 - (-0.01)
         self.assertAlmostEqual(lo_no, -11.99, places=6)
 
-    def test_score_cluster_dual_axis_caches_prefixes_and_skips_empty_private(self) -> None:
+    def test_score_cluster_shared_prefix_dual_axis(self) -> None:
         scorer = salience.ApiNoulScorer(
             model="deepseek-flash", api_key="test-key", max_workers=2
         )
-        axis_a_order: list[int] = []
-        axis_b_order: list[int] = []
-        # 7 cards; only cards 2, 4, 5, 7 have non-empty private -> 7 + 4 = 11 calls total.
+        call_order: list[tuple[str, int]] = []
+        seen_sys_prompts: set[str] = set()
+        # 7 cards; all 7 run Axis A + Axis B on the shared system prefix (14 calls total).
         # 6 cards clear threshold (>= 1.0) across Axis A and Axis B (verifying no cap at 5).
         axis_a_logits = {
             1: (math.log(0.92), math.log(0.08)),  # +2.44 -> share key
@@ -686,13 +682,16 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
             3: (math.log(0.99), math.log(0.01)),  # +4.60 -> share key (rank 1)
             4: (math.log(0.90), math.log(0.10)),  # +2.20 -> both pass -> stays share key
             5: (math.log(0.10), math.log(0.90)),  # -2.20 -> Axis B passes (+3.48) -> private key
-            6: (math.log(0.88), math.log(0.12)),  # +1.99 -> share key
+            6: (math.log(0.12), math.log(0.88)),  # -1.99 -> Axis B passes (+2.60) with empty private -> share key
             7: (math.log(0.15), math.log(0.85)),  # -1.73 -> Axis B passes (+2.94) -> private key
         }
         axis_b_logits = {
+            1: (math.log(0.05), math.log(0.95)),  # -2.94
             2: (math.log(0.10), math.log(0.90)),  # -2.20
-            4: (math.log(0.95), math.log(0.05)),  # +2.94 -> Axis A already passed so stays share, sal=max(2.20, 2.94)
+            3: (math.log(0.02), math.log(0.98)),  # -3.89
+            4: (math.log(0.95), math.log(0.05)),  # +2.94 -> Axis A already passed -> share, sal=max
             5: (math.log(0.97), math.log(0.03)),  # +3.48 -> private key
+            6: (math.log(0.93), math.log(0.07)),  # +2.59 -> empty private -> share key
             7: (math.log(0.95), math.log(0.05)),  # +2.94 -> private key
         }
 
@@ -700,19 +699,19 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
             sys_msg = payload["messages"][0]["content"]
             user_msg = payload["messages"][1]["content"]
             idx = int(user_msg.split("[")[1].split("]")[0])
-            is_axis_b = "private 内容" in user_msg
+            is_axis_b = "严重危机与重大冲击判断" in user_msg
+            seen_sys_prompts.add(sys_msg)
+            self.assertIn("share: S1", sys_msg)
+            self.assertIn("private: P5", sys_msg)
+            call_order.append(("B" if is_axis_b else "A", idx))
+            first_call = len(call_order) == 1
             if is_axis_b:
-                self.assertIn("严重情绪危机", sys_msg)
-                self.assertNotIn("S1", sys_msg)
-                axis_b_order.append(idx)
+                self.assertNotIn("里程碑", user_msg)
                 ly, ln = axis_b_logits[idx]
-                first_in_axis = len(axis_b_order) == 1
             else:
-                self.assertIn("核心决定", sys_msg)
-                self.assertNotIn("private:", sys_msg)
-                axis_a_order.append(idx)
+                self.assertIn("公开层里程碑判断", user_msg)
+                self.assertNotIn("严重情绪危机", user_msg)
                 ly, ln = axis_a_logits[idx]
-                first_in_axis = len(axis_a_order) == 1
             return {
                 "choices": [
                     {
@@ -730,7 +729,7 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
                 ],
                 "usage": {
                     "prompt_tokens": 500,
-                    "prompt_cache_hit_tokens": 0 if first_in_axis else 450,
+                    "prompt_cache_hit_tokens": 0 if first_call else 450,
                 },
             }
 
@@ -747,12 +746,11 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
             for i in range(1, 8)
         ]
         recs = scorer.score_cluster("主题", cards, key_threshold=1.0)
-        self.assertEqual(axis_a_order[0], 1)
-        self.assertEqual(axis_b_order[0], 2)
-        self.assertEqual(set(axis_b_order), {2, 4, 5, 7})
-        self.assertEqual(scorer.calls, 11)
-        self.assertEqual(scorer.prompt_tokens, 5500)
-        self.assertEqual(scorer.cache_hit_tokens, 9 * 450)
+        self.assertEqual(len(seen_sys_prompts), 1)
+        self.assertEqual(call_order[0], ("A", 1))
+        self.assertEqual(scorer.calls, 14)
+        self.assertEqual(scorer.prompt_tokens, 7000)
+        self.assertEqual(scorer.cache_hit_tokens, 13 * 450)
 
         by_id = {r["card_id"]: r for r in recs}
         self.assertEqual(sum(r["is_key"] for r in recs), 6)
@@ -771,16 +769,14 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
         self.assertEqual(by_id["c7"]["is_key"], 1)
         self.assertEqual(by_id["c7"]["key_scope"], "private")
 
+        # c6 failed A, cleared B, but has empty private -> key_scope stays share
+        self.assertEqual(by_id["c6"]["is_key"], 1)
+        self.assertEqual(by_id["c6"]["key_scope"], "share")
+
         # c2 failed both -> non-key, salience from Axis A
         self.assertEqual(by_id["c2"]["is_key"], 0)
         self.assertEqual(by_id["c2"]["key_scope"], "share")
         self.assertAlmostEqual(by_id["c2"]["salience"], math.log(0.20 / 0.80), places=5)
-
-        # Cluster with all empty private skips Axis B completely
-        scorer.calls = 0
-        no_priv_cards = [dict(c, private="") for c in cards[:3]]
-        scorer.score_cluster("纯公开", no_priv_cards, key_threshold=1.0)
-        self.assertEqual(scorer.calls, 3)
 
     def test_changed_only_skips_unchanged_and_rescores_on_member_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
