@@ -15,6 +15,8 @@ from .cards import (
     _cluster_lineage,
     _cluster_summaries,
     _community_agg,
+    _effective_is_key,
+    _is_hidden_private_key,
     _load_card_details,
     _load_salience,
     _primary_clusters_for_cards,
@@ -83,8 +85,9 @@ def _fetch_scoped_cards_chrono(
 def _build_platter_timeline(
     cards_chrono: Sequence[CardHit],
     *,
+    view: View,
     hit_map: dict[str, CardHit],
-    salience_map: dict[str, tuple[float, bool, int | None]],
+    salience_map: dict[str, tuple[float, bool, int | None, str]],
     expanded_ids: set[str],
     select: str,
     strong_hit_ids: set[str] | None = None,
@@ -118,7 +121,8 @@ def _build_platter_timeline(
         cid = c.card_id
         sal_info = salience_map.get(cid)
         sal = sal_info[0] if sal_info is not None else None
-        is_key = sal_info[1] if sal_info is not None else False
+        is_key = _effective_is_key(view, c.room, sal_info)
+        hidden_priv_key = _is_hidden_private_key(view, c.room, sal_info)
         hit = hit_map.get(cid)
         is_hit = hit is not None
 
@@ -131,7 +135,7 @@ def _build_platter_timeline(
             or is_key
             or cid == latest_id
             or sal is None
-            or sal >= TIER2_SALIENCE
+            or (not hidden_priv_key and sal >= TIER2_SALIENCE)
         ):
             tier = "headline"
         else:
@@ -171,8 +175,9 @@ def _pack_line_dict(
     path: list[dict[str, Any]],
     cards_chrono: Sequence[CardHit],
     *,
+    view: View,
     hit_map: dict[str, CardHit],
-    salience_map: dict[str, tuple[float, bool, int | None]],
+    salience_map: dict[str, tuple[float, bool, int | None, str]],
     expanded_ids: set[str],
     select: str,
     cluster_total_cards: int | None = None,
@@ -187,11 +192,12 @@ def _pack_line_dict(
         "total_cards": cluster_total_cards if cluster_total_cards is not None else len(cards_chrono),
         "hit_count": sum(1 for c in cards_chrono if c.card_id in hit_map),
         "key_count": sum(
-            1 for c in cards_chrono if salience_map.get(c.card_id, (0.0, False, None))[1]
+            1 for c in cards_chrono if _effective_is_key(view, c.room, salience_map.get(c.card_id))
         ),
         "date_range": [dates[0], dates[-1]] if dates else ["", ""],
         "timeline": _build_platter_timeline(
             cards_chrono,
+            view=view,
             hit_map=hit_map,
             salience_map=salience_map,
             expanded_ids=expanded_ids,
@@ -302,7 +308,7 @@ def _sample_platter(
                 "headline": r["headline"],
                 "cluster_id": cl_id,
                 "cluster_summary": cl_sums.get(cl_id, "") if cl_id else "",
-                "is_key": sal[1] if sal is not None else False,
+                "is_key": _effective_is_key(view, r["room"], sal),
                 "salience": round(sal[0], 2) if sal is not None else None,
                 "why": "还没翻过" if r["n_access"] == 0 else f"翻过 {r['n_access']} 次",
             }
@@ -390,10 +396,11 @@ def _allocate_query_expands(
     line_cards: dict[str, list[CardHit]],
     hit_map: dict[str, CardHit],
     strong_ids: set[str],
-    salience_map: dict[str, tuple[float, bool, int | None]],
+    salience_map: dict[str, tuple[float, bool, int | None, str]],
     cl_score_map: dict[str, float],
     other_hits: list[CardHit],
     *,
+    view: View,
     expand: int,
 ) -> tuple[list[str], set[str]]:
     """Concentrate expand budget on winning branch(es) by relevance and card salience."""
@@ -404,8 +411,9 @@ def _allocate_query_expands(
         hit = hit_map.get(c.card_id)
         is_strong = c.card_id in strong_ids
         sal_info = salience_map.get(c.card_id)
-        sal = sal_info[0] if sal_info is not None else -999.0
-        is_key = sal_info[1] if sal_info is not None else False
+        is_key = _effective_is_key(view, c.room, sal_info)
+        hidden_priv = _is_hidden_private_key(view, c.room, sal_info)
+        sal = sal_info[0] if (sal_info is not None and not hidden_priv) else -999.0
         return (
             is_strong and is_key,
             is_strong,
@@ -444,7 +452,7 @@ def _allocate_query_expands(
             cl_sc = cl_score_map.get(cl, 0.0)
             for c in ranked_per_line[cl]:
                 if c.card_id not in expanded_set and (
-                    c.card_id in hit_map or salience_map.get(c.card_id, (0.0, False, None))[1]
+                    c.card_id in hit_map or _effective_is_key(view, c.room, salience_map.get(c.card_id))
                 ):
                     remaining_candidates.append((cl_sc, c))
         remaining_candidates.sort(
@@ -571,6 +579,7 @@ def _recall_query_platter(
         salience_map,
         cl_score_map,
         other_hits,
+        view=view,
         expand=expand,
     )
     details = _load_card_details(conn, view, expanded_order, include_raw=include_raw)
@@ -580,6 +589,7 @@ def _recall_query_platter(
             cl_sums.get(cl, ""),
             _cluster_lineage(conn, cl),
             line_cards[cl],
+            view=view,
             hit_map=hit_map,
             salience_map=salience_map,
             expanded_ids=expanded_set,
@@ -606,7 +616,7 @@ def _recall_query_platter(
                 "room": h.room,
                 "headline": h.headline,
                 "why": h.why,
-                "is_key": salience_map.get(h.card_id, (0.0, False, None))[1],
+                "is_key": _effective_is_key(view, h.room, salience_map.get(h.card_id)),
                 "salience": (
                     round(salience_map[h.card_id][0], 2)
                     if h.card_id in salience_map
@@ -627,8 +637,9 @@ def _recall_query_platter(
 def _allocate_browse_expands(
     selected_branches: Sequence[str | None],
     by_branch: dict[str | None, list[CardHit]],
-    salience_map: dict[str, tuple[float, bool, int | None]],
+    salience_map: dict[str, tuple[float, bool, int | None, str]],
     *,
+    view: View,
     expand: int,
 ) -> tuple[list[str], set[str]]:
     """Horizontal expand priority: 1 highest-salience key card per top branch, then fallback."""
@@ -639,7 +650,7 @@ def _allocate_browse_expands(
             break
         key_cands = [
             c for c in by_branch[cl]
-            if salience_map.get(c.card_id, (0.0, False, None))[1]
+            if _effective_is_key(view, c.room, salience_map.get(c.card_id))
         ]
         if key_cands:
             best = max(
@@ -657,7 +668,12 @@ def _allocate_browse_expands(
             best = max(
                 by_branch[cl],
                 key=lambda c: (
-                    salience_map.get(c.card_id, (-999.0, False, None))[0],
+                    (
+                        salience_map[c.card_id][0]
+                        if c.card_id in salience_map
+                        and not _is_hidden_private_key(view, c.room, salience_map[c.card_id])
+                        else -999.0
+                    ),
                     c.timestamp or "",
                 ),
             )
@@ -730,9 +746,16 @@ def _recall_browse_platter(
 
     def _branch_rank(cl: str | None) -> tuple[Any, ...]:
         items = by_branch[cl]
-        key_cnt = sum(1 for c in items if salience_map.get(c.card_id, (0.0, False, None))[1])
+        key_cnt = sum(
+            1 for c in items if _effective_is_key(view, c.room, salience_map.get(c.card_id))
+        )
         max_sal = max(
-            (salience_map[c.card_id][0] for c in items if c.card_id in salience_map),
+            (
+                salience_map[c.card_id][0]
+                for c in items
+                if c.card_id in salience_map
+                and not _is_hidden_private_key(view, c.room, salience_map[c.card_id])
+            ),
             default=-999.0,
         )
         max_ts = max((c.timestamp or "" for c in items), default="")
@@ -743,7 +766,7 @@ def _recall_browse_platter(
     rem_branches = ranked_branches[line_budget:]
 
     expanded_order, expanded_set = _allocate_browse_expands(
-        selected_branches, by_branch, salience_map, expand=expand
+        selected_branches, by_branch, salience_map, view=view, expand=expand
     )
     non_null_cids = [cl for cl in selected_branches if cl is not None]
     cl_sums = _cluster_summaries(conn, non_null_cids)
@@ -759,6 +782,7 @@ def _recall_browse_platter(
                 summary,
                 path,
                 by_branch[cl],
+                view=view,
                 hit_map={},
                 salience_map=salience_map,
                 expanded_ids=expanded_set,
@@ -935,8 +959,13 @@ def cluster_view(
     ranked = sorted(
         cards_chrono,
         key=lambda c: (
-            salience_map.get(c.card_id, (0.0, False, None))[1],
-            salience_map.get(c.card_id, (-999.0, False, None))[0],
+            _effective_is_key(view, c.room, salience_map.get(c.card_id)),
+            (
+                salience_map[c.card_id][0]
+                if c.card_id in salience_map
+                and not _is_hidden_private_key(view, c.room, salience_map[c.card_id])
+                else -999.0
+            ),
             c.timestamp or "",
         ),
         reverse=True,
@@ -958,6 +987,7 @@ def cluster_view(
         "date_range": [dates[0], dates[-1]] if dates else ["", ""],
         "timeline": _build_platter_timeline(
             cards_chrono,
+            view=view,
             hit_map={},
             salience_map=salience_map,
             expanded_ids=expanded_set,

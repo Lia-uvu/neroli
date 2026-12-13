@@ -172,6 +172,7 @@ class MultiscaleHippocampusRenderTest(unittest.TestCase):
         tags=(),
         salience=None,
         is_key=0,
+        key_scope="share",
     ):
         db.insert_card(
             conn,
@@ -193,8 +194,8 @@ class MultiscaleHippocampusRenderTest(unittest.TestCase):
         )
         if salience is not None:
             conn.execute(
-                "INSERT INTO card_salience (card_id, salience, is_key) VALUES (?, ?, ?)",
-                (card_id, salience, is_key),
+                "INSERT INTO card_salience (card_id, salience, is_key, key_scope) VALUES (?, ?, ?, ?)",
+                (card_id, salience, is_key, key_scope),
             )
 
     def _link_entities(self, conn):
@@ -401,6 +402,50 @@ class MultiscaleHippocampusRenderTest(unittest.TestCase):
                 conn, night="2026-11-27", viewer=View.ALL, now=now
             )
             self.assertNotIn("own=", report_all)
+        finally:
+            conn.close()
+            path.unlink(missing_ok=True)
+
+    def test_private_key_scope_only_highlights_for_owner_and_all(self):
+        conn, path = _tmp_conn()
+        now = dt.datetime(2026, 11, 27, 0, 0, tzinfo=dt.UTC)
+        try:
+            self._seed_cluster(conn, "r_priv", None, 1, "情绪")
+            self._seed_cluster(conn, "l_priv", "r_priv", 2, "危机(5)")
+            for i in range(5):
+                is_priv_key = (i == 1)
+                self._seed_card(
+                    conn,
+                    f"pk#{i}",
+                    "l_priv",
+                    ts=f"2026-11-2{i+1}T10:00:00+00:00",
+                    room="den",
+                    headline=f"状态记录 {i}",
+                    share=f"常规记录 {i}",
+                    private="深夜崩溃信号" if is_priv_key else "",
+                    tags=["情绪"],
+                    salience=(3.0 if is_priv_key else -2.0),
+                    is_key=(1 if is_priv_key else 0),
+                    key_scope=("private" if is_priv_key else "share"),
+                )
+            self._link_entities(conn)
+            conn.commit()
+
+            report_den = treesnap.render_report(
+                conn, night="2026-11-27", viewer=parse_view("den"), now=now
+            )
+            self.assertIn("★ 11-22 [den] 状态记录 1 (pk#1)", report_den)
+
+            report_all = treesnap.render_report(
+                conn, night="2026-11-27", viewer=View.ALL, now=now
+            )
+            self.assertIn("★ 11-22 [den] 状态记录 1 (pk#1)", report_all)
+
+            report_other = treesnap.render_report(
+                conn, night="2026-11-27", viewer=parse_view("greenhouse"), now=now
+            )
+            self.assertNotIn("★ 11-22 [den] 状态记录 1 (pk#1)", report_other)
+            self.assertNotIn("pk#1", report_other)
         finally:
             conn.close()
             path.unlink(missing_ok=True)

@@ -731,6 +731,94 @@ class PackedVectorHybridAndPlatterGuardTest(unittest.TestCase):
         self.assertIn("── 原文", out_with_raw.getvalue())
         self.assertIn("美式加冰原文", out_with_raw.getvalue())
 
+    def test_private_key_scope_respects_viewer_in_metadata_platter_and_cluster_view(self):
+        conn, path = _tmp_conn()
+        try:
+            conn.execute(
+                "INSERT INTO clusters (cluster_id, summary, level) VALUES ('cl_priv', '情绪记录', 1)"
+            )
+            for i in range(1, 6):
+                cid = f"p#{i}"
+                is_priv_key = (i == 2)
+                is_share_key = (i == 4)
+                db.insert_card(
+                    conn,
+                    _card(
+                        cid,
+                        headline=f"记录 {i}",
+                        share=f"公开摘要 {i}",
+                        private="私密情绪危机细节" if is_priv_key else "",
+                        room="roomA",
+                        ts=f"2026-12-0{i}T10:00:00+00:00",
+                        session="s_priv",
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO cluster_members (card_id, cluster_id, role) VALUES (?, 'cl_priv', 'primary')",
+                    (cid,),
+                )
+                if is_priv_key:
+                    conn.execute(
+                        "INSERT INTO card_salience (card_id, salience, is_key, key_scope, pick_round, cluster_size) VALUES (?, 3.2, 1, 'private', 1, 5)",
+                        (cid,),
+                    )
+                elif is_share_key:
+                    conn.execute(
+                        "INSERT INTO card_salience (card_id, salience, is_key, key_scope, pick_round, cluster_size) VALUES (?, 2.0, 1, 'share', 2, 5)",
+                        (cid,),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO card_salience (card_id, salience, is_key, key_scope, pick_round, cluster_size) VALUES (?, -2.5, 0, 'share', NULL, 5)",
+                        (cid,),
+                    )
+            conn.commit()
+
+            view_owner = parse_view("roomA")
+            view_other = parse_view("roomB")
+
+            # card_metadata: owner and * see is_key=True; roomB sees is_key=False
+            meta_owner = retrieval.card_metadata(conn, view_owner, "p#2")["salience"]
+            meta_all = retrieval.card_metadata(conn, View.ALL, "p#2")["salience"]
+            meta_other = retrieval.card_metadata(conn, view_other, "p#2")["salience"]
+            self.assertTrue(meta_owner["is_key"])
+            self.assertEqual(meta_owner["pick_round"], 1)
+            self.assertTrue(meta_all["is_key"])
+            self.assertFalse(meta_other["is_key"])
+            self.assertIsNone(meta_other["pick_round"])
+
+            # recall_platter (browse): owner sees key_count=2 and p#2 un-folded + is_key=True;
+            # roomB sees key_count=1 and p#2 folded with p#1..p#3
+            pl_owner = retrieval.recall_platter(
+                conn, view_owner, cluster_id="cl_priv", select="platter", expand=1
+            )
+            line_owner = pl_owner["lines"][0]
+            self.assertEqual(line_owner["key_count"], 2)
+            p2_owner = next(
+                it for it in line_owner["timeline"] if it.get("card_id") == "p#2"
+            )
+            self.assertTrue(p2_owner["is_key"])
+            self.assertEqual([c.card_id for c in pl_owner["expanded_cards"]], ["p#2"])
+
+            pl_other = retrieval.recall_platter(
+                conn, view_other, cluster_id="cl_priv", select="platter", expand=1
+            )
+            line_other = pl_other["lines"][0]
+            self.assertEqual(line_other["key_count"], 1)
+            self.assertFalse(
+                any(it.get("card_id") == "p#2" for it in line_other["timeline"])
+            )
+            self.assertEqual([c.card_id for c in pl_other["expanded_cards"]], ["p#4"])
+
+            # cluster_view: roomB expands p#4 (share key) instead of p#2 (private key)
+            cv_other = retrieval.cluster_view(
+                conn, view_other, cluster_id="cl_priv", select="platter", expand=1
+            )
+            self.assertEqual([c.card_id for c in cv_other["expanded_cards"]], ["p#4"])
+        finally:
+            conn.close()
+            path.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

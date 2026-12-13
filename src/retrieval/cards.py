@@ -690,17 +690,17 @@ def history_search(
 
 def _load_salience(
     conn: sqlite3.Connection, card_ids: Sequence[str]
-) -> dict[str, tuple[float, bool, int | None]]:
-    """Batch-load (salience, is_key, pick_round) per card_id."""
+) -> dict[str, tuple[float, bool, int | None, str]]:
+    """Batch-load (salience, is_key, pick_round, key_scope) per card_id."""
     unique_ids = list(dict.fromkeys(cid for cid in card_ids if cid))
     if not unique_ids:
         return {}
-    out: dict[str, tuple[float, bool, int | None]] = {}
+    out: dict[str, tuple[float, bool, int | None, str]] = {}
     for offset in range(0, len(unique_ids), _SQLITE_IN_CHUNK):
         batch = unique_ids[offset : offset + _SQLITE_IN_CHUNK]
         ph = ",".join("?" for _ in batch)
         rows = conn.execute(
-            f"SELECT card_id, salience, is_key, pick_round FROM card_salience WHERE card_id IN ({ph})",
+            f"SELECT card_id, salience, is_key, pick_round, key_scope FROM card_salience WHERE card_id IN ({ph})",
             batch,
         ).fetchall()
         for r in rows:
@@ -708,8 +708,34 @@ def _load_salience(
                 float(r["salience"]),
                 bool(r["is_key"]),
                 r["pick_round"],
+                r["key_scope"] or "share",
             )
     return out
+
+
+def _effective_is_key(
+    view: View,
+    room: str | None,
+    sal_info: tuple[float, bool, int | None, str] | None,
+) -> bool:
+    if sal_info is None or not sal_info[1]:
+        return False
+    if sal_info[3] == "private":
+        return view.includes(room)
+    return True
+
+
+def _is_hidden_private_key(
+    view: View,
+    room: str | None,
+    sal_info: tuple[float, bool, int | None, str] | None,
+) -> bool:
+    return bool(
+        sal_info is not None
+        and sal_info[1]
+        and sal_info[3] == "private"
+        and not view.includes(room)
+    )
 
 
 def _cluster_lineage(conn: sqlite3.Connection, cluster_id: str) -> list[dict[str, Any]]:
@@ -802,10 +828,11 @@ def card_metadata(
     sal_map = _load_salience(conn, [card_id])
     sal_info = None
     if card_id in sal_map:
-        sal, is_key, pick_round = sal_map[card_id]
+        sal, _raw_is_key, pick_round, _key_scope = sal_map[card_id]
+        eff_key = _effective_is_key(view, row["room"], sal_map[card_id])
         sal_info = {
             "salience": round(sal, 2),
-            "is_key": is_key,
-            "pick_round": pick_round,
+            "is_key": eff_key,
+            "pick_round": pick_round if eff_key else None,
         }
     return {"cluster": cl_info, "salience": sal_info}

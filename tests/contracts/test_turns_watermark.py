@@ -355,6 +355,53 @@ class TurnsWatermarkTest(unittest.TestCase):
         self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
         conn.close()
 
+    def test_migration_019_salience_key_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "v18.db"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                PRAGMA user_version = 18;
+                CREATE TABLE cards (
+                  card_id TEXT PRIMARY KEY,
+                  session_id TEXT NOT NULL,
+                  headline TEXT NOT NULL DEFAULT '',
+                  share TEXT NOT NULL DEFAULT '',
+                  private TEXT NOT NULL DEFAULT '',
+                  room TEXT NOT NULL
+                );
+                CREATE TABLE card_salience (
+                  card_id      TEXT PRIMARY KEY REFERENCES cards(card_id) ON DELETE CASCADE,
+                  salience     REAL NOT NULL,
+                  is_key       INTEGER NOT NULL DEFAULT 0 CHECK(is_key IN (0, 1)),
+                  pick_round   INTEGER,
+                  cluster_size INTEGER NOT NULL DEFAULT 1,
+                  model        TEXT NOT NULL DEFAULT '',
+                  updated_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                INSERT INTO cards (card_id, session_id, room) VALUES ('c#1', 's1', 'den'), ('c#2', 's1', 'den');
+                INSERT INTO card_salience (card_id, salience, is_key, pick_round, cluster_size, model)
+                VALUES ('c#1', 2.5, 1, 1, 4, 'old');
+                """
+            )
+            migration = (
+                ROOT / "migrations" / "019-salience-key-scope.sql"
+            ).read_text(encoding="utf-8")
+            conn.executescript(migration)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 19)
+            row = conn.execute(
+                "SELECT key_scope FROM card_salience WHERE card_id = 'c#1'"
+            ).fetchone()
+            self.assertEqual(row[0], "share")
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO card_salience (card_id, salience, is_key, key_scope) VALUES ('c#2', 1.0, 1, 'bad')"
+                )
+            conn.close()
+
+            checked = db.connect(db_path)
+            checked.close()
+
 
 if __name__ == "__main__":
     unittest.main()

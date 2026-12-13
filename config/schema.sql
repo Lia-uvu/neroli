@@ -1,3 +1,4 @@
+-- schema v19（2026-12-13，card_salience 新增 key_scope，区分公开层与 private 层关键卡）
 -- schema v18（2026-11-27，Phase 2 Step 1：清理 source_sessions，新增 source_cursors / nodes 水位 / conversation_nodes_fts / card_nodes_node_idx）
 -- schema v17（2026-11-27，移除 constants 篮子，midlayer 收敛为纯 digest）
 -- schema v16（2026-11-26，卡片信息密度/转折显著度 card_salience）
@@ -29,7 +30,7 @@
 -- 暂未含（待设计）：profile 画像注入层；embedding 向量索引。
 
 PRAGMA journal_mode = WAL;
-PRAGMA user_version = 18;
+PRAGMA user_version = 19;
 
 CREATE TABLE IF NOT EXISTS pipeline_runs (
   id TEXT PRIMARY KEY,
@@ -408,13 +409,14 @@ CREATE TABLE IF NOT EXISTS card_access (
 CREATE INDEX IF NOT EXISTS card_access_ts_idx   ON card_access(ts);
 CREATE INDEX IF NOT EXISTS card_access_card_idx ON card_access(card_id, ts);
 
--- 卡片显著度/信息密度（v16）：离线 Jev NONE-哨兵竞争剥离得到的连续 log-odds 标尺。
--- salience = log(P(card)/P(NONE))，is_key=1 表示该卡在事件线里赢过 NONE；
+-- 卡片显著度/信息密度（v16；v19 新增 key_scope）：离线显著度打分得到的连续 log-odds 标尺。
+-- salience = log((P(S)+P(P))/P(N))，is_key=1 表示该卡过关键线；key_scope='share'|'private' 标记关键信息所在层。
 -- 供 neroli_recall 拼盘自动分层（正文 / headline / 折叠）与未来树压缩做骨架参考。
 CREATE TABLE IF NOT EXISTS card_salience (
   card_id      TEXT PRIMARY KEY REFERENCES cards(card_id) ON DELETE CASCADE,
   salience     REAL NOT NULL,
   is_key       INTEGER NOT NULL DEFAULT 0 CHECK(is_key IN (0, 1)),
+  key_scope    TEXT NOT NULL DEFAULT 'share' CHECK(key_scope IN ('share', 'private')),
   pick_round   INTEGER,
   cluster_size INTEGER NOT NULL DEFAULT 1,
   model        TEXT NOT NULL DEFAULT '',

@@ -78,7 +78,7 @@ def load_cluster_cards(conn: sqlite3.Connection, cluster_id: str) -> list[dict[s
     """Load primary member cards of one leaf cluster in chronological order."""
     rows = conn.execute(
         """
-        SELECT c.card_id, c.timestamp, c.room, c.headline, c.share
+        SELECT c.card_id, c.timestamp, c.room, c.headline, c.share, c.private
         FROM cluster_members cm
         JOIN cards c ON c.card_id = cm.card_id
         WHERE cm.cluster_id = ? AND cm.role = 'primary'
@@ -93,6 +93,7 @@ def load_cluster_cards(conn: sqlite3.Connection, cluster_id: str) -> list[dict[s
             "room": r["room"] or "",
             "headline": r["headline"] or "",
             "share": r["share"] or "",
+            "private": r["private"] or "",
         }
         for r in rows
     ]
@@ -143,6 +144,7 @@ def peel_cluster_salience(
             "card_id": cards[best_idx - 1]["card_id"],
             "salience": _log_odds(best_p, p_none),
             "is_key": 1,
+            "key_scope": "share",
             "pick_round": round_no,
             "cluster_size": n,
         }
@@ -156,6 +158,7 @@ def peel_cluster_salience(
             "card_id": cards[idx - 1]["card_id"],
             "salience": _log_odds(p_card, p_none_stop),
             "is_key": 0,
+            "key_scope": "share",
             "pick_round": None,
             "cluster_size": n,
         }
@@ -174,11 +177,12 @@ def upsert_salience(
     conn.executemany(
         """
         INSERT INTO card_salience
-          (card_id, salience, is_key, pick_round, cluster_size, model, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+          (card_id, salience, is_key, key_scope, pick_round, cluster_size, model, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         ON CONFLICT(card_id) DO UPDATE SET
           salience = excluded.salience,
           is_key = excluded.is_key,
+          key_scope = excluded.key_scope,
           pick_round = excluded.pick_round,
           cluster_size = excluded.cluster_size,
           model = excluded.model,
@@ -189,6 +193,7 @@ def upsert_salience(
                 r["card_id"],
                 float(r["salience"]),
                 int(r["is_key"]),
+                r.get("key_scope") or "share",
                 r["pick_round"],
                 int(r["cluster_size"]),
                 model_name,
@@ -325,17 +330,29 @@ def build_choice_suffix(
     return suffix, keys
 
 
+def _normalize_excerpt(text: str | None, limit: int) -> str:
+    norm = " ".join((text or "").split())
+    if len(norm) > limit:
+        return norm[:limit] + "…"
+    return norm
+
+
 def format_cluster_state(cluster_summary: str, cards: Sequence[dict[str, Any]]) -> str:
-    """Format a cluster's chronological card timeline (headline + truncated share, never private)."""
+    """Format a cluster's chronological card timeline with separated share and private excerpts."""
     lines = [
         f"下面是一条按时间正序排列的事件线（共 {len(cards)} 张记忆卡，主题词：{cluster_summary}）："
     ]
     for idx, c in enumerate(cards, 1):
-        s = " ".join((c.get("share") or "").split())
-        if len(s) > 140:
-            s = s[:140] + "…"
+        s = _normalize_excerpt(c.get("share"), 140)
+        p = _normalize_excerpt(c.get("private"), 200)
+        parts: list[str] = []
+        if s:
+            parts.append(f"share: {s}")
+        if p:
+            parts.append(f"private: {p}")
         ts = (c.get("timestamp") or "")[:10]
-        lines.append(f"[{idx}] {ts} ({c.get('room', '')}) {c.get('headline', '')}｜{s}")
+        header = f"[{idx}] {ts} ({c.get('room', '')}) {c.get('headline', '')}"
+        lines.append(f"{header}｜{' ｜ '.join(parts)}" if parts else header)
     return "\n".join(lines)
 
 
@@ -359,18 +376,20 @@ def cluster_fingerprint(
     *,
     model_name: str,
     key_threshold: float,
-    max_keys: int,
+    max_keys: int | None = None,
 ) -> str:
     """Compute a stable SHA-1 fingerprint over cluster members and scoring parameters."""
     payload = {
+        "scoring": "spn-v1",
         "model": model_name,
         "key_threshold": round(float(key_threshold), 6),
-        "max_keys": int(max_keys),
+        "max_keys": int(max_keys) if max_keys is not None else None,
         "cards": [
             [
                 c.get("card_id", ""),
                 c.get("headline", ""),
                 " ".join((c.get("share") or "").split())[:140],
+                " ".join((c.get("private") or "").split())[:200],
             ]
             for c in cards
         ],
@@ -380,14 +399,21 @@ def cluster_fingerprint(
 
 
 class ApiNoulScorer:
-    """API-backed per-card Yes/No log-odds scorer with cluster prefix caching."""
+    """API-backed per-card 3-way (S/P/N) log-odds scorer with cluster prefix caching."""
 
     _RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
     _SYSTEM_HEADER = (
-        "你是一个严格、克制的记忆时间线分析器。你需要判断某张记忆卡是否属于整条事件线中真正的关键转折点或里程碑"
-        "（例如：核心决定、架构/方向拐点、关系或状态的实质性变化、首次跑通或重要收尾），而不是常规过程、日常重复或细枝末节。"
-        "如果整条线都偏日常流水账，没有任何里程碑，请全部判断为 No。请只输出 Yes 或 No，不要输出其他任何内容。\n\n"
+        "你是一个严格、克制的记忆时间线分析器。你需要判断某张记忆卡是否属于整条事件线中真正的关键卡。\n"
+        "关键卡包括以下三类：\n"
+        "1. 核心决定、方向/架构拐点、首次跑通或重要收尾；\n"
+        "2. 关系或协作边界的实质性变化、明确约定/雷点/承诺；\n"
+        "3. 严重情绪危机、自伤/轻生信号、重大安全或现实冲击（注意：同类事件多次出现仍算关键，不按日常重复压低）。\n\n"
+        "请只输出单个字母：\n"
+        "- S：关键卡，且关键信息已体现在公开层（headline/share）；\n"
+        "- P：关键卡，且关键信息主要在 private 层（仅看 headline/share 看不出关键性，或 share 为空）；\n"
+        "- N：非关键卡（常规过程、细节补充或普通日常）。\n"
+        "如果整条线偏日常流水账、没有关键卡，请全部输出 N。只输出单个字母 S、P 或 N，不要输出其他任何内容。\n\n"
     )
 
     def __init__(
@@ -441,7 +467,7 @@ class ApiNoulScorer:
     def _user_prompt(idx: int, card: dict[str, Any]) -> str:
         ts = (card.get("timestamp") or "")[:10]
         hl = card.get("headline") or ""
-        return f"请判断卡片 [{idx}]（{ts}：{hl}）是否属于整条事件线中的关键转折点/里程碑？只回答 Yes 或 No。"
+        return f"请判断卡片 [{idx}]（{ts}：{hl}）属于哪一类？只回答 S、P 或 N。"
 
     def _post_json(self, payload: dict[str, Any]) -> dict[str, Any]:
         body = json.dumps(payload).encode("utf-8")
@@ -478,45 +504,58 @@ class ApiNoulScorer:
         raise AssertionError("unreachable")
 
     @staticmethod
-    def extract_log_odds(resp: dict[str, Any]) -> tuple[float, int, int]:
-        """Extract continuous log(P(Yes)/P(No)) and token usage from chat completion logprobs."""
+    def extract_log_odds(resp: dict[str, Any]) -> tuple[float, str, int, int]:
+        """Extract log((P(S)+P(P))/P(N)), key_scope, and token usage from logprobs."""
         choice = resp["choices"][0]
         lp_block = (choice.get("logprobs") or {}).get("content") or []
         if not lp_block:
             raise RuntimeError("salience API returned empty logprobs.content")
         top_lp = lp_block[0].get("top_logprobs") or []
-        yes_lps = [
-            float(t["logprob"])
-            for t in top_lp
-            if (t.get("token") or "").strip().lower() == "yes" and float(t["logprob"]) > -9000.0
-        ]
-        no_lps = [
-            float(t["logprob"])
-            for t in top_lp
-            if (t.get("token") or "").strip().lower() == "no" and float(t["logprob"]) > -9000.0
-        ]
-        valid_lps = [float(t["logprob"]) for t in top_lp if float(t["logprob"]) > -9000.0]
-        floor_lp = (min(valid_lps) - 1.0) if valid_lps else -20.0
+        s_lps: list[float] = []
+        p_lps: list[float] = []
+        n_lps: list[float] = []
+        valid_lps: list[float] = []
+        for t in top_lp:
+            lp = float(t["logprob"])
+            if lp <= -9000.0:
+                continue
+            valid_lps.append(lp)
+            tok = (t.get("token") or "").strip().upper()
+            if tok == "S":
+                s_lps.append(lp)
+            elif tok == "P":
+                p_lps.append(lp)
+            elif tok == "N":
+                n_lps.append(lp)
 
-        if yes_lps and no_lps:
-            lo = _logsumexp(yes_lps) - _logsumexp(no_lps)
-        elif yes_lps:
-            lo = _logsumexp(yes_lps) - floor_lp
-        elif no_lps:
-            lo = floor_lp - _logsumexp(no_lps)
-        else:
+        floor_lp = (min(valid_lps) - 1.0) if valid_lps else -20.0
+        key_lps = s_lps + p_lps
+
+        if not key_lps and not n_lps:
             lo = 0.0
+            scope = "share"
+        else:
+            lp_key = _logsumexp(key_lps) if key_lps else floor_lp
+            lp_n = _logsumexp(n_lps) if n_lps else floor_lp
+            lo = lp_key - lp_n
+            if p_lps and s_lps:
+                scope = "private" if _logsumexp(p_lps) > _logsumexp(s_lps) else "share"
+            elif p_lps:
+                scope = "private"
+            else:
+                scope = "share"
 
         usage = resp.get("usage") or {}
         return (
             lo,
+            scope,
             int(usage.get("prompt_tokens") or 0),
             int(usage.get("prompt_cache_hit_tokens") or 0),
         )
 
     def _score_one_card(
         self, sys_prompt: str, idx: int, card: dict[str, Any]
-    ) -> float:
+    ) -> tuple[float, str]:
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": [
@@ -531,12 +570,14 @@ class ApiNoulScorer:
         if self.thinking_disabled:
             payload["thinking"] = {"type": "disabled"}
         resp = self._post_json(payload)
-        lo, p_toks, h_toks = self.extract_log_odds(resp)
+        lo, scope, p_toks, h_toks = self.extract_log_odds(resp)
+        if not (card.get("private") or "").strip():
+            scope = "share"
         with self._lock:
             self.calls += 1
             self.prompt_tokens += p_toks
             self.cache_hit_tokens += h_toks
-        return lo
+        return lo, scope
 
     def score_cluster(
         self,
@@ -544,20 +585,20 @@ class ApiNoulScorer:
         cards: Sequence[dict[str, Any]],
         *,
         key_threshold: float = 1.0,
-        max_keys: int = 5,
+        max_keys: int | None = None,
     ) -> list[dict[str, Any]]:
         """Score every card in one cluster independently, reusing prefix cache."""
         n = len(cards)
         if n == 0:
             return []
         sys_prompt = self._system_prompt(cluster_summary, cards)
-        scores = [0.0] * n
+        results: list[tuple[float, str]] = [(0.0, "share")] * n
         # Warm up prefix cache on the first card before fanning out remaining cards.
-        scores[0] = self._score_one_card(sys_prompt, 1, cards[0])
+        results[0] = self._score_one_card(sys_prompt, 1, cards[0])
         if n > 1:
             if self.max_workers == 1:
                 for i in range(1, n):
-                    scores[i] = self._score_one_card(sys_prompt, i + 1, cards[i])
+                    results[i] = self._score_one_card(sys_prompt, i + 1, cards[i])
             else:
                 with concurrent.futures.ThreadPoolExecutor(
                     max_workers=min(self.max_workers, n - 1)
@@ -567,12 +608,16 @@ class ApiNoulScorer:
                         for i in range(1, n)
                     }
                     for fut in concurrent.futures.as_completed(futs):
-                        scores[futs[fut]] = fut.result()
+                        results[futs[fut]] = fut.result()
 
+        scores = [r[0] for r in results]
+        scopes = [r[1] for r in results]
         key_candidates = sorted(
             (i for i, sc in enumerate(scores) if sc >= key_threshold),
             key=lambda i: (-scores[i], cards[i].get("timestamp") or "", cards[i]["card_id"]),
-        )[: max(0, int(max_keys))]
+        )
+        if max_keys is not None:
+            key_candidates = key_candidates[: max(0, int(max_keys))]
         pick_rank = {idx: rank for rank, idx in enumerate(key_candidates, 1)}
 
         return [
@@ -580,6 +625,7 @@ class ApiNoulScorer:
                 "card_id": cards[i]["card_id"],
                 "salience": float(scores[i]),
                 "is_key": 1 if i in pick_rank else 0,
+                "key_scope": scopes[i],
                 "pick_round": pick_rank.get(i),
                 "cluster_size": n,
             }
@@ -663,6 +709,7 @@ class MlxSentinelScorer:
                     c.get("room", ""),
                     c.get("headline", ""),
                     c.get("share", ""),
+                    c.get("private", ""),
                 )
                 for c in cards
             ),
@@ -898,6 +945,9 @@ def score_clusters(
     ]
     all_valid_card_ids = [c["card_id"] for _cid, _s, cards in valid_plans for c in cards]
 
+    use_cluster_api = hasattr(scorer, "score_cluster")
+    fp_max_keys = None if use_cluster_api else max_rounds
+
     saved_fps = _load_fingerprints(fingerprint_path) if fingerprint_path is not None else {}
     existing_models = _scored_card_models(conn, all_valid_card_ids) if changed_only else {}
 
@@ -906,7 +956,7 @@ def score_clusters(
     current_fps: dict[str, str] = {}
     for cid, summary, cards in valid_plans:
         fp = cluster_fingerprint(
-            cards, model_name=model_name, key_threshold=key_threshold, max_keys=max_rounds
+            cards, model_name=model_name, key_threshold=key_threshold, max_keys=fp_max_keys
         )
         current_fps[fp] = cid
         if changed_only and not force:
@@ -919,13 +969,11 @@ def score_clusters(
     if effective_limit is not None:
         work_items = work_items[:effective_limit]
 
-    use_cluster_api = hasattr(scorer, "score_cluster")
-
     def _run_one(item: tuple[str, str, list[dict[str, Any]], str]) -> tuple[str, str, list[dict[str, Any]]]:
         cid, summary, cards, fp = item
         if use_cluster_api:
             recs = scorer.score_cluster(
-                summary, cards, key_threshold=key_threshold, max_keys=max_rounds
+                summary, cards, key_threshold=key_threshold
             )
         else:
             recs = peel_cluster_salience(summary, cards, scorer, max_rounds=max_rounds)

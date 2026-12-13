@@ -587,17 +587,52 @@ class MlxScorerLogicTest(unittest.TestCase):
 
 
 class ApiNoulAndFingerprintTests(unittest.TestCase):
-    def test_extract_log_odds_handles_case_variants_and_missing_side(self) -> None:
-        resp_both = {
+    def test_format_and_fingerprint_include_separated_share_and_private(self) -> None:
+        cards = [
+            {
+                "card_id": "c1",
+                "timestamp": "2026-12-01T10:00:00Z",
+                "room": "den",
+                "headline": "情绪崩溃",
+                "share": "",
+                "private": "深夜哭诉有轻生念头",
+            },
+            {
+                "card_id": "c2",
+                "timestamp": "2026-12-02T10:00:00Z",
+                "room": "den",
+                "headline": "定下约定",
+                "share": "约好每晚报平安",
+                "private": "补充细节",
+            },
+        ]
+        rendered = salience.format_cluster_state("情绪与约定", cards)
+        self.assertIn("[1] 2026-12-01 (den) 情绪崩溃｜private: 深夜哭诉有轻生念头", rendered)
+        self.assertIn(
+            "[2] 2026-12-02 (den) 定下约定｜share: 约好每晚报平安 ｜ private: 补充细节",
+            rendered,
+        )
+        fp1 = salience.cluster_fingerprint(
+            cards, model_name="api:deepseek-flash", key_threshold=1.0
+        )
+        cards_edited = [dict(cards[0], private="改了私有内容"), cards[1]]
+        fp2 = salience.cluster_fingerprint(
+            cards_edited, model_name="api:deepseek-flash", key_threshold=1.0
+        )
+        self.assertNotEqual(fp1, fp2)
+
+    def test_extract_log_odds_3way_handles_variants_and_missing_side(self) -> None:
+        resp_share = {
             "choices": [
                 {
                     "logprobs": {
                         "content": [
                             {
                                 "top_logprobs": [
-                                    {"token": "Yes", "logprob": -0.1},
-                                    {"token": " yes", "logprob": -3.0},
-                                    {"token": "No", "logprob": -2.5},
+                                    {"token": "S", "logprob": -0.2},
+                                    {"token": " s", "logprob": -3.0},
+                                    {"token": "P", "logprob": -1.5},
+                                    {"token": "N", "logprob": -2.8},
                                     {"token": "other", "logprob": -9999.0},
                                 ]
                             }
@@ -607,21 +642,22 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
             ],
             "usage": {"prompt_tokens": 1200, "prompt_cache_hit_tokens": 1000},
         }
-        lo, p_toks, h_toks = salience.ApiNoulScorer.extract_log_odds(resp_both)
-        expected_yes = math.log(math.exp(-0.1) + math.exp(-3.0))
-        self.assertAlmostEqual(lo, expected_yes - (-2.5), places=6)
+        lo, scope, p_toks, h_toks = salience.ApiNoulScorer.extract_log_odds(resp_share)
+        expected_key = math.log(math.exp(-0.2) + math.exp(-3.0) + math.exp(-1.5))
+        self.assertAlmostEqual(lo, expected_key - (-2.8), places=6)
+        self.assertEqual(scope, "share")
         self.assertEqual((p_toks, h_toks), (1200, 1000))
 
-        resp_no_only = {
+        resp_private = {
             "choices": [
                 {
                     "logprobs": {
                         "content": [
                             {
                                 "top_logprobs": [
-                                    {"token": "No", "logprob": -0.01},
-                                    {"token": "是", "logprob": -11.0},
-                                    {"token": "Yes", "logprob": -9999.0},
+                                    {"token": "P", "logprob": -0.1},
+                                    {"token": "S", "logprob": -2.5},
+                                    {"token": "N", "logprob": -4.0},
                                 ]
                             }
                         ]
@@ -629,28 +665,54 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
                 }
             ]
         }
-        lo_no, _, _ = salience.ApiNoulScorer.extract_log_odds(resp_no_only)
-        # floor_lp = min(-0.01, -11.0) - 1.0 = -12.0; lo = -12.0 - (-0.01)
-        self.assertAlmostEqual(lo_no, -11.99, places=6)
+        lo_priv, scope_priv, _, _ = salience.ApiNoulScorer.extract_log_odds(resp_private)
+        expected_priv_key = math.log(math.exp(-0.1) + math.exp(-2.5))
+        self.assertAlmostEqual(lo_priv, expected_priv_key - (-4.0), places=6)
+        self.assertEqual(scope_priv, "private")
 
-    def test_score_cluster_warms_prefix_and_caps_top_keys(self) -> None:
+        resp_n_only = {
+            "choices": [
+                {
+                    "logprobs": {
+                        "content": [
+                            {
+                                "top_logprobs": [
+                                    {"token": "n", "logprob": -0.01},
+                                    {"token": "X", "logprob": -11.0},
+                                    {"token": "P", "logprob": -9999.0},
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        lo_n, scope_n, _, _ = salience.ApiNoulScorer.extract_log_odds(resp_n_only)
+        # floor_lp = min(-0.01, -11.0) - 1.0 = -12.0; lo = -12.0 - (-0.01)
+        self.assertAlmostEqual(lo_n, -11.99, places=6)
+        self.assertEqual(scope_n, "share")
+
+    def test_score_cluster_warms_prefix_keeps_all_above_threshold_and_clamps_empty_private(self) -> None:
         scorer = salience.ApiNoulScorer(
             model="deepseek-flash", api_key="test-key", max_workers=2
         )
         seen_order: list[str] = []
+        # 7 cards, 6 of them clear key_threshold=1.0 (verifying no max_keys=5 cap)
         card_logits = {
-            1: (math.log(0.95), math.log(0.05)),   # +2.94
-            2: (math.log(0.60), math.log(0.40)),   # +0.41 (< threshold 1.0)
-            3: (math.log(0.99), math.log(0.01)),   # +4.60 (rank 1)
-            4: (math.log(0.85), math.log(0.15)),   # +1.73 (rank 3)
-            5: (math.log(0.97), math.log(0.03)),   # +3.48 (rank 2)
+            1: (math.log(0.92), -10.0, math.log(0.08)),   # S, +2.44
+            2: (-10.0, -10.0, math.log(0.95)),           # N, < threshold
+            3: (math.log(0.99), -10.0, math.log(0.01)),   # S, +4.60 (rank 1)
+            4: (-10.0, math.log(0.90), math.log(0.10)),   # P, +2.20, private empty -> clamp share
+            5: (-10.0, math.log(0.97), math.log(0.03)),   # P, +3.48 (rank 2), has private -> private
+            6: (math.log(0.88), -10.0, math.log(0.12)),   # S, +1.99
+            7: (-10.0, math.log(0.95), math.log(0.05)),   # P, +2.94, has private -> private
         }
 
         def fake_post(payload: dict) -> dict:
             user_msg = payload["messages"][1]["content"]
             idx = int(user_msg.split("[")[1].split("]")[0])
             seen_order.append(f"c{idx}")
-            ly, ln = card_logits[idx]
+            ls, lp, ln = card_logits[idx]
             return {
                 "choices": [
                     {
@@ -658,8 +720,9 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
                             "content": [
                                 {
                                     "top_logprobs": [
-                                        {"token": "Yes", "logprob": ly},
-                                        {"token": "No", "logprob": ln},
+                                        {"token": "S", "logprob": ls},
+                                        {"token": "P", "logprob": lp},
+                                        {"token": "N", "logprob": ln},
                                     ]
                                 }
                             ]
@@ -674,31 +737,39 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
             {
                 "card_id": f"c{i}",
                 "timestamp": f"2026-12-0{i}",
-                "room": "greenhouse",
+                "room": "den",
                 "headline": f"H{i}",
                 "share": f"S{i}",
+                "private": f"P{i}" if i in (5, 7) else "",
             }
-            for i in range(1, 6)
+            for i in range(1, 8)
         ]
-        recs = scorer.score_cluster("主题", cards, key_threshold=1.0, max_keys=3)
+        recs = scorer.score_cluster("主题", cards, key_threshold=1.0)
         self.assertEqual(seen_order[0], "c1")
-        self.assertEqual(scorer.calls, 5)
-        self.assertEqual(scorer.prompt_tokens, 2500)
-        self.assertEqual(scorer.cache_hit_tokens, 1800)
+        self.assertEqual(scorer.calls, 7)
+        self.assertEqual(scorer.prompt_tokens, 3500)
+        self.assertEqual(scorer.cache_hit_tokens, 2700)
 
         by_id = {r["card_id"]: r for r in recs}
+        # All 6 cards clearing threshold 1.0 remain keys (no cap at 5)
+        self.assertEqual(sum(r["is_key"] for r in recs), 6)
         self.assertEqual(by_id["c3"]["is_key"], 1)
         self.assertEqual(by_id["c3"]["pick_round"], 1)
+        self.assertEqual(by_id["c3"]["key_scope"], "share")
         self.assertEqual(by_id["c5"]["is_key"], 1)
         self.assertEqual(by_id["c5"]["pick_round"], 2)
-        self.assertEqual(by_id["c1"]["is_key"], 1)
-        self.assertEqual(by_id["c1"]["pick_round"], 3)
-        # c4 cleared threshold 1.0 (+1.73) but max_keys=3 capped it out
-        self.assertEqual(by_id["c4"]["is_key"], 0)
-        self.assertIsNone(by_id["c4"]["pick_round"])
-        self.assertGreater(by_id["c4"]["salience"], 1.0)
-        # c2 below threshold
+        self.assertEqual(by_id["c5"]["key_scope"], "private")
+        self.assertEqual(by_id["c7"]["is_key"], 1)
+        self.assertEqual(by_id["c7"]["key_scope"], "private")
+        # c4 scored P, but its private field is empty so key_scope clamps to share
+        self.assertEqual(by_id["c4"]["is_key"], 1)
+        self.assertEqual(by_id["c4"]["key_scope"], "share")
+        self.assertEqual(by_id["c6"]["is_key"], 1)
         self.assertEqual(by_id["c2"]["is_key"], 0)
+
+        # Explicit max_keys still caps when requested
+        recs_capped = scorer.score_cluster("主题", cards, key_threshold=1.0, max_keys=3)
+        self.assertEqual(sum(r["is_key"] for r in recs_capped), 3)
 
     def test_changed_only_skips_unchanged_and_rescores_on_member_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

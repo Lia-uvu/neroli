@@ -338,7 +338,7 @@ def render_report(
         card_rows = conn.execute(
             f"""
             SELECT cm.cluster_id, c.card_id, c.timestamp, c.headline, c.room,
-                   cs.salience, cs.is_key
+                   cs.salience, cs.is_key, cs.key_scope
             FROM cluster_members cm
             JOIN cards c ON c.card_id = cm.card_id
             LEFT JOIN card_salience cs ON cs.card_id = c.card_id
@@ -352,7 +352,7 @@ def render_report(
         card_rows = conn.execute(
             f"""
             SELECT cm.cluster_id, c.card_id, c.timestamp, c.headline, c.room,
-                   NULL AS salience, NULL AS is_key
+                   NULL AS salience, NULL AS is_key, NULL AS key_scope
             FROM cluster_members cm
             JOIN cards c ON c.card_id = cm.card_id
             WHERE cm.role = 'primary' AND {vis_sql}
@@ -370,6 +370,7 @@ def render_report(
         if not has_salience:
             row_dict["salience"] = None
             row_dict["is_key"] = None
+            row_dict["key_scope"] = "share"
         direct_cards.setdefault(row_dict["cluster_id"], []).append(row_dict)
 
     card_entities = _load_visible_card_entities(conn, viewer)
@@ -424,8 +425,15 @@ def render_report(
             return "/".join(top_ents)
         return _clean_summary_tags(clusters[cid]["summary"], topn)
 
+    def effective_is_key(c: dict[str, Any]) -> bool:
+        if not c["is_key"]:
+            return False
+        if (c.get("key_scope") or "share") == "private":
+            return policy.can_read_private(viewer, c)
+        return True
+
     def card_weight(c: dict[str, Any]) -> float:
-        sal_w = 1.5 if c["is_key"] else (1.0 if c["salience"] is None else 0.7)
+        sal_w = 1.5 if effective_is_key(c) else (1.0 if c["salience"] is None else 0.7)
         room_w = 1.0 if (viewer.all_rooms or viewer.includes(c["room"])) else 0.4
         return sal_w * room_w
 
@@ -435,7 +443,7 @@ def render_report(
             return None
         ages = [age_days(c.get("timestamp")) for c in cards]
         ws = [card_weight(c) for c in cards]
-        key_cnt = sum(1 for c in cards if c["is_key"])
+        key_cnt = sum(1 for c in cards if effective_is_key(c))
         fresh_cnt = sum(
             1 for c in cards if (c.get("timestamp") or "") >= fresh_cutoff
         )
@@ -668,7 +676,7 @@ def render_report(
     def fmt_leaf_crisp(cid: str, indent: str) -> list[str]:
         cards = sub_cards[cid]
         latest_id = cards[-1]["card_id"]
-        key_cards = [c for c in cards if c["is_key"]]
+        key_cards = [c for c in cards if effective_is_key(c)]
         keep_keys = {
             c["card_id"]
             for c in sorted(
@@ -694,7 +702,7 @@ def render_report(
             if not show:
                 continue
             d = short_date(c.get("timestamp"))
-            mark = "★" if c["is_key"] else ("✦" if is_fresh else "·")
+            mark = "★" if effective_is_key(c) else ("✦" if is_fresh else "·")
             dstr = f"{d} " if d else ""
             rstr = f"[{c['room']}] " if c.get("room") else ""
             out.append(f"{indent}  {mark} {dstr}{rstr}{c['headline']} ({cid_c})")
@@ -769,7 +777,7 @@ def render_report(
         merged_cnt = len(desc_leaves) if not st["is_leaf"] else None
         out = [f"{indent}<leaf {_node_attrs(cid, merged=merged_cnt, show_own=True)}>"]
 
-        key_cands = [c for c in cards if c["is_key"]] or list(cards)
+        key_cands = [c for c in cards if effective_is_key(c)] or list(cards)
 
         def anchor_rank(c: dict[str, Any]) -> float:
             sal = float(c["salience"]) if c["salience"] is not None else 0.0
