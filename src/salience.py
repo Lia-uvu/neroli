@@ -1,4 +1,4 @@
-"""Offline Jev NONE-sentinel zero-sum peeling for per-card salience scoring."""
+"""Per-card cluster salience scoring (API dual-axis Yes/No and offline MLX NONE-sentinel)."""
 from __future__ import annotations
 
 import concurrent.futures
