@@ -450,6 +450,86 @@ class MultiscaleHippocampusRenderTest(unittest.TestCase):
             conn.close()
             path.unlink(missing_ok=True)
 
+    def test_snapshot_diff_freshness_and_mid_leaf_expansion(self):
+        conn, path = _tmp_conn()
+        now = dt.datetime(2026, 12, 14, 5, 0, tzinfo=dt.UTC)
+        try:
+            # 高分强枝占满 strong_n，让 l_mid 稳稳落入 mid 档
+            self._seed_cluster(conn, "r_main", None, 1, "主线")
+            for idx in range(20):
+                cid = f"l_strong_{idx:02d}"
+                self._seed_cluster(conn, cid, "r_main", 2, f"强枝{idx}(5)")
+                for j in range(5):
+                    self._seed_card(
+                        conn,
+                        f"st{idx}#{j}",
+                        cid,
+                        ts=f"2026-12-1{j}T10:00:00+00:00",
+                        room="den",
+                        headline=f"强枝 {idx}-{j}",
+                        share=f"强枝 {idx}-{j}",
+                        tags=[f"强{idx}"],
+                        salience=2.0,
+                        is_key=1,
+                    )
+
+            # 目标 mid 枝：昨夜快照里已有 2 张旧卡；今日重聚后新增 3 张（含 1 张昨夜零点前）
+            self._seed_cluster(conn, "l_mid", "r_main", 2, "流星雨(5)")
+            self._seed_card(
+                conn, "old#1", "l_mid",
+                ts="2026-05-07T17:10:00+00:00",
+                room="den", headline="五月旧卡", share="五月旧卡",
+                tags=["流星雨"], salience=-5.0, is_key=0,
+            )
+            self._seed_card(
+                conn, "old#2", "l_mid",
+                ts="2026-10-10T16:26:00+00:00",
+                room="den", headline="十月旧卡", share="十月旧卡",
+                tags=["流星雨"], salience=-1.0, is_key=0,
+            )
+            # 昨夜快照（只含强枝和 old#1/#2）
+            treesnap.snapshot(conn, night="2026-12-13")
+
+            # 本轮重聚新加入的 3 张卡（包含 12-13 23:18 CST 零点前的关键卡）
+            self._seed_card(
+                conn, "new#1", "l_mid",
+                ts="2026-12-13T15:18:00+00:00",
+                room="den", headline="流星雨第一张（零点前）", share="第一张",
+                tags=["流星雨"], salience=1.4, is_key=1,
+            )
+            self._seed_card(
+                conn, "new#2", "l_mid",
+                ts="2026-12-13T16:03:00+00:00",
+                room="den", headline="流星雨第二张（零点后）", share="第二张",
+                tags=["流星雨"], salience=-3.0, is_key=0,
+            )
+            self._seed_card(
+                conn, "new#3", "l_mid",
+                ts="2026-12-13T16:47:00+00:00",
+                room="den", headline="流星雨第三张（最新）", share="第三张",
+                tags=["流星雨"], salience=0.7, is_key=0,
+            )
+            self._link_entities(conn)
+            conn.commit()
+
+            report = treesnap.render_report(
+                conn,
+                night="2026-12-14",
+                viewer=parse_view("den"),
+                fresh_after_night="2026-12-13",
+                fresh_from_success=True,
+                now=now,
+            )
+            self.assertIn('since="2026-12-13" since_new="3"', report)
+            self.assertNotIn("recent72h=", report)
+            self.assertIn('<leaf id="l_mid" n="5" hist="05:1,10:1,12:3" new="3"', report)
+            self.assertIn("★ 12-13 [den] 流星雨第一张（零点前） (new#1)", report)
+            self.assertIn("✦ 12-14 [den] 流星雨第二张（零点后） (new#2)", report)
+            self.assertIn("→ 12-14 [den] 流星雨第三张（最新） (new#3)", report)
+        finally:
+            conn.close()
+            path.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

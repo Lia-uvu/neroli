@@ -378,14 +378,29 @@ def render_report(
 
     prev = prev_night(conn, night)
     fresh_baseline = fresh_after_night if fresh_from_success else (fresh_after_night or prev)
+    baseline_card_ids: set[str] | None = None
+    if fresh_baseline:
+        has_snap = conn.execute(
+            "SELECT 1 FROM tree_snapshots WHERE night = ? LIMIT 1",
+            (fresh_baseline,),
+        ).fetchone()
+        if has_snap is not None:
+            snap_rows = conn.execute(
+                "SELECT DISTINCT card_id FROM tree_snapshot_members WHERE night = ? AND role = 'primary'",
+                (fresh_baseline,),
+            ).fetchall()
+            baseline_card_ids = {r["card_id"] for r in snap_rows}
+
     since_cutoff = (
         _fresh_cutoff(fresh_baseline)
         if fresh_baseline
         else (now_utc - dt.timedelta(hours=48)).isoformat()
     )
-    # 停跑数月后重启时，防止把几个月的卡全部标成 ✦ 并撑爆折叠；只对最近 72h 内的新卡免折叠
-    recent_floor = (now_utc - dt.timedelta(hours=72)).isoformat()
-    fresh_cutoff = max(since_cutoff, recent_floor) if fresh_baseline else since_cutoff
+
+    def is_fresh_card(c: dict[str, Any]) -> bool:
+        if baseline_card_ids is not None:
+            return c["card_id"] not in baseline_card_ids
+        return (c.get("timestamp") or "") >= since_cutoff
 
     def age_days(ts: str | None) -> float:
         parsed = _parse_utc(ts)
@@ -444,9 +459,7 @@ def render_report(
         ages = [age_days(c.get("timestamp")) for c in cards]
         ws = [card_weight(c) for c in cards]
         key_cnt = sum(1 for c in cards if effective_is_key(c))
-        fresh_cnt = sum(
-            1 for c in cards if (c.get("timestamp") or "") >= fresh_cutoff
-        )
+        fresh_cnt = sum(1 for c in cards if is_fresh_card(c))
 
         best_peak = 0.0
         best_peak_age = ages[-1]
@@ -691,7 +704,7 @@ def render_report(
         out = [f"{indent}<leaf {_node_attrs(cid, show_own=True)}>"]
         for c in cards:
             cid_c = c["card_id"]
-            is_fresh = (c.get("timestamp") or "") >= fresh_cutoff
+            is_fresh = is_fresh_card(c)
             show = (
                 len(cards) <= 3
                 or cid_c in keep_keys
@@ -745,7 +758,8 @@ def render_report(
             ]
             pool_leaves = substantive or desc_leaves
             zoom_candidates = sorted(pool_leaves, key=leaf_zoom_key)
-            hot_leaves = zoom_candidates[:4]
+            fresh_leaves = [d for d in zoom_candidates if stats[d]["fresh"] > 0]
+            hot_leaves = list(dict.fromkeys([*fresh_leaves, *zoom_candidates[:4]]))
             hot_leaves.sort(key=_recency_key, reverse=True)
             hot_set = set(hot_leaves)
             quiet_leaves = [d for d in desc_leaves if d not in hot_set]
@@ -809,25 +823,41 @@ def render_report(
             key=lambda c: ((c.get("timestamp") or ""), c["card_id"])
         )
 
-        for c in picked_anchors:
-            ld = _local_date(c.get("timestamp"))
-            if ld == "—":
-                dstr = ""
-            elif dist_age > 60.0:
-                dstr = f"{ld[:7]} "
-            else:
-                dstr = f"{ld[5:]} "
-            rstr = f"[{c['room']}] " if c.get("room") else ""
-            out.append(f"{indent}  ★ {dstr}{rstr}{c['headline']} ({c['card_id']})")
-
+        anchor_ids = {c["card_id"] for c in picked_anchors}
         latest = cards[-1]
-        if show_latest and all(
-            c["card_id"] != latest["card_id"] for c in picked_anchors
-        ):
-            ld = short_date(latest.get("timestamp"))
-            dstr = f"{ld} " if ld else ""
-            rstr = f"[{latest['room']}] " if latest.get("room") else ""
-            out.append(f"{indent}  → {dstr}{rstr}{latest['headline']} ({latest['card_id']})")
+        show_latest_card = show_latest and latest["card_id"] not in anchor_ids
+        latest_id = latest["card_id"] if show_latest_card else None
+
+        display_cards: list[dict[str, Any]] = list(picked_anchors)
+        seen_display = set(anchor_ids)
+        if show_latest_card:
+            display_cards.append(latest)
+            seen_display.add(latest["card_id"])
+        for c in cards:
+            if c["card_id"] not in seen_display and is_fresh_card(c):
+                display_cards.append(c)
+                seen_display.add(c["card_id"])
+        display_cards.sort(
+            key=lambda c: ((c.get("timestamp") or ""), c["card_id"])
+        )
+
+        for c in display_cards:
+            cid_c = c["card_id"]
+            rstr = f"[{c['room']}] " if c.get("room") else ""
+            if cid_c in anchor_ids:
+                ld = _local_date(c.get("timestamp"))
+                if ld == "—":
+                    dstr = ""
+                elif dist_age > 60.0:
+                    dstr = f"{ld[:7]} "
+                else:
+                    dstr = f"{ld[5:]} "
+                out.append(f"{indent}  ★ {dstr}{rstr}{c['headline']} ({cid_c})")
+            else:
+                ld = short_date(c.get("timestamp"))
+                dstr = f"{ld} " if ld else ""
+                mark = "→" if cid_c == latest_id else "✦"
+                out.append(f"{indent}  {mark} {dstr}{rstr}{c['headline']} ({cid_c})")
 
         if not st["is_leaf"] and (
             (tier == "strong" and len(desc_leaves) >= 4) or dist_age > 60.0
@@ -855,14 +885,13 @@ def render_report(
         has_active_cache[cid] = res
         return res
 
-    total_fresh = sum(u["fresh"] for u in units)
-    seen_since_ids = {
+    seen_fresh_ids = {
         c["card_id"]
         for cards in sub_cards.values()
         for c in cards
-        if (c.get("timestamp") or "") >= since_cutoff
+        if is_fresh_card(c)
     }
-    total_since_baseline = len(seen_since_ids)
+    total_fresh = len(seen_fresh_ids)
 
     root_attrs = [
         f'night="{_xml_attr(night)}"',
@@ -871,8 +900,9 @@ def render_report(
     ]
     if fresh_baseline:
         root_attrs.append(f'since="{_xml_attr(fresh_baseline)}"')
-        root_attrs.append(f'since_new="{total_since_baseline}"')
-    root_attrs.append(f'recent72h="{total_fresh}"')
+        root_attrs.append(f'since_new="{total_fresh}"')
+    else:
+        root_attrs.append(f'new="{total_fresh}"')
     lines = [f'<memory_tree {" ".join(root_attrs)}>']
 
     # 近期被 recall 查看较多的可见卡
