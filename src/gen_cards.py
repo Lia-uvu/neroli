@@ -150,7 +150,7 @@ def _parse_tags_value(val: object) -> list[str]:
     if isinstance(val, list):
         return [str(t).strip() for t in val if str(t).strip()]
     if isinstance(val, str):
-        return [t for t in re.split(r"[/、,，\s]+", val.strip()) if t]
+        return [t.strip() for t in re.split(r"[/、,，]+", val.strip()) if t.strip()]
     return []
 
 

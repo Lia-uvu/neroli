@@ -88,6 +88,20 @@ class ParseCardsTest(unittest.TestCase):
         self.assertEqual(cards[0]["private"], "只写进 private。")
         self.assertEqual(cards[0]["tags"], ["翻旧账", "日常"])
 
+    def test_string_tags_preserve_spaces_inside_phrases(self):
+        text = (
+            '[{"turns": "1-3", "headline": "玩 Big Walk。", '
+            '"share": "测试。", "private": "", '
+            '"tags": "Big Walk / Model Welfare、Claude Code，晕3D"}]'
+        )
+
+        cards = parse_cards(text)
+
+        self.assertEqual(
+            cards[0]["tags"],
+            ["Big Walk", "Model Welfare", "Claude Code", "晕3D"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
