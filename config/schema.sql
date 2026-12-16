@@ -1,3 +1,4 @@
+-- schema v21（2026-12-16，tag_resolve_state 记录未归并 df=1 标签审查水位）
 -- schema v20（2026-12-16，每房间动态图钉板 curator_pins + curator_pin_cards）
 -- schema v19（2026-12-13，card_salience 新增 key_scope，区分公开层与 private 层关键卡）
 -- schema v18（2026-11-27，Phase 2 Step 1：清理 source_sessions，新增 source_cursors / nodes 水位 / conversation_nodes_fts / card_nodes_node_idx）
@@ -31,7 +32,7 @@
 -- 暂未含（待设计）：profile 画像注入层；embedding 向量索引。
 
 PRAGMA journal_mode = WAL;
-PRAGMA user_version = 20;
+PRAGMA user_version = 21;
 
 CREATE TABLE IF NOT EXISTS pipeline_runs (
   id TEXT PRIMARY KEY,
@@ -323,6 +324,14 @@ CREATE TABLE IF NOT EXISTS tag_entity_map (
   entity_id INTEGER NOT NULL REFERENCES entities(entity_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS tag_entity_map_entity_idx ON tag_entity_map(entity_id);
+
+-- 已审查但暂未归并的 df=1 标签水位，避免稳态重复调用裁判。
+CREATE TABLE IF NOT EXISTS tag_resolve_state (
+  tag                   TEXT PRIMARY KEY,
+  checked_df            INTEGER NOT NULL,
+  checked_max_entity_id INTEGER NOT NULL DEFAULT 0,
+  checked_at            TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 
 -- 原始输出 + 备份元数据（与 cards 分开存）
 CREATE TABLE IF NOT EXISTS card_raw (

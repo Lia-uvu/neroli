@@ -78,12 +78,18 @@
   },
 
   "entity_resolve": {
-    "_comment": "Online entity dedup (merge new tags into existing entities).",
+    "_comment": "Online entity dedup (merge new tags into existing entities, including df=1 merge/pair-up and context reranking).",
     "judge_profile": "judge",
-    "cosine_min": 0.6,
-    "top_k": 5,
+    "cosine_min": 0.68,
+    "df1_cosine_min": 0.72,
+    "recall_k": 20,
+    "top_k": 6,
+    "ctx_weight": 0.25,
+    "df1_pair_cosine_min": 0.72,
     "min_df": 2,
-    "batch": 12
+    "batch": 12,
+    "headline_samples": 1,
+    "headline_max_chars": 32
   },
 
   "ingest": {

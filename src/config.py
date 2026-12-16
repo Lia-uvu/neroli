@@ -36,6 +36,7 @@ class ModelProfile:
     max_tokens: int | None = None
     timeout: float | None = None
     queue_dir: Path | None = None
+    thinking_disabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -427,6 +428,9 @@ def parse_model_profiles(
             isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0
         ):
             raise ValueError(f"model_profiles[{name!r}] 'timeout' must be a positive number")
+        thinking_disabled = spec.get("thinking_disabled", False)
+        if not isinstance(thinking_disabled, bool):
+            raise ValueError(f"model_profiles[{name!r}] 'thinking_disabled' must be a boolean")
         raw_queue_dir = spec.get("queue_dir")
         resolved_queue_dir: Path | None = None
         if raw_queue_dir is not None:
@@ -452,6 +456,7 @@ def parse_model_profiles(
                 max_tokens=max_tokens,
                 timeout=float(timeout) if timeout is not None else None,
                 queue_dir=resolved_queue_dir,
+                thinking_disabled=thinking_disabled,
             )
         )
     return tuple(profiles)

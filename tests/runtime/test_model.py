@@ -220,6 +220,22 @@ class APIChatModelRetryTest(unittest.TestCase):
         self.assertEqual(urlopen.call_count, 3)
         self.assertEqual([c.args[0] for c in sleep.call_args_list], [2.0, 5.0])
 
+    def test_thinking_disabled_payload_toggle(self):
+        captured: list[dict] = []
+
+        def fake_urlopen(req, timeout=None):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResponse({"choices": [{"message": {"content": "ok"}}]})
+
+        with mock.patch("model.urllib.request.urlopen", side_effect=fake_urlopen):
+            APIChatModel("deepseek-flash", "https://api.example.com/v1", "k").run("hi")
+            APIChatModel(
+                "deepseek-flash", "https://api.example.com/v1", "k", thinking_disabled=True
+            ).run("hi")
+
+        self.assertNotIn("thinking", captured[0])
+        self.assertEqual(captured[1]["thinking"], {"type": "disabled"})
+
 
 if __name__ == "__main__":
     unittest.main()

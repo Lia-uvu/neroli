@@ -417,6 +417,21 @@ class TurnsWatermarkTest(unittest.TestCase):
                     "VALUES ('p2', 'greenhouse', 'bad', 'deleted', '2026-12-16', '2026-12-16')"
                 )
             conn.commit()
+
+            mig21 = (
+                ROOT / "migrations" / "021-tag-resolve-state.sql"
+            ).read_text(encoding="utf-8")
+            conn.executescript(mig21)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 21)
+            conn.execute(
+                "INSERT INTO tag_resolve_state (tag, checked_df, checked_max_entity_id) "
+                "VALUES ('一次性标签', 1, 42)"
+            )
+            state_row = conn.execute(
+                "SELECT checked_df, checked_max_entity_id FROM tag_resolve_state WHERE tag = '一次性标签'"
+            ).fetchone()
+            self.assertEqual(tuple(state_row), (1, 42))
+            conn.commit()
             self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             conn.close()

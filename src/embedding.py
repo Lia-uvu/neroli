@@ -22,6 +22,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
 
 from config import MEMORY, generic_tags, load_settings
@@ -138,6 +139,54 @@ def _embed_api(
     raise AssertionError("unreachable")
 
 
+def _embed_api_batch(
+    texts: list[str],
+    model: str = "BAAI/bge-m3",
+    *,
+    timeout: float = 120.0,
+    max_retries: int = _EMBED_API_MAX_RETRIES,
+    backoff_base: float = _EMBED_API_BACKOFF_BASE,
+) -> list[list[float]]:
+    if not texts:
+        return []
+    _env_from_dotenv()
+    base = os.environ["CLAUDE_MEMORY_API_BASE_URL"].rstrip("/")
+    key = os.environ["CLAUDE_MEMORY_API_KEY"]
+    req = urllib.request.Request(
+        f"{base}/embeddings",
+        data=json.dumps({"model": model, "input": texts}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+    )
+    for attempt in range(max_retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read())["data"]
+            data_sorted = sorted(data, key=lambda item: int(item.get("index", 0)))
+            vecs = [item["embedding"] for item in data_sorted]
+            if len(vecs) != len(texts):
+                raise RuntimeError(
+                    f"embedding batch size mismatch: sent {len(texts)}, got {len(vecs)}"
+                )
+            return vecs
+        except urllib.error.HTTPError as exc:
+            detail = _read_http_error_detail(exc)
+            if exc.code in _EMBED_API_RETRYABLE_STATUS and attempt < max_retries:
+                time.sleep(backoff_base * (2**attempt))
+                continue
+            raise RuntimeError(
+                f"embedding batch API failed with HTTP {exc.code} "
+                f"(model={model}, count={len(texts)}): {detail or exc.reason}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt < max_retries:
+                time.sleep(backoff_base * (2**attempt))
+                continue
+            raise RuntimeError(
+                f"embedding batch API request failed (model={model}, count={len(texts)}): {exc}"
+            ) from exc
+    raise AssertionError("unreachable")
+
+
 def get_embedding(
     text: str,
     backend: str = "ollama",
@@ -163,6 +212,61 @@ def get_embedding(
     )
     ck.write_text(json.dumps(vec))
     return vec
+
+
+def get_embeddings_batch(
+    texts: Sequence[str],
+    backend: str = "ollama",
+    model: str = "",
+    *,
+    batch_size: int = 32,
+    timeout: float = 120.0,
+) -> dict[str, list[float]]:
+    """Fetch embeddings for multiple texts with disk cache and batch API fallback."""
+    if not model:
+        model = "nomic-embed-text" if backend == "ollama" else "BAAI/bge-m3"
+    unique_texts = list(dict.fromkeys(texts))
+    if not unique_texts:
+        return {}
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    result: dict[str, list[float]] = {}
+    missing: list[str] = []
+    for text in unique_texts:
+        ck = _cache_key(backend, model, text)
+        if ck.exists():
+            result[text] = json.loads(ck.read_text())
+        else:
+            missing.append(text)
+
+    if not missing:
+        return result
+
+    if backend == "api":
+        step = max(1, int(batch_size))
+        for start in range(0, len(missing), step):
+            chunk = missing[start:start + step]
+            try:
+                vecs = _embed_api_batch(
+                    chunk,
+                    model,
+                    timeout=timeout,
+                    max_retries=0 if timeout <= 10.0 else _EMBED_API_MAX_RETRIES,
+                )
+                for text, vec in zip(chunk, vecs):
+                    _cache_key(backend, model, text).write_text(json.dumps(vec))
+                    result[text] = vec
+            except Exception:
+                for text in chunk:
+                    result[text] = get_embedding(
+                        text, backend=backend, model=model, timeout=timeout
+                    )
+    else:
+        for text in missing:
+            result[text] = get_embedding(
+                text, backend=backend, model=model, timeout=timeout
+            )
+    return result
 
 
 def cosine(a: list[float], b: list[float]) -> float:

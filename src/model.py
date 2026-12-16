@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -223,6 +224,7 @@ class APIChatModel:
         temperature: float = 0.0,
         max_tokens: int | None = None,
         timeout: float = 120.0,
+        thinking_disabled: bool = False,
     ) -> None:
         self.name = name
         self.base_url = base_url.rstrip("/")
@@ -230,6 +232,7 @@ class APIChatModel:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.timeout = timeout
+        self.thinking_disabled = bool(thinking_disabled)
 
     def run(self, prompt: str) -> str:
         payload: dict[str, object] = {
@@ -239,6 +242,8 @@ class APIChatModel:
         }
         if self.max_tokens is not None:
             payload["max_tokens"] = self.max_tokens
+        if self.thinking_disabled:
+            payload["thinking"] = {"type": "disabled"}
 
         request = urllib.request.Request(
             f"{self.base_url}/chat/completions",
@@ -265,7 +270,7 @@ class APIChatModel:
                 if error.code in self.RETRYABLE_STATUS and attempt <= len(self.RETRY_DELAYS):
                     continue
                 raise RuntimeError(f"API request failed with HTTP {error.code}: {detail}") from error
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as error:
                 if attempt <= len(self.RETRY_DELAYS):
                     continue
                 reason = error.reason if isinstance(error, urllib.error.URLError) else str(error)
@@ -288,6 +293,7 @@ def build_model(
     temperature: float = 0.0,
     max_tokens: int | None = None,
     timeout: float = 120.0,
+    thinking_disabled: bool = False,
     model_cmd: str | None = None,
     cwd: str | None = None,
     success_artifact: str | None = None,
@@ -311,6 +317,7 @@ def build_model(
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=timeout,
+            thinking_disabled=thinking_disabled,
         )
     raise ValueError(f"Unsupported model provider: {provider}")
 
@@ -363,6 +370,7 @@ def build_model_from_profile(
             temperature=profile.temperature,
             max_tokens=profile.max_tokens,
             timeout=effective_timeout,
+            thinking_disabled=bool(getattr(profile, "thinking_disabled", False)),
         )
     if provider == "ollama":
         return build_model("ollama", model_name)
