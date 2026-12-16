@@ -106,6 +106,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--top", action="store_true", help="列可见顶层社区")
     ap.add_argument("--cluster", metavar="ID", help="展开社区（拼盘时间线 + 展开卡）")
+    ap.add_argument(
+        "--tag",
+        metavar="TAG",
+        help="按标签/规范实体拉跨簇时间线（自动经 tag_entity_map 展开同义标签，默认展开全部标题）",
+    )
     ap.add_argument("--card", nargs="+", metavar="ID", help="展开单卡或多卡全文")
     ap.add_argument(
         "--raw", action="store_true",
@@ -233,6 +238,7 @@ def _cmd_wander(
     res = recall_platter(
         conn,
         view,
+        tag=args.tag,
         since=since,
         until=until,
         hours=args.hours,
@@ -242,6 +248,32 @@ def _cmd_wander(
         max_lines=args.wander,
         expand=args.expand or 0,
         seed=args.seed,
+        include_raw=args.raw,
+    )
+    log_expanded(res.get("expanded_cards", []))
+    print(render_recall(res, show_raw=args.raw))
+
+
+def _cmd_tag(
+    conn: sqlite3.Connection,
+    view: View,
+    args: argparse.Namespace,
+    rooms_filter: list[str] | None,
+    log_expanded: Callable[[Sequence[CardHit | CardDetail]], None],
+) -> None:
+    since = args.since or (args.time[0] if args.time else None)
+    until = args.until or (args.time[1] if args.time and len(args.time) > 1 else None)
+    res = recall_platter(
+        conn,
+        view,
+        tag=args.tag,
+        since=since,
+        until=until,
+        hours=args.hours,
+        cluster_id=args.cluster,
+        rooms=rooms_filter,
+        select=args.select,
+        expand=args.expand if args.expand is not None else 3,
         include_raw=args.raw,
     )
     log_expanded(res.get("expanded_cards", []))
@@ -279,12 +311,15 @@ def _cmd_query(
     rooms_filter: list[str] | None,
     log_expanded: Callable[[Sequence[CardHit | CardDetail]], None],
 ) -> None:
+    since = args.since or (args.time[0] if args.time else None)
+    until = args.until or (args.time[1] if args.time and len(args.time) > 1 else None)
     res = recall_platter(
         conn,
         view,
         query=args.query,
-        since=args.since,
-        until=args.until,
+        tag=args.tag,
+        since=since,
+        until=until,
         hours=args.hours,
         cluster_id=args.cluster,
         rooms=rooms_filter,
@@ -351,16 +386,18 @@ def _main(argv: list[str] | None = None) -> None:
             res = cluster_view(conn, view)
             if res is not None:
                 print(render_cluster(res))
-        elif args.cluster and args.wander is None and not args.query:
+        elif args.cluster and args.wander is None and not args.query and not args.tag:
             _cmd_cluster(conn, view, args, rooms_filter, _log_expanded)
         elif args.card:
             _cmd_card(conn, view, args, before_limit, _log_expanded)
         elif args.wander is not None:
             _cmd_wander(conn, view, args, rooms_filter, _log_expanded)
-        elif args.time or args.hours is not None:
-            _cmd_time(conn, view, args, rooms_filter, _log_expanded)
         elif args.query:
             _cmd_query(conn, view, args, rooms_filter, _log_expanded)
+        elif args.tag:
+            _cmd_tag(conn, view, args, rooms_filter, _log_expanded)
+        elif args.time or args.hours is not None:
+            _cmd_time(conn, view, args, rooms_filter, _log_expanded)
         else:
             ap.print_help()
     finally:

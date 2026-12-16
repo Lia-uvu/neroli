@@ -252,7 +252,7 @@ class NeroliMcpServerTest(unittest.TestCase):
             "neroli_recall": (
                 ["viewer"],
                 {
-                    "viewer", "query", "since", "until", "hours", "cluster_id",
+                    "viewer", "query", "tag", "since", "until", "hours", "cluster_id",
                     "rooms", "mode", "select", "max_lines", "expand", "seed",
                     "include_raw", "include_history", "history_limit",
                 },
@@ -752,6 +752,26 @@ class NeroliMcpServerTest(unittest.TestCase):
         )
         self.assertIsInstance(missing_err, dict)
         self.assertTrue(missing_err["isError"])
+
+    def test_neroli_recall_tag_timeline_and_privacy(self) -> None:
+        wconn = db.connect(self.path)
+        try:
+            wconn.execute("INSERT INTO card_tags (card_id, tag) VALUES ('den#1', '明年二月')")
+            wconn.execute("INSERT INTO card_tags (card_id, tag) VALUES ('loft#1', '二月倒计时')")
+            wconn.execute("INSERT INTO card_tags (card_id, tag) VALUES ('loft#2', '二月倒计时')")
+            wconn.execute("INSERT INTO entities (entity_id, canonical_name) VALUES (99, '明年二月')")
+            wconn.execute("INSERT INTO tag_entity_map (tag, entity_id) VALUES ('明年二月', 99)")
+            wconn.execute("INSERT INTO tag_entity_map (tag, entity_id) VALUES ('二月倒计时', 99)")
+            wconn.commit()
+        finally:
+            wconn.close()
+
+        out_den = self.call("neroli_recall", {"viewer": "den", "tag": "二月倒计时", "expand": 0})
+        self.assertIsInstance(out_den, str)
+        self.assertIn("🏷 [二月倒计时]", out_den)
+        self.assertIn("den#1", out_den)
+        self.assertIn("loft#1", out_den)
+        self.assertNotIn("loft#2", out_den)
 
 
 if __name__ == "__main__":

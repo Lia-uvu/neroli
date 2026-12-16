@@ -125,6 +125,113 @@ def _fts_retriever(
     return out
 
 
+def resolve_tag_terms(
+    conn: sqlite3.Connection, raw_tag: str
+) -> tuple[list[str], list[str], bool]:
+    """Resolve a tag or entity name into matching ``card_tags`` via ``tag_entity_map``.
+
+    Returns ``(matched_tags, canonical_entities, used_fallback)``.
+    Tier 1: case-insensitive exact match on ``entities.canonical_name``,
+    ``tag_entity_map.tag``, and ``card_tags.tag`` (with sibling expansion).
+    Tier 2 (only when Tier 1 hits zero ``card_tags``): substring ``LIKE`` on
+    ``card_tags.tag`` followed by entity sibling expansion.
+    """
+    term = raw_tag.strip()
+    if not term:
+        return [], [], False
+
+    entity_ids: set[int] = set()
+    canonicals: set[str] = set()
+    for r in conn.execute(
+        "SELECT entity_id, canonical_name FROM entities WHERE LOWER(canonical_name) = LOWER(?)",
+        (term,),
+    ).fetchall():
+        entity_ids.add(int(r["entity_id"]))
+        canonicals.add(r["canonical_name"])
+
+    for r in conn.execute(
+        """
+        SELECT e.entity_id, e.canonical_name
+        FROM tag_entity_map m
+        JOIN entities e ON e.entity_id = m.entity_id
+        WHERE LOWER(m.tag) = LOWER(?)
+        """,
+        (term,),
+    ).fetchall():
+        entity_ids.add(int(r["entity_id"]))
+        canonicals.add(r["canonical_name"])
+
+    candidates: set[str] = {
+        r["tag"]
+        for r in conn.execute(
+            "SELECT DISTINCT tag FROM card_tags WHERE LOWER(tag) = LOWER(?)",
+            (term,),
+        ).fetchall()
+    }
+    if entity_ids:
+        ph = ",".join("?" for _ in sorted(entity_ids))
+        for r in conn.execute(
+            f"SELECT tag FROM tag_entity_map WHERE entity_id IN ({ph})",
+            sorted(entity_ids),
+        ).fetchall():
+            candidates.add(r["tag"])
+
+    if candidates:
+        ph_c = ",".join("?" for _ in sorted(candidates))
+        present = sorted(
+            r["tag"]
+            for r in conn.execute(
+                f"SELECT DISTINCT tag FROM card_tags WHERE tag IN ({ph_c})",
+                sorted(candidates),
+            ).fetchall()
+        )
+        if present:
+            return present, sorted(canonicals), False
+
+    # Tier 2: substring fallback on card_tags, then expand through tag_entity_map
+    sub_tags = {
+        r["tag"]
+        for r in conn.execute(
+            "SELECT DISTINCT tag FROM card_tags WHERE LOWER(tag) LIKE LOWER(?)",
+            (f"%{term}%",),
+        ).fetchall()
+    }
+    if not sub_tags:
+        return [], sorted(canonicals), False
+
+    ph_sub = ",".join("?" for _ in sorted(sub_tags))
+    for r in conn.execute(
+        f"""
+        SELECT e.entity_id, e.canonical_name
+        FROM tag_entity_map m
+        JOIN entities e ON e.entity_id = m.entity_id
+        WHERE m.tag IN ({ph_sub})
+        """,
+        sorted(sub_tags),
+    ).fetchall():
+        entity_ids.add(int(r["entity_id"]))
+        canonicals.add(r["canonical_name"])
+
+    all_cands = set(sub_tags)
+    if entity_ids:
+        ph_e = ",".join("?" for _ in sorted(entity_ids))
+        for r in conn.execute(
+            f"SELECT tag FROM tag_entity_map WHERE entity_id IN ({ph_e})",
+            sorted(entity_ids),
+        ).fetchall():
+            all_cands.add(r["tag"])
+
+    ph_all = ",".join("?" for _ in sorted(all_cands))
+    present_fb = sorted(
+        r["tag"]
+        for r in conn.execute(
+            f"SELECT DISTINCT tag FROM card_tags WHERE tag IN ({ph_all})",
+            sorted(all_cands),
+        ).fetchall()
+    )
+    return present_fb, sorted(canonicals), bool(present_fb)
+
+
 def _tag_retriever(
     conn: sqlite3.Connection, view: View, query: str, opts: SearchOpts
 ) -> list[CardHit]:
@@ -137,12 +244,40 @@ def _tag_retriever(
     terms.discard("")
     if not terms:
         return []
+
+    sorted_terms = sorted(terms)
+    tag_like = " OR ".join("tag LIKE ?" for _ in sorted_terms)
+    raw_tags = [
+        r["tag"]
+        for r in conn.execute(
+            f"SELECT DISTINCT tag FROM card_tags WHERE {tag_like}",
+            [f"%{t}%" for t in sorted_terms],
+        ).fetchall()
+    ]
+    if not raw_tags:
+        return []
+
+    ph_raw = ",".join("?" for _ in raw_tags)
+    sib_tags = {
+        r["tag"]
+        for r in conn.execute(
+            f"""
+            SELECT DISTINCT m2.tag AS tag
+            FROM tag_entity_map m1
+            JOIN tag_entity_map m2 ON m2.entity_id = m1.entity_id
+            WHERE m1.tag IN ({ph_raw})
+            """,
+            raw_tags,
+        ).fetchall()
+    }
+    expanded_tags = sorted(set(raw_tags) | sib_tags)
+    ph_exp = ",".join("?" for _ in expanded_tags)
+
     vis_sql, vis_params = policy.where(view, Field.CARD_ROW, "c")
     rm_sql, rm_params = policy.room_filter_sql(opts.rooms, "c")
     t_clauses, t_params = _time_filters(opts.since, opts.until, "c")
-    tag_like = " OR ".join("t.tag LIKE ?" for _ in terms)
-    clauses = [f"({tag_like})", vis_sql, rm_sql, *t_clauses]
-    params = [*[f"%{t}%" for t in sorted(terms)], *vis_params, *rm_params, *t_params, opts.limit * 2]
+    clauses = [f"t.tag IN ({ph_exp})", vis_sql, rm_sql, *t_clauses]
+    params = [*expanded_tags, *vis_params, *rm_params, *t_params, opts.limit * 2]
     rows = conn.execute(
         f"""
         SELECT c.card_id, c.timestamp, c.headline, c.room,

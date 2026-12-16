@@ -61,8 +61,8 @@ def render_recall_guide(
         v_hint = viewer_hint or "viewer is a room name, room list, or '*'"
         return (
             f"Neroli memory tools ({v_hint}; rooms narrows results without expanding access):\n\n"
-            "- `neroli_recall`: main retrieval entry — combine `query`, `since`/`until`/`hours`, "
-            "`cluster_id`, and `select` (returns 1..max_lines branches + '其他相关枝条' preview headlines).\n"
+            "- `neroli_recall`: main retrieval entry — combine `query`, `tag` (cross-branch synonym timeline), "
+            "`since`/`until`/`hours`, `cluster_id`, and `select` (returns 1..max_lines branches + '其他相关枝条' preview headlines).\n"
             f"- `neroli_card`: deep-read 1 card (`card_id`) or up to {max_batch_cards} (`card_ids`), "
             "fetch conversation siblings (`context_window>0`), or load raw transcripts.\n"
             "- `neroli_cluster`: omit `cluster_id` to list top-level topics; pass `cluster_id` "
@@ -78,6 +78,7 @@ def render_recall_guide(
             "工作台里有只读检索工具 `./recall`（已锁定本房间可见视角，返回与 MCP 一致的紧凑纯文本）。随时先查再写：\n"
             "1. 检索与浏览（按线索选入口，可组合）：\n"
             "   - 搜话题/实体（混合词法 + 语义，按相关性动态选出真正相关的枝条，并在「其他相关枝条」附带最匹配 headline 预览）：`./recall 词1 词2` / `./recall 词1 词2 --expand 3` / `./recall 词1 --mode semantic`\n"
+            "   - 按标签/规范实体拉跨簇扁平时间线（自动经 `tag_entity_map` 展开同义标签，默认展开全部标题）：`./recall --tag <标签>`\n"
             "   - 按时间逛（偏时间线索，或关键词搜漏时改用时间窗核实；支持 `YYYY-MM-DD` 或带时区时间戳如 `2026-10-31T22:00:00+08:00`）：`./recall --time <起> [止]` / `./recall --hours 24`\n"
             "   - 下钻树枝或列顶层目录（`--cluster` 默认 `select=full` 展开全部 headline，`--select platter` 可折叠过程卡）：`./recall --cluster <ID>` / `./recall --top`\n"
             "   - 按房间过滤结果（可加在查询 / `--time` / `--cluster` 后，不扩大权限）：`--room <房间>` 或 `--rooms r1 r2`（如 `./recall --time <起> [止] --room room-a`）\n"

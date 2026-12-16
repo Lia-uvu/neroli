@@ -24,7 +24,7 @@ from .cards import (
     communities,
     history_search,
 )
-from .search import search_resilient
+from .search import resolve_tag_terms, search_resilient
 from .types import CardHit, Community, SearchDiagnostics, _require_view, _time_filters
 
 TIER1_SALIENCE = 0.0
@@ -215,6 +215,7 @@ def _sample_platter(
     until: str | None,
     rooms: Collection[str] | None,
     cluster_subtree: set[str] | None,
+    tag_terms: Collection[str] | None = None,
     sample_count: int,
     expand: int,
     seed: int | None,
@@ -234,6 +235,16 @@ def _sample_platter(
             f"EXISTS (SELECT 1 FROM cluster_members cmf WHERE cmf.card_id = c.card_id AND cmf.role = 'primary' AND cmf.cluster_id IN ({ph}))"
         )
         params.extend(sorted(cluster_subtree))
+
+    if tag_terms is not None:
+        t_list = sorted(set(tag_terms))
+        if not t_list:
+            return {"kind": "sample", "select": "sample", "total_in_scope": 0, "cards": [], "expanded_cards": []}
+        tph = ",".join("?" for _ in t_list)
+        clauses.append(
+            f"EXISTS (SELECT 1 FROM card_tags ctf WHERE ctf.card_id = c.card_id AND ctf.tag IN ({tph}))"
+        )
+        params.extend(t_list)
 
     unscoped = since is None and until is None and rooms is None and cluster_subtree is None
     extra_old = " AND c.timestamp < datetime('now', '-7 days')" if unscoped else ""
@@ -484,6 +495,7 @@ def _recall_query_platter(
     since: str | None,
     until: str | None,
     cluster_subtree: set[str] | None,
+    tag_terms: Collection[str] | None = None,
     rooms: Collection[str] | None,
     mode: str,
     select: str,
@@ -510,6 +522,22 @@ def _recall_query_platter(
         meaningful = [h for h in hits if h.score >= 0.5]
         if meaningful:
             hits = meaningful
+
+    if tag_terms is not None:
+        t_list = sorted(set(tag_terms))
+        if not t_list:
+            hits = []
+        elif hits:
+            tph = ",".join("?" for _ in t_list)
+            cph = ",".join("?" for _ in hits)
+            allowed_cids = {
+                r["card_id"]
+                for r in conn.execute(
+                    f"SELECT DISTINCT card_id FROM card_tags WHERE tag IN ({tph}) AND card_id IN ({cph})",
+                    [*t_list, *(h.card_id for h in hits)],
+                ).fetchall()
+            }
+            hits = [h for h in hits if h.card_id in allowed_cids]
 
     cluster_map = _primary_clusters_for_cards(conn, [h.card_id for h in hits])
     if cluster_subtree is not None:
@@ -808,11 +836,158 @@ def _recall_browse_platter(
     }
 
 
+def _recall_tag_timeline(
+    conn: sqlite3.Connection,
+    view: View,
+    *,
+    tag: str,
+    since: str | None,
+    until: str | None,
+    cluster_subtree: set[str] | None,
+    rooms: Collection[str] | None,
+    select: str,
+    expand: int,
+    include_raw: bool,
+) -> dict[str, Any]:
+    expanded_tags, canonicals, used_fallback = resolve_tag_terms(conn, tag)
+    if not expanded_tags:
+        return {
+            "kind": "tag_timeline",
+            "tag": tag,
+            "canonical_entities": canonicals,
+            "expanded_tags": [],
+            "used_fallback": used_fallback,
+            "select": select,
+            "total_cards": 0,
+            "cluster_count": 0,
+            "date_range": ["", ""],
+            "timeline": [],
+            "expanded_cards": [],
+        }
+
+    vis_sql, vis_params = policy.where(view, Field.CARD_ROW, "c")
+    rm_sql, rm_params = policy.room_filter_sql(rooms, "c")
+    t_clauses, t_params = _time_filters(since, until, "c")
+    tph = ",".join("?" for _ in expanded_tags)
+    clauses = [f"t.tag IN ({tph})", vis_sql, rm_sql, *t_clauses]
+    params: list[Any] = [*expanded_tags, *vis_params, *rm_params, *t_params]
+
+    if cluster_subtree is not None:
+        if not cluster_subtree:
+            return {
+                "kind": "tag_timeline",
+                "tag": tag,
+                "canonical_entities": canonicals,
+                "expanded_tags": expanded_tags,
+                "used_fallback": used_fallback,
+                "select": select,
+                "total_cards": 0,
+                "cluster_count": 0,
+                "date_range": ["", ""],
+                "timeline": [],
+                "expanded_cards": [],
+            }
+        cph = ",".join("?" for _ in cluster_subtree)
+        clauses.append(
+            f"EXISTS (SELECT 1 FROM cluster_members cmf WHERE cmf.card_id = c.card_id AND cmf.role = 'primary' AND cmf.cluster_id IN ({cph}))"
+        )
+        params.extend(sorted(cluster_subtree))
+
+    rows = conn.execute(
+        f"""
+        SELECT c.card_id, c.timestamp, c.headline, c.room,
+               group_concat(t.tag, '、') AS hit_tags
+        FROM card_tags t
+        JOIN cards c ON c.card_id = t.card_id
+        WHERE {' AND '.join(clauses)}
+        GROUP BY c.card_id
+        ORDER BY c.timestamp ASC, c.card_id ASC
+        """,
+        params,
+    ).fetchall()
+
+    cards_chrono: list[CardHit] = []
+    hit_map: dict[str, CardHit] = {}
+    q_lower = tag.strip().lower()
+    for r in rows:
+        hit_tags_str = r["hit_tags"] or ""
+        tags_for_card = [x for x in hit_tags_str.split("、") if x]
+        why = (
+            f"tag: {hit_tags_str}"
+            if any(t_item.lower() != q_lower for t_item in tags_for_card)
+            else ""
+        )
+        ch = CardHit(
+            card_id=r["card_id"],
+            timestamp=r["timestamp"],
+            headline=r["headline"],
+            room=r["room"],
+            why=why,
+            matched_via="tag",
+        )
+        cards_chrono.append(ch)
+        if why:
+            hit_map[ch.card_id] = ch
+
+    all_cids = [c.card_id for c in cards_chrono]
+    cl_map = _primary_clusters_for_cards(conn, all_cids)
+    cluster_count = len({cl for cl in cl_map.values() if cl})
+    salience_map = _load_salience(conn, all_cids)
+
+    ranked = sorted(
+        cards_chrono,
+        key=lambda c: (
+            _effective_is_key(view, c.room, salience_map.get(c.card_id)),
+            (
+                salience_map[c.card_id][0]
+                if c.card_id in salience_map
+                and not _is_hidden_private_key(view, c.room, salience_map[c.card_id])
+                else -999.0
+            ),
+            c.timestamp or "",
+            c.card_id,
+        ),
+        reverse=True,
+    )
+    expanded_order = [c.card_id for c in ranked[: max(0, expand)]]
+    expanded_set = set(expanded_order)
+    details = _load_card_details(conn, view, expanded_order, include_raw=include_raw)
+
+    timeline_items = _build_platter_timeline(
+        cards_chrono,
+        view=view,
+        hit_map=hit_map,
+        salience_map=salience_map,
+        expanded_ids=expanded_set,
+        select=select,
+        strong_hit_ids=set(),
+    )
+    for item in timeline_items:
+        if "card_id" in item:
+            item["cluster_id"] = cl_map.get(item["card_id"])
+
+    dates = [c.local_time[:10] for c in cards_chrono if c.local_time]
+    return {
+        "kind": "tag_timeline",
+        "tag": tag,
+        "canonical_entities": canonicals,
+        "expanded_tags": expanded_tags,
+        "used_fallback": used_fallback,
+        "select": select,
+        "total_cards": len(cards_chrono),
+        "cluster_count": cluster_count,
+        "date_range": [dates[0], dates[-1]] if dates else ["", ""],
+        "timeline": timeline_items,
+        "expanded_cards": [details[cid] for cid in expanded_order if cid in details],
+    }
+
+
 def recall_platter(
     conn: sqlite3.Connection,
     view: View,
     *,
     query: str | None = None,
+    tag: str | None = None,
     since: str | None = None,
     until: str | None = None,
     hours: float | None = None,
@@ -827,12 +1002,15 @@ def recall_platter(
     include_history: bool = False,
     history_limit: int = 5,
 ) -> dict[str, Any]:
-    """Unified vertical (query) + horizontal (time/cluster) + sample recall platter."""
+    """Unified vertical (query) + horizontal (time/cluster) + tag + sample recall platter."""
     _require_view(view)
     if mode not in {"auto", "keyword", "semantic"}:
         raise ValueError(f"unknown search mode: {mode!r}")
+    tag_clean = tag.strip() if tag and tag.strip() else None
     effective_select = (
-        select if select is not None else ("full" if cluster_id is not None else "platter")
+        select
+        if select is not None
+        else ("full" if (cluster_id is not None or tag_clean is not None) else "platter")
     )
     if effective_select not in {"platter", "full", "sample"}:
         raise ValueError(f"unknown select mode: {effective_select!r}")
@@ -847,6 +1025,7 @@ def recall_platter(
         cluster_subtree = set(_subtree_ids(conn, cluster_id))
 
     if effective_select == "sample":
+        tag_terms = resolve_tag_terms(conn, tag_clean)[0] if tag_clean is not None else None
         sample_count = max_lines if max_lines is not None else max(expand, 3)
         return _sample_platter(
             conn,
@@ -855,6 +1034,7 @@ def recall_platter(
             until=until,
             rooms=rooms,
             cluster_subtree=cluster_subtree,
+            tag_terms=tag_terms,
             sample_count=sample_count,
             expand=expand,
             seed=seed,
@@ -862,6 +1042,7 @@ def recall_platter(
         )
 
     if query is not None:
+        tag_terms = resolve_tag_terms(conn, tag_clean)[0] if tag_clean is not None else None
         return _recall_query_platter(
             conn,
             view,
@@ -869,6 +1050,7 @@ def recall_platter(
             since=since,
             until=until,
             cluster_subtree=cluster_subtree,
+            tag_terms=tag_terms,
             rooms=rooms,
             mode=mode,
             select=effective_select,
@@ -877,6 +1059,20 @@ def recall_platter(
             include_raw=include_raw,
             include_history=include_history,
             history_limit=history_limit,
+        )
+
+    if tag_clean is not None:
+        return _recall_tag_timeline(
+            conn,
+            view,
+            tag=tag_clean,
+            since=since,
+            until=until,
+            cluster_subtree=cluster_subtree,
+            rooms=rooms,
+            select=effective_select,
+            expand=expand,
+            include_raw=include_raw,
         )
 
     return _recall_browse_platter(

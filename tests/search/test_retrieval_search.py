@@ -820,5 +820,142 @@ class PackedVectorHybridAndPlatterGuardTest(unittest.TestCase):
             path.unlink(missing_ok=True)
 
 
+class TagTimelineAndSynonymTest(unittest.TestCase):
+    def setUp(self):
+        self.conn, self.path = _tmp_conn()
+        self.view_a = parse_view("roomA")
+        self.view_b = parse_view("roomB")
+
+        db.insert_card(
+            self.conn,
+            _card(
+                "a#1",
+                headline="十月聊起明年二月期限",
+                share="公开线：二月期限临近",
+                room="roomA",
+                ts="2026-10-05T10:00:00+08:00",
+                tags=("二月期限",),
+            ),
+        )
+        db.insert_card(
+            self.conn,
+            _card(
+                "a#2",
+                headline="十一月算起二月倒计时",
+                private="roomA 专属焦虑",
+                share="",
+                room="roomA",
+                ts="2026-11-12T10:00:00+08:00",
+                tags=("二月倒计时",),
+            ),
+        )
+        db.insert_card(
+            self.conn,
+            _card(
+                "b#1",
+                headline="roomB 也提到明年二月",
+                share="跨房可见的明年二月讨论",
+                room="roomB",
+                ts="2026-12-01T10:00:00+08:00",
+                tags=("明年二月",),
+            ),
+        )
+        db.insert_card(
+            self.conn,
+            _card(
+                "b#priv",
+                headline="roomB 私密明年二月",
+                private="秘密",
+                share="",
+                room="roomB",
+                ts="2026-12-05T10:00:00+08:00",
+                tags=("明年二月",),
+            ),
+        )
+        db.insert_card(
+            self.conn,
+            _card(
+                "a#3",
+                headline="未映射的一次性标签卡",
+                share="聊到冬至饺子",
+                room="roomA",
+                ts="2026-12-10T10:00:00+08:00",
+                tags=("冬至饺子",),
+            ),
+        )
+        self.conn.execute(
+            "INSERT INTO entities (entity_id, canonical_name) VALUES (1, '明年二月')"
+        )
+        for t in ("明年二月", "二月倒计时", "二月期限"):
+            self.conn.execute(
+                "INSERT INTO tag_entity_map (tag, entity_id) VALUES (?, 1)",
+                (t,),
+            )
+        self.conn.execute("INSERT INTO clusters (cluster_id, summary, level) VALUES ('c1', '簇一', 0)")
+        self.conn.execute("INSERT INTO clusters (cluster_id, summary, level) VALUES ('c2', '簇二', 0)")
+        self.conn.execute("INSERT INTO clusters (cluster_id, summary, level) VALUES ('c3', '簇三', 0)")
+        self.conn.execute("INSERT INTO cluster_members (card_id, cluster_id, role) VALUES ('a#1', 'c1', 'primary')")
+        self.conn.execute("INSERT INTO cluster_members (card_id, cluster_id, role) VALUES ('a#2', 'c2', 'primary')")
+        self.conn.execute("INSERT INTO cluster_members (card_id, cluster_id, role) VALUES ('b#1', 'c3', 'primary')")
+        self.conn.execute("INSERT INTO cluster_members (card_id, cluster_id, role) VALUES ('b#priv', 'c3', 'primary')")
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.path.unlink(missing_ok=True)
+
+    def test_resolve_tag_terms_exact_and_fallback(self):
+        tags, canonicals, fb = retrieval.resolve_tag_terms(self.conn, "二月倒计时")
+        self.assertEqual(tags, ["二月倒计时", "二月期限", "明年二月"])
+        self.assertEqual(canonicals, ["明年二月"])
+        self.assertFalse(fb)
+
+        tags_unmapped, _, fb_unmapped = retrieval.resolve_tag_terms(self.conn, "冬至饺子")
+        self.assertEqual(tags_unmapped, ["冬至饺子"])
+        self.assertFalse(fb_unmapped)
+
+        tags_fb, _, fb_flag = retrieval.resolve_tag_terms(self.conn, "饺子")
+        self.assertEqual(tags_fb, ["冬至饺子"])
+        self.assertTrue(fb_flag)
+
+    def test_tag_retriever_expands_entity_synonyms(self):
+        hits = retrieval.search(self.conn, self.view_a, "二月期限", mode="keyword")
+        cids = [h.card_id for h in hits]
+        self.assertIn("a#1", cids)
+        self.assertIn("a#2", cids)
+        self.assertIn("b#1", cids)
+        self.assertNotIn("b#priv", cids)
+
+    def test_recall_platter_tag_cross_branch_timeline_and_cli(self):
+        res_a = retrieval.recall_platter(
+            self.conn, self.view_a, tag="二月倒计时", expand=1
+        )
+        self.assertEqual(res_a["kind"], "tag_timeline")
+        self.assertEqual(res_a["total_cards"], 3)
+        self.assertEqual(res_a["cluster_count"], 3)
+        self.assertEqual([it["card_id"] for it in res_a["timeline"]], ["a#1", "a#2", "b#1"])
+        self.assertEqual([it["cluster_id"] for it in res_a["timeline"]], ["c1", "c2", "c3"])
+
+        # roomB cannot see roomA private card a#2, and roomA cannot see b#priv
+        res_b = retrieval.recall_platter(
+            self.conn, self.view_b, tag="二月倒计时", expand=0
+        )
+        self.assertEqual([it["card_id"] for it in res_b["timeline"]], ["a#1", "b#1", "b#priv"])
+
+        rendered = retrieval.render_recall(res_a)
+        self.assertIn("🏷 [二月倒计时] 3卡 跨3簇", rendered)
+        self.assertIn("同义展开：二月倒计时、二月期限、明年二月", rendered)
+        self.assertIn("[roomA] [c2]", rendered)
+
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            retrieval._main(
+                ["--db", str(self.path), "--readonly", "--viewer", "roomA", "--tag", "二月倒计时", "--expand", "0"]
+            )
+        cli_out = buf.getvalue()
+        self.assertIn("🏷 [二月倒计时] 3卡 跨3簇", cli_out)
+        self.assertNotIn("b#priv", cli_out)
+
+
 if __name__ == "__main__":
     unittest.main()

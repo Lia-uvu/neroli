@@ -34,7 +34,7 @@ from .render import (
     render_cluster,
     render_recall,
 )
-from .search import RETRIEVERS, search, search_resilient
+from .search import RETRIEVERS, resolve_tag_terms, search, search_resilient
 from .types import (
     CardDetail,
     CardHit,
@@ -77,6 +77,7 @@ __all__ = [
     "record_card_access",
     "render_cluster",
     "render_recall",
+    "resolve_tag_terms",
     "search",
     "search_resilient",
     "timeline",

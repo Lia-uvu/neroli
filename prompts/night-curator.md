@@ -105,6 +105,8 @@
   `./recall --cluster <ID>`
 - 按关键词或语义检索（多个词直接空格分隔，无需引号）：
   `./recall 词1 词2` / `./recall 词1 词2 --expand 3` / `./recall 词1 --mode semantic`
+- 按标签/规范实体拉跨簇时间线（自动展开同义标签）：
+  `./recall --tag <标签>`
 - 查看单张或多张卡片正文，或同对话上下文：
   `./recall --card <ID1> [ID2 ...]` / `./recall --card <ID> --around` / `./recall --card <ID> --before 5 --expand 3`
 - 浏览顶层目录或按时间范围浏览：

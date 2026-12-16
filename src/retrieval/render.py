@@ -100,8 +100,9 @@ def _format_timeline_items(timeline_items: Sequence[dict[str, Any]]) -> list[str
             out.append(f"  … 折叠 {item['folded']} 张过程卡（{fdr[0]}~{fdr[1]}）")
         else:
             mark = "★" if item.get("is_key") else "📄"
+            cl = f" [{item['cluster_id']}]" if item.get("cluster_id") else ""
             out.append(
-                f"  {mark} {item['card_id']}  {item['local_time']}  [{item['room']}] {item['headline']}"
+                f"  {mark} {item['card_id']}  {item['local_time']}  [{item['room']}]{cl} {item['headline']}"
             )
             if item.get("why"):
                 out.append(f"      ⌙ {item['why']}")
@@ -290,6 +291,34 @@ def render_recall(
                 max_raw_chars=max_raw_chars,
             )
         )
+    elif kind == "tag_timeline":
+        q_tag = res.get("tag", "")
+        if res.get("total_cards", 0) == 0:
+            out.append(f"（标签「{q_tag}」无可见命中；可换关键词直接搜索）")
+        else:
+            dr = res.get("date_range") or ["", ""]
+            rng = f" {dr[0]}~{dr[1]}" if (dr[0] or dr[1]) else ""
+            exp_tags = res.get("expanded_tags") or []
+            syn_note = ""
+            if len(exp_tags) > 1 or (
+                len(exp_tags) == 1 and exp_tags[0].lower() != q_tag.strip().lower()
+            ):
+                shown = "、".join(exp_tags[:8])
+                tail = f"…等{len(exp_tags)}个" if len(exp_tags) > 8 else ""
+                syn_note = f"  （同义展开：{shown}{tail}）"
+            fb_note = " [子串匹配]" if res.get("used_fallback") else ""
+            out.append(
+                f"🏷 [{q_tag}] {res.get('total_cards', 0)}卡 跨{res.get('cluster_count', 0)}簇{rng}{fb_note}{syn_note}".rstrip()
+            )
+            out.extend(_format_timeline_items(res.get("timeline", [])))
+            out.extend(
+                _format_expanded_cards(
+                    res.get("expanded_cards", []),
+                    show_raw=show_raw,
+                    max_field_chars=max_field_chars,
+                    max_raw_chars=max_raw_chars,
+                )
+            )
     elif kind == "sample":
         for item in res.get("cards", []):
             mark = "★" if item.get("is_key") else "📄"

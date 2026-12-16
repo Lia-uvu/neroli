@@ -75,6 +75,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
             "Memory retrieval in ONE call across 3 orthogonal axes:\n\n"
             "1. Scope (combinable, equal priority; omit all = whole DB):\n"
             "   - query: topic, entity, or fuzzy clue.\n"
+            "   - tag: entity/tag cross-branch timeline (auto-expands synonyms via tag_entity_map; defaults to select='full').\n"
             "   - since / until / hours: time window (YYYY-MM-DD or local offset e.g. 2026-11-25T22:00:00+08:00).\n"
             "   - cluster_id: drill into one branch (defaults to select='full').\n"
             "   - rooms: filter by room without expanding viewer access.\n\n"
@@ -101,6 +102,15 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "description": (
                         "Optional topic, entity, or fuzzy clue for hybrid recall. "
                         "Omit for temporal browsing or when retrying a missed query by time."
+                    ),
+                },
+                "tag": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": (
+                        "Optional tag or canonical entity name to pull a chronological cross-branch "
+                        "timeline (auto-expands synonyms via tag_entity_map; defaults to select='full')."
                     ),
                 },
                 "since": {"type": "string", "maxLength": 64, "description": TIME_INPUT_DESCRIPTION},
@@ -535,6 +545,7 @@ def _handle_recall(
         {
             "viewer",
             "query",
+            "tag",
             "since",
             "until",
             "hours",
@@ -551,6 +562,7 @@ def _handle_recall(
         },
     )
     query = _optional_text(arguments, "query", maximum=MAX_QUERY_CHARS)
+    tag = _optional_text(arguments, "tag", maximum=200)
     since, until = _time_range(arguments)
     hours = _optional_int(arguments, "hours", default=None, minimum=1, maximum=720)
     cluster_id = _optional_text(arguments, "cluster_id", maximum=64)
@@ -576,6 +588,7 @@ def _handle_recall(
         conn,
         view,
         query=query,
+        tag=tag,
         since=since,
         until=until,
         hours=hours,
