@@ -84,6 +84,7 @@ class PinBoardTests(unittest.TestCase):
                 "midlayer": {
                     "enabled": True,
                     "digest_max_tokens": 500,
+                    "pins_max_tokens": 800,
                     "pins_rooms": ["greenhouse"],
                 },
             },
@@ -163,6 +164,12 @@ class PinBoardTests(unittest.TestCase):
             ),
             [],
         )
+        # 空板时应带上容量水位，且不带旧图钉
+        empty_xml = pins.render_pins_xml(
+            self.conn, "greenhouse", gh_view, max_tokens=200
+        )
+        self.assertIn('<pins empty="true" used_tokens="0" max_tokens="200" remaining_tokens="200" />', empty_xml)
+
         counts = pins.apply_pin_ops(
             self.conn,
             "greenhouse",
@@ -175,10 +182,11 @@ class PinBoardTests(unittest.TestCase):
         self.assertEqual([p["id"] for p in active], ["p1"])
         self.assertEqual(pins.list_active_pins(self.conn, "den"), [])
 
-        # XML 渲染应能扫出同枝 fresh 新卡 gh#2
+        # XML 渲染应标出 used/max/remaining，并能扫出同枝 fresh 新卡 gh#2（不计入 note 池）
         xml = pins.render_pins_xml(
-            self.conn, "greenhouse", gh_view, fresh_card_ids={"gh#2"}
+            self.conn, "greenhouse", gh_view, fresh_card_ids={"gh#2"}, max_tokens=200
         )
+        self.assertIn('<pins count="1" used_tokens="4" max_tokens="200" remaining_tokens="196">', xml)
         self.assertIn('<pin id="p1"', xml)
         self.assertIn("温室来历", xml)
         self.assertIn("<new_activity>✦ 12-16 [greenhouse] 继续折腾图钉板 (gh#2)</new_activity>", xml)
@@ -251,6 +259,82 @@ class PinBoardTests(unittest.TestCase):
         )
         self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
         self.assertIn("含 1 条 pin_ops", good.stdout)
+        self.assertIn("图钉板 1 枚约 4/800 token", good.stdout)
+
+    def test_pin_pool_budget_and_dynamic_condense_or_remove(self) -> None:
+        gh_view = policy.parse_view("greenhouse")
+        pins.apply_pin_ops(
+            self.conn,
+            "greenhouse",
+            "2026-12-16",
+            [
+                {"op": "add", "note": "旧" * 60, "cards": ["gh#1"]},
+                {"op": "add", "note": "老" * 40, "cards": ["gh#2"]},
+            ],
+        )
+        self.conn.commit()
+
+        # max_tokens=100 -> 宽限上限 120；当前 100，再加 30 超出 10
+        over_errs = pins.validate_pin_ops(
+            self.conn,
+            "greenhouse",
+            gh_view,
+            [{"op": "add", "note": "新" * 30, "cards": ["gh#1"]}],
+            max_tokens=100,
+        )
+        self.assertTrue(over_errs)
+        self.assertIn("超出 10", over_errs[0])
+
+        # 同批次里把 p1 浓缩并拔掉 p2，就能腾出空间再加新钉
+        self.assertEqual(
+            pins.validate_pin_ops(
+                self.conn,
+                "greenhouse",
+                gh_view,
+                [
+                    {"op": "update", "id": "p1", "note": "合" * 50},
+                    {"op": "remove", "id": "p2"},
+                    {"op": "add", "note": "新" * 50, "cards": ["gh#2"]},
+                ],
+                max_tokens=100,
+            ),
+            [],
+        )
+
+        # ./submit 包装脚本也应执行 pins_max_tokens 硬门禁
+        tight_cfg = config.from_dicts(
+            {"rooms": [{"name": "greenhouse", "dir": str(self.gh_dir), "outputs": {"midlayer": True}}]},
+            settings_data={
+                "timezone": "Asia/Shanghai",
+                "midlayer": {
+                    "enabled": True,
+                    "digest_max_tokens": 500,
+                    "pins_max_tokens": 100,
+                    "pins_rooms": ["greenhouse"],
+                },
+            },
+            base_dir=self.root,
+        )
+        wb_dir = self.root / "wb_tight"
+        with mock.patch.object(curator, "CURATOR_DIR", wb_dir):
+            dest = curator.export_workbench(
+                self.conn, "greenhouse", "2026-12-16", self.db_path, cfg=tight_cfg
+            )
+        rejected = subprocess.run(
+            [str(dest / "submit"), "-"],
+            input=json.dumps(
+                {
+                    "digest": "今晚先记到这里。",
+                    "pin_ops": [{"op": "add", "note": "新" * 30, "cards": ["gh#1"]}],
+                },
+                ensure_ascii=False,
+            ),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("REJECTED", rejected.stdout)
+        self.assertIn("超出 10", rejected.stdout)
 
     def test_run_curation_commits_pins_atomically_and_isolates_den(self) -> None:
         wb_dir = self.root / "wb2"
@@ -346,10 +430,14 @@ class PinBoardTests(unittest.TestCase):
 
         for prompt in (normal_prompt, cold_prompt):
             self.assertIn("剪贴板", prompt)
+            self.assertIn("800 token 的总容量池", prompt)
+            self.assertIn("used_tokens=", prompt)
+            self.assertIn("remaining_tokens=", prompt)
             self.assertIn("可能会串台或不够准确", prompt)
             self.assertIn('"pin_ops": [', prompt)
             self.assertIn("</pin_board>", prompt)
             self.assertNotIn("{pins-view}", prompt)
+            self.assertNotIn("{pins-max}", prompt)
             self.assertNotIn("{cold-start-note}", prompt)
 
         self.assertNotIn("第一次摆出这块空板子", normal_prompt)

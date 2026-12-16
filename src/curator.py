@@ -47,6 +47,12 @@ def digest_max_tokens(*, cfg: Config | None = None) -> int:
     return int(mid.get("digest_max_tokens", mid.get("digest_max_chars", 1000)))
 
 
+def pins_max_tokens(*, cfg: Config | None = None) -> int:
+    """图钉板（所有活跃纸片 note 合计）的注入预算（token 估算值）。"""
+    mid = _midlayer_settings(cfg)
+    return int(mid.get("pins_max_tokens", pins.DEFAULT_PINS_MAX_TOKENS))
+
+
 def pins_enabled_for_room(room: str, *, cfg: Config | None = None) -> bool:
     """该房间是否启用夜间图钉板（由 settings.midlayer.pins_rooms 控制）。"""
     rooms = _midlayer_settings(cfg).get("pins_rooms")
@@ -119,6 +125,7 @@ def export_workbench(
     (dest / "tree-view.md").write_text(tree_view, encoding="utf-8")
 
     pins_on = pins_enabled_for_room(room, cfg=active_cfg)
+    pins_limit = pins_max_tokens(cfg=active_cfg)
     if pins_on:
         fresh_ids = treesnap.collect_fresh_card_ids(
             conn,
@@ -127,7 +134,9 @@ def export_workbench(
             fresh_after_night=last_success,
             fresh_from_success=True,
         )
-        pins_view = pins.render_pins_xml(conn, room, view, fresh_card_ids=fresh_ids)
+        pins_view = pins.render_pins_xml(
+            conn, room, view, fresh_card_ids=fresh_ids, max_tokens=pins_limit
+        )
         (dest / "pins-view.md").write_text(pins_view + "\n", encoding="utf-8")
     else:
         (dest / "pins-view.md").unlink(missing_ok=True)
@@ -139,6 +148,7 @@ def export_workbench(
         db_path=db_path,
         room=room,
         pins_enabled=pins_on,
+        pins_max_tokens=pins_limit,
     )
     return dest
 
@@ -312,9 +322,12 @@ def _render_pins_section(
     cold_block = _extract_prompt_block(raw, "冷启动补充") if cold_start else ""
     cold_note = f"\n\n{cold_block}" if cold_block else ""
     pins_view = _workbench_text(dest, "pins-view.md", fallback='<pins empty="true" />')
+    pins_max = str(pins_max_tokens(cfg=cfg))
     replacements = {
         "{pins-view}": pins_view,
         "{pins_view}": pins_view,
+        "{pins-max}": pins_max,
+        "{pins_max}": pins_max,
         "{cold-start-note}": cold_note,
         "{cold_start_note}": cold_note,
     }
@@ -399,6 +412,7 @@ def _validate_submission_dict(
     *,
     max_tokens: int,
     pins_on: bool,
+    pins_max: int = pins.DEFAULT_PINS_MAX_TOKENS,
 ) -> list[str]:
     errors = submitcheck.check(data, max_tokens=max_tokens)
     if errors or not isinstance(data, dict):
@@ -408,7 +422,11 @@ def _validate_submission_dict(
         if not pins_on:
             errors.append(f"房间 {room!r} 未启用图钉板，不能提交 pin_ops")
         else:
-            errors.extend(pins.validate_pin_ops(conn, room, parse_view(room), pin_ops))
+            errors.extend(
+                pins.validate_pin_ops(
+                    conn, room, parse_view(room), pin_ops, max_tokens=pins_max
+                )
+            )
     return errors
 
 
@@ -434,6 +452,7 @@ def run_curation(
     results = []
     failures: list[tuple[str, Exception]] = []
     limit_tokens = digest_max_tokens(cfg=active_cfg)
+    pins_limit_tokens = pins_max_tokens(cfg=active_cfg)
     for room in target_rooms:
         prompt = ""
         error_recorded = False
@@ -455,7 +474,12 @@ def run_curation(
                 _record_model_attempts(conn, run_id, room, prompt, model)
                 parsed = _read_submission(dest, max_tokens=limit_tokens)
                 if parsed is not None and _validate_submission_dict(
-                    conn, room, parsed, max_tokens=limit_tokens, pins_on=pins_on
+                    conn,
+                    room,
+                    parsed,
+                    max_tokens=limit_tokens,
+                    pins_on=pins_on,
+                    pins_max=pins_limit_tokens,
                 ):
                     parsed = None
                 if parsed is None:
@@ -477,14 +501,24 @@ def run_curation(
                 _record_model_attempts(conn, run_id, room, prompt, model)
                 parsed = _read_submission(dest, max_tokens=limit_tokens)
                 if parsed is not None and _validate_submission_dict(
-                    conn, room, parsed, max_tokens=limit_tokens, pins_on=pins_on
+                    conn,
+                    room,
+                    parsed,
+                    max_tokens=limit_tokens,
+                    pins_on=pins_on,
+                    pins_max=pins_limit_tokens,
                 ):
                     parsed = None
                 submitted = parsed is not None
                 if not submitted:
                     parsed = _parse_output(raw)
                     errors = _validate_submission_dict(
-                        conn, room, parsed, max_tokens=limit_tokens, pins_on=pins_on
+                        conn,
+                        room,
+                        parsed,
+                        max_tokens=limit_tokens,
+                        pins_on=pins_on,
+                        pins_max=pins_limit_tokens,
                     )
                     if errors:
                         record_model_call(
@@ -801,6 +835,7 @@ def export_curate_job(
         "model": profile.model,
         "workbench_dir": str(dest),
         "max_tokens": limit_tokens,
+        "pins_max_tokens": pins_max_tokens(cfg=active_cfg),
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
     _atomic_write_text(prompt_path, prompt_body + queue_footer)
@@ -866,6 +901,7 @@ def import_curate_jobs(
                 night = str(meta["night"])
                 model_name = str(meta.get("model") or meta.get("profile") or "queue")
                 limit_tokens = int(meta.get("max_tokens") or digest_max_tokens(cfg=active_cfg))
+                pins_limit_tokens = int(meta.get("pins_max_tokens") or pins_max_tokens(cfg=active_cfg))
             except (ValueError, KeyError, TypeError) as exc:
                 failed.append({"job_id": file_job_id, "error": f"invalid curate metadata: {exc}"})
                 continue
@@ -884,7 +920,12 @@ def import_curate_jobs(
             parsed = _parse_output(raw_text)
             pins_on = pins_enabled_for_room(room, cfg=active_cfg)
             errors = _validate_submission_dict(
-                conn, room, parsed, max_tokens=limit_tokens, pins_on=pins_on
+                conn,
+                room,
+                parsed,
+                max_tokens=limit_tokens,
+                pins_on=pins_on,
+                pins_max=pins_limit_tokens,
             )
             run_id = _run_id_for(model_name, room)
 

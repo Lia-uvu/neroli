@@ -107,6 +107,7 @@ sys.path.insert(0, {src!r})
 import submitcheck  # noqa: E402
 
 PINS_ENABLED = {pins_enabled!r}
+PINS_MAX_TOKENS = {pins_max_tokens}
 DB_PATH = {db_path!r}
 ROOM = {room!r}
 
@@ -122,6 +123,7 @@ def main():
         print(f"REJECTED: 不是合法 JSON（{{e}}）")
         return 1
     errors = submitcheck.check(data, max_tokens={max_tokens})
+    pins_note = ""
     if not errors and PINS_ENABLED and DB_PATH and ROOM and data.get("pin_ops"):
         import pins  # noqa: E402
         import policy  # noqa: E402
@@ -130,7 +132,20 @@ def main():
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON")
         try:
-            errors.extend(pins.validate_pin_ops(conn, ROOM, policy.parse_view(ROOM), data.get("pin_ops")))
+            errors.extend(
+                pins.validate_pin_ops(
+                    conn,
+                    ROOM,
+                    policy.parse_view(ROOM),
+                    data.get("pin_ops"),
+                    max_tokens=PINS_MAX_TOKENS,
+                )
+            )
+            if not errors:
+                pin_count, pin_tokens = pins.board_usage_after_ops(
+                    conn, ROOM, data.get("pin_ops")
+                )
+                pins_note = f"，图钉板 {{pin_count}} 枚约 {{pin_tokens}}/{{PINS_MAX_TOKENS}} token"
         finally:
             conn.close()
     if errors:
@@ -140,7 +155,7 @@ def main():
         return 1
     (HERE / "submission.json").write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
-    print(f"PASS: {{submitcheck.summary(data)}}。已提交。")
+    print(f"PASS: {{submitcheck.summary(data)}}{{pins_note}}。已提交。")
     return 0
 
 
@@ -194,6 +209,7 @@ def write_curator_submit(
     db_path: Path | None = None,
     room: str | None = None,
     pins_enabled: bool = False,
+    pins_max_tokens: int = 800,
 ) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
     tool = dest / "submit"
@@ -203,6 +219,7 @@ def write_curator_submit(
             src=str(SRC_DIR.resolve()),
             max_tokens=max_tokens,
             pins_enabled=bool(pins_enabled),
+            pins_max_tokens=int(pins_max_tokens),
             db_path=db_str,
             room=room or "",
         ),
