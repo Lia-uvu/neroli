@@ -956,10 +956,20 @@ def _run_curate_stage(
                     continue
                 via = "submit" if r.get("submitted") else "stdout-fallback"
                 rc = f" [recall={r['recall_calls']}]" if "recall_calls" in r else ""
+                po = r.get("pin_ops") or {}
+                po_str = (
+                    f" [pins +{po.get('added', 0)}/~{po.get('updated', 0)}/-{po.get('removed', 0)}]"
+                    if any(po.values())
+                    else ""
+                )
                 fb = f" [+feedback {r['feedback_chars']}字]" if r.get("feedback_chars") else ""
-                print(f"curate {r['room']}: digest {r['digest_chars']}字 [{via}]{rc}{fb}")
+                print(f"curate {r['room']}: digest {r['digest_chars']}字 [{via}]{rc}{po_str}{fb}")
 
+        cold_start = bool(getattr(args, "cold_start", False))
+        room_filter = getattr(args, "room", None)
         target_rooms = curator.curate_rooms(cfg=cfg)
+        if room_filter:
+            target_rooms = [r for r in target_rooms if r == room_filter]
         provider_override = getattr(args, "provider", None)
         explicit_queue_dir = getattr(args, "queue_dir", None)
         sync_rooms: list[str] = []
@@ -985,6 +995,7 @@ def _run_curate_stage(
                         db_path=args.db,
                         queue_dir=explicit_queue_dir,
                         cfg=cfg,
+                        cold_start=cold_start,
                     )
                 )
             except Exception as exc:
@@ -1000,6 +1011,7 @@ def _run_curate_stage(
                         db_path=args.db,
                         cfg=cfg,
                         rooms=sync_rooms,
+                        cold_start=cold_start,
                     )
                 )
             except curator.CurationError as exc:
@@ -1026,13 +1038,22 @@ def _run_curate_stage(
     if dry_run:
         print(
             treesnap.render_report(
-                conn, night=night, viewer=parse_view(args.context_room or "*")
+                conn,
+                night=night,
+                viewer=parse_view(args.context_room or "*"),
+                cold_start=bool(getattr(args, "cold_start", False)),
             )
         )
     if export_workbench:
         import curator
 
-        dests = curator.export_all_workbenches(conn, night=night, db_path=args.db, cfg=cfg)
+        dests = curator.export_all_workbenches(
+            conn,
+            night=night,
+            db_path=args.db,
+            cfg=cfg,
+            cold_start=bool(getattr(args, "cold_start", False)),
+        )
         for d in dests:
             print(f"workbench: {d}")
         if not dests:
@@ -1424,6 +1445,8 @@ def _run_subcommand(argv: list[str]) -> int:
     p_cur.add_argument("--queue-dir", type=Path, default=None)
     p_cur.add_argument("--night", default=None)
     p_cur.add_argument("--context-room", default=None)
+    p_cur.add_argument("--room", default=None, help="Only curate the specified room.")
+    p_cur.add_argument("--cold-start", action="store_true", help="Disable tree time decay and widen expansion for initial pin board setup.")
 
     # history
     p_hist = sub.add_parser("history", help="Query or render canonical conversation history.")

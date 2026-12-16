@@ -98,12 +98,17 @@ _CURATOR_SUBMIT_TEMPLATE = '''#!/usr/bin/env python3
 和逐条原因，改完重交。token 预算和字段都在这里审，交到 PASS 为止。
 """
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, {src!r})
 import submitcheck  # noqa: E402
+
+PINS_ENABLED = {pins_enabled!r}
+DB_PATH = {db_path!r}
+ROOM = {room!r}
 
 
 def main():
@@ -117,6 +122,17 @@ def main():
         print(f"REJECTED: 不是合法 JSON（{{e}}）")
         return 1
     errors = submitcheck.check(data, max_tokens={max_tokens})
+    if not errors and PINS_ENABLED and DB_PATH and ROOM and data.get("pin_ops"):
+        import pins  # noqa: E402
+        import policy  # noqa: E402
+
+        conn = sqlite3.connect(f"file:{{DB_PATH}}?mode=ro", uri=True, timeout=15)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        try:
+            errors.extend(pins.validate_pin_ops(conn, ROOM, policy.parse_view(ROOM), data.get("pin_ops")))
+        finally:
+            conn.close()
     if errors:
         print("REJECTED:")
         for e in errors:
@@ -171,11 +187,25 @@ if __name__ == "__main__":
 '''
 
 
-def write_curator_submit(dest: Path, max_tokens: int) -> Path:
+def write_curator_submit(
+    dest: Path,
+    max_tokens: int,
+    *,
+    db_path: Path | None = None,
+    room: str | None = None,
+    pins_enabled: bool = False,
+) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
     tool = dest / "submit"
+    db_str = str(db_path.resolve()) if db_path is not None else ""
     tool.write_text(
-        _CURATOR_SUBMIT_TEMPLATE.format(src=str(SRC_DIR.resolve()), max_tokens=max_tokens),
+        _CURATOR_SUBMIT_TEMPLATE.format(
+            src=str(SRC_DIR.resolve()),
+            max_tokens=max_tokens,
+            pins_enabled=bool(pins_enabled),
+            db_path=db_str,
+            room=room or "",
+        ),
         encoding="utf-8",
     )
     _make_executable(tool)

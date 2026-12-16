@@ -54,7 +54,7 @@ DOMAINS: dict[str, frozenset[str]] = {
         "salience",
     }),
     "context": frozenset({"context", "last24", "summarycheck"}),
-    "midlayer": frozenset({"treesnap", "curator", "submitcheck", "tempo"}),
+    "midlayer": frozenset({"treesnap", "curator", "submitcheck", "tempo", "pins"}),
     "search": frozenset({"retrieval", "history", "mcp_server"}),
 }
 

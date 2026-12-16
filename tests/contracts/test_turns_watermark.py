@@ -397,6 +397,28 @@ class TurnsWatermarkTest(unittest.TestCase):
                 conn.execute(
                     "INSERT INTO card_salience (card_id, salience, is_key, key_scope) VALUES ('c#2', 1.0, 1, 'bad')"
                 )
+
+            mig20 = (
+                ROOT / "migrations" / "020-curator-pins.sql"
+            ).read_text(encoding="utf-8")
+            conn.executescript(mig20)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 20)
+            conn.execute(
+                "INSERT INTO curator_pins (pin_id, room, note, created_night, updated_night) "
+                "VALUES ('p1', 'greenhouse', 'long-term note', '2026-12-16', '2026-12-16')"
+            )
+            conn.execute(
+                "INSERT INTO curator_pin_cards (room, pin_id, card_id, added_night) "
+                "VALUES ('greenhouse', 'p1', 'c#1', '2026-12-16')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO curator_pins (pin_id, room, note, status, created_night, updated_night) "
+                    "VALUES ('p2', 'greenhouse', 'bad', 'deleted', '2026-12-16', '2026-12-16')"
+                )
+            conn.commit()
+            self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             conn.close()
 
             checked = db.connect(db_path)

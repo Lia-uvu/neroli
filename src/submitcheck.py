@@ -15,7 +15,7 @@ import re
 DIGEST_MAX_TOKENS = 1000
 # 校验比 prompt 里告知的上限放宽 20%：本地估算和真实分词器有出入，余地给分词器
 TOKEN_SLACK = 1.2
-ALLOWED_KEYS = {"digest", "feedback"}
+ALLOWED_KEYS = {"digest", "feedback", "pin_ops"}
 
 _CJK = re.compile(r"[　-〿㐀-䶿一-鿿豈-﫿＀-￯]")
 
@@ -28,6 +28,59 @@ def estimate_tokens(text: str) -> int:
     return cjk + math.ceil(rest / 4)
 
 
+def _is_nonempty_str(val: object) -> bool:
+    return isinstance(val, str) and bool(val.strip())
+
+
+def _check_card_list(val: object, field: str, idx: int) -> list[str]:
+    if not isinstance(val, list) or not all(_is_nonempty_str(x) for x in val):
+        return [f"pin_ops[{idx}].{field} 必须是非空字符串列表"]
+    return []
+
+
+def _check_pin_ops(pin_ops: object) -> list[str]:
+    if pin_ops is None:
+        return []
+    if not isinstance(pin_ops, list):
+        return ["pin_ops 必须是列表（没有改动可省略或填 []）"]
+    errors: list[str] = []
+    for idx, entry in enumerate(pin_ops, start=1):
+        if not isinstance(entry, dict):
+            errors.append(f"pin_ops[{idx}] 必须是 JSON 对象")
+            continue
+        op = entry.get("op")
+        if op == "add":
+            if not _is_nonempty_str(entry.get("note")):
+                errors.append(f"pin_ops[{idx}] (add) 需要非空字符串 note")
+            cards = entry.get("cards")
+            if not isinstance(cards, list) or not cards or not all(_is_nonempty_str(x) for x in cards):
+                errors.append(f"pin_ops[{idx}] (add) 需要至少一个非空 card_id 的 cards 列表")
+        elif op == "update":
+            if not _is_nonempty_str(entry.get("id")):
+                errors.append(f"pin_ops[{idx}] (update) 需要非空字符串 id")
+            has_change = False
+            if "note" in entry and entry["note"] is not None:
+                if not _is_nonempty_str(entry["note"]):
+                    errors.append(f"pin_ops[{idx}].note 必须是非空字符串")
+                else:
+                    has_change = True
+            for field in ("add_cards", "remove_cards"):
+                if field in entry and entry[field] is not None:
+                    errs = _check_card_list(entry[field], field, idx)
+                    if errs:
+                        errors.extend(errs)
+                    elif entry[field]:
+                        has_change = True
+            if not has_change:
+                errors.append(f"pin_ops[{idx}] (update) 至少要改 note / add_cards / remove_cards 之一")
+        elif op == "remove":
+            if not _is_nonempty_str(entry.get("id")):
+                errors.append(f"pin_ops[{idx}] (remove) 需要非空字符串 id")
+        else:
+            errors.append(f"pin_ops[{idx}].op 必须是 add / update / remove")
+    return errors
+
+
 def check(data: object, max_tokens: int = DIGEST_MAX_TOKENS) -> list[str]:
     """校验一份提交，返回错误列表（空列表 = 通过）。"""
     if not isinstance(data, dict):
@@ -36,7 +89,7 @@ def check(data: object, max_tokens: int = DIGEST_MAX_TOKENS) -> list[str]:
 
     unknown = set(data) - ALLOWED_KEYS
     if unknown:
-        errors.append(f"不认识的字段：{', '.join(sorted(unknown))}（只收 digest / 可选 feedback）")
+        errors.append(f"不认识的字段：{', '.join(sorted(unknown))}（只收 digest / 可选 pin_ops / 可选 feedback）")
 
     digest = data.get("digest")
     if not isinstance(digest, str) or not digest.strip():
@@ -53,6 +106,9 @@ def check(data: object, max_tokens: int = DIGEST_MAX_TOKENS) -> list[str]:
     if "feedback" in data and data["feedback"] is not None and not isinstance(data["feedback"], str):
         errors.append("feedback 必须是字符串（没有可不填）")
 
+    if "pin_ops" in data:
+        errors.extend(_check_pin_ops(data["pin_ops"]))
+
     return errors
 
 
@@ -60,6 +116,9 @@ def summary(data: dict) -> str:
     """通过后的一行回执，让模型确认提交内容和它想的一致。"""
     digest = (data.get("digest") or "").strip()
     msg = f"digest 约 {estimate_tokens(digest)} token"
+    pin_ops = data.get("pin_ops")
+    if isinstance(pin_ops, list) and pin_ops:
+        msg += f"，含 {len(pin_ops)} 条 pin_ops"
     raw_fb = data.get("feedback")
     if isinstance(raw_fb, str) and raw_fb.strip():
         msg += f"，附带 feedback（{len(raw_fb.strip())} 字）"

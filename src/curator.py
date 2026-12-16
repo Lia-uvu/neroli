@@ -19,6 +19,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 import config
+import pins
 import policy
 import submitcheck
 import timefmt
@@ -31,6 +32,7 @@ from policy import Field, parse_view
 
 CURATOR_DIR = MEMORY / "data" / "curator"
 PROMPT_FILE = MEMORY / "prompts" / "night-curator.md"
+PIN_BOARD_PROMPT_FILE = MEMORY / "prompts" / "pin-board.md"
 STRUCTURE_FILE = MEMORY / "prompts" / "structure.md"
 
 
@@ -43,6 +45,14 @@ def digest_max_tokens(*, cfg: Config | None = None) -> int:
     """digest 的注入预算（token 估算值）。提交门、落盘裁剪、prompt 告知共用一处。"""
     mid = _midlayer_settings(cfg)
     return int(mid.get("digest_max_tokens", mid.get("digest_max_chars", 1000)))
+
+
+def pins_enabled_for_room(room: str, *, cfg: Config | None = None) -> bool:
+    """该房间是否启用夜间图钉板（由 settings.midlayer.pins_rooms 控制）。"""
+    rooms = _midlayer_settings(cfg).get("pins_rooms")
+    if not isinstance(rooms, (list, tuple, set)):
+        return False
+    return room in {str(r).strip() for r in rooms if isinstance(r, str) and r.strip()}
 
 
 def curate_rooms(*, cfg: Config | None = None) -> list[str]:
@@ -80,6 +90,7 @@ def export_workbench(
     db_path: Path = DB,
     *,
     cfg: Config | None = None,
+    cold_start: bool = False,
 ) -> Path:
     """导出一个房间的工作台到 data/curator/<night>/<room>/，返回目录。"""
     active_cfg = cfg or config.load()
@@ -96,16 +107,39 @@ def export_workbench(
         (dest / stale).unlink(missing_ok=True)
 
     view = parse_view(room)
+    last_success = _last_digest_night(conn, room, night)
     tree_view = treesnap.render_report(
         conn,
         night=night,
         viewer=view,
-        fresh_after_night=_last_digest_night(conn, room, night),
+        fresh_after_night=last_success,
         fresh_from_success=True,
+        cold_start=cold_start,
     )
     (dest / "tree-view.md").write_text(tree_view, encoding="utf-8")
+
+    pins_on = pins_enabled_for_room(room, cfg=active_cfg)
+    if pins_on:
+        fresh_ids = treesnap.collect_fresh_card_ids(
+            conn,
+            night=night,
+            viewer=view,
+            fresh_after_night=last_success,
+            fresh_from_success=True,
+        )
+        pins_view = pins.render_pins_xml(conn, room, view, fresh_card_ids=fresh_ids)
+        (dest / "pins-view.md").write_text(pins_view + "\n", encoding="utf-8")
+    else:
+        (dest / "pins-view.md").unlink(missing_ok=True)
+
     workbench.write_recall_wrapper(dest, db_path, room)
-    workbench.write_curator_submit(dest, digest_max_tokens(cfg=active_cfg))
+    workbench.write_curator_submit(
+        dest,
+        digest_max_tokens(cfg=active_cfg),
+        db_path=db_path,
+        room=room,
+        pins_enabled=pins_on,
+    )
     return dest
 
 
@@ -115,12 +149,18 @@ def export_all_workbenches(
     db_path: Path = DB,
     *,
     cfg: Config | None = None,
+    cold_start: bool = False,
 ) -> list[Path]:
     """对所有启用的房间导出工作台，并清理过期夜。返回导出的目录列表。"""
     active_cfg = cfg or config.load()
     night = night or treesnap.tonight_night(cfg=active_cfg)
     rooms = curate_rooms(cfg=active_cfg)
-    dests = [export_workbench(conn, room, night, db_path, cfg=active_cfg) for room in rooms]
+    dests = [
+        export_workbench(
+            conn, room, night, db_path, cfg=active_cfg, cold_start=cold_start
+        )
+        for room in rooms
+    ]
     cleanup_old_workbenches(cfg=active_cfg)
     return dests
 
@@ -248,8 +288,48 @@ def _render_room_context(room: str, persona: str, *, cfg: Config) -> str:
     return "\n\n".join(sections)
 
 
+def _extract_prompt_block(text: str, heading: str) -> str:
+    """从 prompt markdown 文件的指定二级标题下提取代码围栏内容（支持 3 个及以上反引号）。"""
+    m = re.search(
+        rf"^##\s*{re.escape(heading)}\b[^\n]*\n(?:[^\n]*\n)*?(`{{3,}})[^\n]*\n(.*?)\n\1(?=\s*$|\s*\n)",
+        text,
+        re.S | re.M,
+    )
+    return m.group(2).strip() if m else ""
+
+
+def _render_pins_section(
+    room: str, dest: Path, *, cfg: Config, cold_start: bool = False
+) -> str:
+    if not pins_enabled_for_room(room, cfg=cfg):
+        return ""
+    if not PIN_BOARD_PROMPT_FILE.is_file():
+        raise FileNotFoundError(f"missing pin board prompt file: {PIN_BOARD_PROMPT_FILE}")
+    raw = PIN_BOARD_PROMPT_FILE.read_text(encoding="utf-8")
+    template = _extract_prompt_block(raw, "当前运行prompt版本")
+    if not template:
+        raise ValueError(f"missing '当前运行prompt版本' block in {PIN_BOARD_PROMPT_FILE}")
+    cold_block = _extract_prompt_block(raw, "冷启动补充") if cold_start else ""
+    cold_note = f"\n\n{cold_block}" if cold_block else ""
+    pins_view = _workbench_text(dest, "pins-view.md", fallback='<pins empty="true" />')
+    replacements = {
+        "{pins-view}": pins_view,
+        "{pins_view}": pins_view,
+        "{cold-start-note}": cold_note,
+        "{cold_start_note}": cold_note,
+    }
+    pattern = re.compile("|".join(re.escape(k) for k in replacements))
+    body = pattern.sub(lambda m: replacements[m.group(0)], template)
+    return body + "\n\n"
+
+
 def _fill_prompt(
-    room: str, night: str, dest: Path, *, cfg: Config | None = None
+    room: str,
+    night: str,
+    dest: Path,
+    *,
+    cfg: Config | None = None,
+    cold_start: bool = False,
 ) -> str:
     active_cfg = cfg or config.load()
     persona = read_persona_text(_agent_persona_file(room, cfg=active_cfg))
@@ -258,6 +338,7 @@ def _fill_prompt(
     long_term = _render_long_term(room, cfg=active_cfg)
     summary_last24 = _render_summary_last24(room, cfg=active_cfg)
     tree_view = _workbench_text(dest, "tree-view.md")
+    pins_section = _render_pins_section(room, dest, cfg=active_cfg, cold_start=cold_start)
     settings = active_cfg.settings or load_settings()
     template = fill_username(_prompt_template(), settings=settings)
     max_tok = str(digest_max_tokens(cfg=active_cfg))
@@ -274,6 +355,8 @@ def _fill_prompt(
         "{long_term}": long_term,
         "{summary-last-24}": summary_last24,
         "{summary_last_24}": summary_last24,
+        "{pins-section}": pins_section,
+        "{pins_section}": pins_section,
         "{tree-view}": tree_view,
         "{tree_view}": tree_view,
         "{recall-tools}": recall_tools,
@@ -309,6 +392,26 @@ class CurationError(RuntimeError):
         self.failures = failures
 
 
+def _validate_submission_dict(
+    conn: sqlite3.Connection,
+    room: str,
+    data: object,
+    *,
+    max_tokens: int,
+    pins_on: bool,
+) -> list[str]:
+    errors = submitcheck.check(data, max_tokens=max_tokens)
+    if errors or not isinstance(data, dict):
+        return errors
+    pin_ops = data.get("pin_ops")
+    if pin_ops:
+        if not pins_on:
+            errors.append(f"房间 {room!r} 未启用图钉板，不能提交 pin_ops")
+        else:
+            errors.extend(pins.validate_pin_ops(conn, room, parse_view(room), pin_ops))
+    return errors
+
+
 def run_curation(
     conn: sqlite3.Connection,
     model_factory: Callable[..., ModelRunner],
@@ -317,6 +420,7 @@ def run_curation(
     *,
     cfg: Config | None = None,
     rooms: Sequence[str] | None = None,
+    cold_start: bool = False,
 ) -> list[dict]:
     """每房间一次 agent 调用：看树 → 带 persona 推理并下钻 → 重写 digest。"""
     active_cfg = cfg or config.load()
@@ -334,18 +438,26 @@ def run_curation(
         prompt = ""
         error_recorded = False
         try:
-            n_fresh = fresh_card_count(conn, room, night)
-            if not n_fresh:
-                results.append({"room": room, "skipped": "no-fresh-cards"})
-                continue
-            dest = export_workbench(conn, room, night, db_path, cfg=active_cfg)
+            if not cold_start:
+                n_fresh = fresh_card_count(conn, room, night)
+                if not n_fresh:
+                    results.append({"room": room, "skipped": "no-fresh-cards"})
+                    continue
+            pins_on = pins_enabled_for_room(room, cfg=active_cfg)
+            dest = export_workbench(
+                conn, room, night, db_path, cfg=active_cfg, cold_start=cold_start
+            )
             model = model_factory(str(dest), room=room) if accepts_room else model_factory(str(dest))
-            prompt = _fill_prompt(room, night, dest, cfg=active_cfg)
+            prompt = _fill_prompt(room, night, dest, cfg=active_cfg, cold_start=cold_start)
             try:
                 raw = model.run(prompt)
             except Exception as error:
                 _record_model_attempts(conn, run_id, room, prompt, model)
                 parsed = _read_submission(dest, max_tokens=limit_tokens)
+                if parsed is not None and _validate_submission_dict(
+                    conn, room, parsed, max_tokens=limit_tokens, pins_on=pins_on
+                ):
+                    parsed = None
                 if parsed is None:
                     record_model_call(
                         conn,
@@ -364,10 +476,16 @@ def run_curation(
             else:
                 _record_model_attempts(conn, run_id, room, prompt, model)
                 parsed = _read_submission(dest, max_tokens=limit_tokens)
+                if parsed is not None and _validate_submission_dict(
+                    conn, room, parsed, max_tokens=limit_tokens, pins_on=pins_on
+                ):
+                    parsed = None
                 submitted = parsed is not None
                 if not submitted:
                     parsed = _parse_output(raw)
-                    errors = submitcheck.check(parsed, max_tokens=limit_tokens)
+                    errors = _validate_submission_dict(
+                        conn, room, parsed, max_tokens=limit_tokens, pins_on=pins_on
+                    )
                     if errors:
                         record_model_call(
                             conn,
@@ -384,6 +502,11 @@ def run_curation(
                             "curator produced no valid submission: " + "; ".join(errors)
                         )
             record_model_call(conn, run_id, f"curate:{room}", prompt, raw, parsed, session_id=room)
+            pin_counts = (
+                pins.apply_pin_ops(conn, room, night, parsed.get("pin_ops"))
+                if pins_on and parsed.get("pin_ops")
+                else {"added": 0, "updated": 0, "removed": 0}
+            )
             digest = _limit_digest(parsed.get("digest") or "", max_tokens=limit_tokens)
             if digest:
                 _write_digest(conn, room, night, digest, model.name, cfg=active_cfg)
@@ -398,6 +521,8 @@ def run_curation(
                 "submitted": submitted,
                 "recall_calls": workbench.count_recall_calls(dest),
             }
+            if any(pin_counts.values()):
+                entry["pin_ops"] = pin_counts
             if feedback:
                 entry["feedback_chars"] = len(feedback)
             results.append(entry)
@@ -632,13 +757,16 @@ def export_curate_job(
     db_path: Path = DB,
     queue_dir: Path | None = None,
     cfg: Config | None = None,
+    cold_start: bool = False,
 ) -> dict[str, Any]:
     """Export one room's nightly curation prompt and workbench metadata to a queue directory."""
     active_cfg = cfg or config.load()
-    if not fresh_card_count(conn, room, night):
+    if not cold_start and not fresh_card_count(conn, room, night):
         return {"room": room, "skipped": "no-fresh-cards"}
 
-    dest = export_workbench(conn, room, night, db_path, cfg=active_cfg)
+    dest = export_workbench(
+        conn, room, night, db_path, cfg=active_cfg, cold_start=cold_start
+    )
     qdir = queue_dir or profile.queue_dir
     if qdir is None:
         raise ValueError(f"no queue_dir configured for profile {profile.name!r}")
@@ -650,13 +778,18 @@ def export_curate_job(
     result_path = qdir / f"{job_id}.json"
     limit_tokens = digest_max_tokens(cfg=active_cfg)
 
-    prompt_body = _fill_prompt(room, night, dest, cfg=active_cfg)
+    prompt_body = _fill_prompt(room, night, dest, cfg=active_cfg, cold_start=cold_start)
+    pins_hint = (
+        "（如有改动图钉板可附带 `\"pin_ops\"`）"
+        if pins_enabled_for_room(room, cfg=active_cfg)
+        else ""
+    )
     queue_footer = (
         "\n\n---\n\n"
         "<queue_output>\n"
         f"- 工作台目录：`{dest}`（内含 `tree-view.md`、只读 `./recall` 和门禁 `./submit`）。\n"
         f"- 如需核实旧卡细节，请先在 `{dest}` 下运行 `./recall ...`。\n"
-        f"- 完成后（可选先在 `{dest}` 跑 `./submit` 验证），务必把最终 JSON（`{{\"digest\": \"...\"}}`，若有顺手反馈可加可选字段 `\"feedback\"`）写入 `{result_path}`（UTF-8；支持裸 JSON 或 ```json 代码块）。\n"
+        f"- 完成后（可选先在 `{dest}` 跑 `./submit` 验证），务必把最终 JSON（`{{\"digest\": \"...\"}}`{pins_hint}，若有顺手反馈可加可选字段 `\"feedback\"`）写入 `{result_path}`（UTF-8；支持裸 JSON 或 ```json 代码块）。\n"
         "</queue_output>\n"
     )
     meta = {
@@ -749,7 +882,10 @@ def import_curate_jobs(
                 else f"curate={night}:{room}"
             )
             parsed = _parse_output(raw_text)
-            errors = submitcheck.check(parsed, max_tokens=limit_tokens)
+            pins_on = pins_enabled_for_room(room, cfg=active_cfg)
+            errors = _validate_submission_dict(
+                conn, room, parsed, max_tokens=limit_tokens, pins_on=pins_on
+            )
             run_id = _run_id_for(model_name, room)
 
             if errors:
@@ -774,6 +910,11 @@ def import_curate_jobs(
                 continue
 
             try:
+                pin_counts = (
+                    pins.apply_pin_ops(conn, room, night, parsed.get("pin_ops"))
+                    if pins_on and parsed.get("pin_ops")
+                    else {"added": 0, "updated": 0, "removed": 0}
+                )
                 digest = _limit_digest(parsed.get("digest") or "", max_tokens=limit_tokens)
                 if digest:
                     _write_digest(conn, room, night, digest, f"queue:{model_name}", cfg=active_cfg)
@@ -814,6 +955,8 @@ def import_curate_jobs(
                 "digest_chars": len(digest),
                 "model": model_name,
             }
+            if any(pin_counts.values()):
+                item["pin_ops"] = pin_counts
             if feedback:
                 item["feedback_chars"] = len(feedback)
             imported.append(item)

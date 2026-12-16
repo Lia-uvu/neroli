@@ -44,7 +44,7 @@
 但自动展开只是参考，算法可能只能反映大致分布；对话过程和自动出卡环节也都可能混进幻觉，你此刻有全局视角，拿不准或想确认的地方随时用 `./recall` 核实。
 </your_materials>
 
-<tree>
+{pins-section}<tree>
 {tree-view}
 </tree>
 

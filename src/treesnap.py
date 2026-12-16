@@ -307,6 +307,65 @@ def _load_access_events(conn: sqlite3.Connection) -> dict[str, list[tuple[str, s
     return out
 
 
+def _fresh_baseline_state(
+    conn: sqlite3.Connection,
+    night: str,
+    fresh_after_night: str | None,
+    fresh_from_success: bool,
+    now_utc: dt.datetime,
+) -> tuple[str | None, set[str] | None, str]:
+    """确定 fresh 卡判定基准：(fresh_baseline_night, baseline_card_ids, since_cutoff)。"""
+    prev = prev_night(conn, night)
+    fresh_baseline = (
+        fresh_after_night if fresh_from_success else (fresh_after_night or prev)
+    )
+    baseline_card_ids: set[str] | None = None
+    if fresh_baseline:
+        has_snap = conn.execute(
+            "SELECT 1 FROM tree_snapshots WHERE night = ? LIMIT 1",
+            (fresh_baseline,),
+        ).fetchone()
+        if has_snap is not None:
+            snap_rows = conn.execute(
+                "SELECT DISTINCT card_id FROM tree_snapshot_members WHERE night = ? AND role = 'primary'",
+                (fresh_baseline,),
+            ).fetchall()
+            baseline_card_ids = {r["card_id"] for r in snap_rows}
+
+    since_cutoff = (
+        _fresh_cutoff(fresh_baseline)
+        if fresh_baseline
+        else (now_utc - dt.timedelta(hours=48)).isoformat()
+    )
+    return fresh_baseline, baseline_card_ids, since_cutoff
+
+
+def collect_fresh_card_ids(
+    conn: sqlite3.Connection,
+    night: str | None = None,
+    viewer: View = View.ALL,
+    fresh_after_night: str | None = None,
+    fresh_from_success: bool = False,
+    *,
+    now: dt.datetime | None = None,
+) -> set[str]:
+    """按与 render_report 完全一致的口径，返回当前视角下本轮新卡 ID 集合。"""
+    night = night or tonight_night()
+    now_utc = _parse_utc(now.isoformat()) if now is not None else dt.datetime.now(dt.UTC)
+    assert now_utc is not None
+    _, baseline_card_ids, since_cutoff = _fresh_baseline_state(
+        conn, night, fresh_after_night, fresh_from_success, now_utc
+    )
+    vis_sql, vis_params = policy.where(viewer, Field.CARD_ROW, "c")
+    rows = conn.execute(
+        f"SELECT c.card_id, c.timestamp FROM cards c WHERE {vis_sql}",
+        vis_params,
+    ).fetchall()
+    if baseline_card_ids is not None:
+        return {r["card_id"] for r in rows if r["card_id"] not in baseline_card_ids}
+    return {r["card_id"] for r in rows if (r["timestamp"] or "") >= since_cutoff}
+
+
 def render_report(
     conn: sqlite3.Connection,
     night: str | None = None,
@@ -314,6 +373,7 @@ def render_report(
     fresh_after_night: str | None = None,
     fresh_from_success: bool = False,
     *,
+    cold_start: bool = False,
     now: dt.datetime | None = None,
 ) -> str:
     """多尺度海马体全景树：幂律时间衰减 + 7日局部高峰 + 同期共爆树割 + 亲历加权 + 远近景深虚化。"""
@@ -376,25 +436,8 @@ def render_report(
     card_entities = _load_visible_card_entities(conn, viewer)
     acc_by_card = _load_access_events(conn)
 
-    prev = prev_night(conn, night)
-    fresh_baseline = fresh_after_night if fresh_from_success else (fresh_after_night or prev)
-    baseline_card_ids: set[str] | None = None
-    if fresh_baseline:
-        has_snap = conn.execute(
-            "SELECT 1 FROM tree_snapshots WHERE night = ? LIMIT 1",
-            (fresh_baseline,),
-        ).fetchone()
-        if has_snap is not None:
-            snap_rows = conn.execute(
-                "SELECT DISTINCT card_id FROM tree_snapshot_members WHERE night = ? AND role = 'primary'",
-                (fresh_baseline,),
-            ).fetchall()
-            baseline_card_ids = {r["card_id"] for r in snap_rows}
-
-    since_cutoff = (
-        _fresh_cutoff(fresh_baseline)
-        if fresh_baseline
-        else (now_utc - dt.timedelta(hours=48)).isoformat()
+    fresh_baseline, baseline_card_ids, since_cutoff = _fresh_baseline_state(
+        conn, night, fresh_after_night, fresh_from_success, now_utc
     )
 
     def is_fresh_card(c: dict[str, Any]) -> bool:
@@ -474,7 +517,10 @@ def render_report(
                 best_peak_age = ai
                 best_peak_date = _local_date(cards[i].get("timestamp"))
 
-        act_w = sum(w * ((1.0 + a / 10.0) ** -0.45) for w, a in zip(ws, ages))
+        if cold_start:
+            act_w = sum(ws)
+        else:
+            act_w = sum(w * ((1.0 + a / 10.0) ** -0.45) for w, a in zip(ws, ages))
         read_cnt = 0
         act_r = 0.0
         latest_read_age = 9999.0
@@ -493,9 +539,13 @@ def render_report(
                     )
                     else 0.6
                 )
-                act_r += rw * ((1.0 + ra / 10.0) ** -0.45)
+                act_r += rw if cold_start else rw * ((1.0 + ra / 10.0) ** -0.45)
 
-        peak_decayed = best_peak * ((1.0 + best_peak_age / 21.0) ** -0.35)
+        peak_decayed = (
+            best_peak
+            if cold_start
+            else best_peak * ((1.0 + best_peak_age / 21.0) ** -0.35)
+        )
         has_unscored = any(c["salience"] is None for c in cards)
         backbone = 1.0 if (key_cnt > 0 or has_unscored or len(cards) < 4) else 0.7
         burst = best_peak / max(sum(ws), 1e-6)
@@ -600,8 +650,12 @@ def render_report(
         blocked.update(descendants(cid))
 
     n_u = len(units)
-    strong_n = min(n_u, max(14, min(28, round(n_u * 0.14))))
-    mid_n = min(n_u - strong_n, max(16, min(32, round(n_u * 0.16))))
+    if cold_start:
+        strong_n = min(n_u, max(20, min(40, round(n_u * 0.20))))
+        mid_n = min(n_u - strong_n, max(24, min(60, round(n_u * 0.30))))
+    else:
+        strong_n = min(n_u, max(14, min(28, round(n_u * 0.14))))
+        mid_n = min(n_u - strong_n, max(16, min(32, round(n_u * 0.16))))
     unit_tier: dict[str, str] = {}
     for idx, u in enumerate(units):
         if idx < strong_n:
@@ -977,12 +1031,20 @@ def _main() -> None:
     ap.add_argument("--report", action="store_true", help="打印多尺度海马体全景树")
     ap.add_argument("--night", default=None, help="指定夜（默认今夜本地日期）")
     ap.add_argument("--viewer", default="*", help="房间视角（房间名、逗号分隔或 *）")
+    ap.add_argument("--cold-start", action="store_true", help="去除时间衰减并放宽展开，用于首次建档")
     args = ap.parse_args()
     conn = connect()
     if args.snapshot:
         print(snapshot(conn, night=args.night))
     if args.report or not args.snapshot:
-        print(render_report(conn, night=args.night, viewer=parse_view(args.viewer)))
+        print(
+            render_report(
+                conn,
+                night=args.night,
+                viewer=parse_view(args.viewer),
+                cold_start=args.cold_start,
+            )
+        )
 
 
 if __name__ == "__main__":

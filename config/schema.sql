@@ -1,3 +1,4 @@
+-- schema v20（2026-12-16，每房间动态图钉板 curator_pins + curator_pin_cards）
 -- schema v19（2026-12-13，card_salience 新增 key_scope，区分公开层与 private 层关键卡）
 -- schema v18（2026-11-27，Phase 2 Step 1：清理 source_sessions，新增 source_cursors / nodes 水位 / conversation_nodes_fts / card_nodes_node_idx）
 -- schema v17（2026-11-27，移除 constants 篮子，midlayer 收敛为纯 digest）
@@ -30,7 +31,7 @@
 -- 暂未含（待设计）：profile 画像注入层；embedding 向量索引。
 
 PRAGMA journal_mode = WAL;
-PRAGMA user_version = 19;
+PRAGMA user_version = 20;
 
 CREATE TABLE IF NOT EXISTS pipeline_runs (
   id TEXT PRIMARY KEY,
@@ -397,6 +398,30 @@ CREATE TABLE IF NOT EXISTS digests (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (night, room)
 );
+
+-- 动态图钉板（v20）：每房间独立维护的长期线索锚点，绑定永久 card_id 集合，解耦夜间重聚类。
+CREATE TABLE IF NOT EXISTS curator_pins (
+  pin_id        TEXT NOT NULL,
+  room          TEXT NOT NULL,
+  note          TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
+  created_night TEXT NOT NULL,
+  updated_night TEXT NOT NULL,
+  PRIMARY KEY (room, pin_id)
+);
+CREATE INDEX IF NOT EXISTS curator_pins_room_status_idx
+  ON curator_pins(room, status, updated_night DESC);
+
+CREATE TABLE IF NOT EXISTS curator_pin_cards (
+  room        TEXT NOT NULL,
+  pin_id      TEXT NOT NULL,
+  card_id     TEXT NOT NULL REFERENCES cards(card_id) ON DELETE CASCADE,
+  added_night TEXT NOT NULL,
+  PRIMARY KEY (room, pin_id, card_id),
+  FOREIGN KEY (room, pin_id) REFERENCES curator_pins(room, pin_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS curator_pin_cards_card_idx
+  ON curator_pin_cards(card_id);
 
 -- 卡片取用日志（v8）：--card 展开时记一笔，treesnap 聚合成取用热喂 curator。
 -- ts 由写入方给 UTC ISO（与 cards.timestamp 可比）；DEFAULT 只是兜底。
