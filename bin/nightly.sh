@@ -134,7 +134,7 @@ import config, curator, db, treesnap
 
 db_path, interval = Path(sys.argv[1]), int(sys.argv[2])
 cfg = config.load()
-if not cfg.midlayer.get("enabled", True):
+if not (cfg.settings.get("midlayer") or {}).get("enabled", True):
     sys.exit(0)
 today_str = treesnap.tonight_night(cfg=cfg)
 today = dt.date.fromisoformat(today_str)
