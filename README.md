@@ -20,6 +20,23 @@ source adapters
 - **Module isolation.** Modules communicate only through the SQLite schema rather than importing each other, with visibility rules centralized in `src/policy.py`.
 - **Single-user, multi-AI friendly.** Designed for personal local setups where multiple AI rooms share one archive with simple `share` / `private` boundaries.
 
+## Key design choices
+
+- **Topic-boundary Cards over fixed chunks.** Models group dialogue along natural event shifts into Cards linked back to `conversation_nodes`, updating only the trailing boundary window so settled history stays frozen.
+- **Stateless nightly rebuilds.** Entity resolution (`entity_resolve.py`) and recursive Leiden clustering (`graph.py`, `community.py`) rebuild from scratch each night instead of incremental warm-starts, preventing early clustering drift from compounding.
+- **Dual-axis, privacy-scoped salience.** Separates public milestones (`headline`/`share` only) from relationship pivots and crises (`private`-aware), so private context never leaks across rooms via shared highlights.
+- **Agentic curation with a read-only `recall` harness.** Rather than feeding a stale summary back into itself, `curator.py` rewrites each room's `digest.md` from a multi-scale tree snapshot (`treesnap.py`), a per-room `card_id` pin board (`pins.py`), and active `./recall` verification.
+
+## Codebase map
+
+| Layer | Key modules | Responsibility |
+| --- | --- | --- |
+| Ingest & Cards | `src/tree_cards.py`, `src/gen_cards.py`, `src/pipeline.py` | Normalize source trees, batch trailing windows, generate `share`/`private` Cards |
+| Policy & DB | `src/policy.py`, `src/db.py`, `config/schema.sql` | Centralized room/visibility SQL filters and SQLite schema |
+| Derived index | `src/entity_resolve.py`, `src/graph.py`, `src/community.py`, `src/salience.py` | Entity canonicalization, similarity graph, recursive Leiden tree, dual-axis salience |
+| Short & mid-term | `src/last24.py`, `src/treesnap.py`, `src/pins.py`, `src/curator.py` | 24h summaries, multi-scale tree snapshots, per-room pin board, nightly digest |
+| Retrieval & MCP | `src/retrieval/`, `src/mcp_server.py`, `bin/recall.py` | Hybrid lexical/semantic search, cross-branch `--tag` timelines, compact MCP output |
+
 ## Documentation
 
 Current system (read these when working on the codebase):
