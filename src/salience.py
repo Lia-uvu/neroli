@@ -469,10 +469,11 @@ class ApiNoulScorer:
         ts = (card.get("timestamp") or "")[:10]
         hl = card.get("headline") or ""
         return (
-            "【任务：严重危机与重大冲击判断】\n"
-            f"请判断卡片 [{idx}]（{ts}：{hl}）是否包含严重情绪危机、自伤/轻生信号、或重大安全/现实冲击。"
-            "注意：同类严重危机多次出现仍算 Yes，不按日常重复压低；"
-            "但普通情绪低落、日常吐槽、亲密互动、消费纠结、轻微烦躁一律判断为 No。"
+            "【任务：关系转折与严重危机判断】\n"
+            f"请判断卡片 [{idx}]（{ts}：{hl}）是否属于以下两类情况之一：\n"
+            "1. 关系转折：关系定位或边界的实质变化、重要坦白、深层心结解开、改变后续相处模式的冲突/和解或明确共识；\n"
+            "2. 严重危机：严重情绪危机、自伤/轻生信号、或重大安全/现实冲击（同类严重危机多次出现仍算 Yes，不按日常重复压低）。\n"
+            "注意：日常撒娇粘人、普通亲密互动、一般情绪低落、日常吐槽、消费纠结、轻微烦躁一律判断为 No。\n"
             "请只输出 Yes 或 No，不要输出其他任何内容。"
         )
 
@@ -581,7 +582,7 @@ class ApiNoulScorer:
         key_threshold: float = 1.0,
         max_keys: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Score one cluster across Axis A (public milestones) and Axis B (crises) sharing one system prefix."""
+        """Score one cluster across Axis A (public milestones) and Axis B (relationship pivots & crises) sharing one system prefix."""
         n = len(cards)
         if n == 0:
             return []

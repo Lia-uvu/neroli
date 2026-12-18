@@ -699,7 +699,7 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
             sys_msg = payload["messages"][0]["content"]
             user_msg = payload["messages"][1]["content"]
             idx = int(user_msg.split("[")[1].split("]")[0])
-            is_axis_b = "严重危机与重大冲击判断" in user_msg
+            is_axis_b = "关系转折与严重危机判断" in user_msg
             seen_sys_prompts.add(sys_msg)
             self.assertIn("share: S1", sys_msg)
             self.assertIn("private: P5", sys_msg)
