@@ -145,6 +145,7 @@
   "midlayer": {
     "_comment": "INSTALL: enabled + model_profile. Night curator (digest.md). Per-room toggle lives in config/rooms.json -> outputs.midlayer; optional per-room profile override via rooms.json -> midlayer_model.",
     "enabled": true,
+    "nightly_interval_days": 1,
     "model_profile": "default",
     "timeout_seconds": 900,
     "snapshot_keep_nights": 14,

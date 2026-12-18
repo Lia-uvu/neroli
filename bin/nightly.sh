@@ -113,13 +113,60 @@ with_lock python3 cli.py --summarize-last24 \
 
 # 7. 中期层（馆员）：快照 → 每房间工作台 + curator agent → 背景摘要 digest。
 #    调用方式与模型按 settings.model_profiles + settings.midlayer.model_profile，CLI 自建。
-#    midlayer.enabled=false 时整体跳过；只想攒快照不调模型，把这行换成 --curate-snapshot。
-echo "[7/7] midlayer curate (snapshot + curator)"
-if CURATE_OUT="$(with_lock python3 cli.py --curate 2>&1)"; then
-  [[ -z "$CURATE_OUT" ]] || printf '%s\n' "$CURATE_OUT"
+#    midlayer.enabled=false 时整体跳过；nightly_interval_days > 1 时每晚仍攒快照，仅到期房间跑 curate。
+CURATE_INTERVAL=$(python3 -c "import json; print(int(json.load(open('$SETTINGS')).get('midlayer',{}).get('nightly_interval_days', 1) or 1))")
+echo "[7/7] midlayer curate (snapshot + curator, interval=${CURATE_INTERVAL}d)"
+CURATE_OUT=""
+if (( CURATE_INTERVAL <= 1 )); then
+  if CURATE_OUT="$(with_lock python3 cli.py --curate 2>&1)"; then
+    [[ -z "$CURATE_OUT" ]] || printf '%s\n' "$CURATE_OUT"
+  else
+    [[ -z "$CURATE_OUT" ]] || printf '%s\n' "$CURATE_OUT"
+    alert "curate 失败，digest 今晚没更新（continuing）"
+  fi
 else
-  [[ -z "$CURATE_OUT" ]] || printf '%s\n' "$CURATE_OUT"
-  alert "curate 失败，digest 今晚没更新（continuing）"
+  with_lock python3 cli.py --curate-snapshot \
+    || alert "curate-snapshot 失败（continuing）"
+  DUE_ROOMS=$(PYTHONPATH="$SRC" python3 - "$DB" "$CURATE_INTERVAL" <<'PY'
+import datetime as dt, sys
+from pathlib import Path
+import config, curator, db, treesnap
+
+db_path, interval = Path(sys.argv[1]), int(sys.argv[2])
+cfg = config.load()
+if not cfg.midlayer.get("enabled", True):
+    sys.exit(0)
+today_str = treesnap.tonight_night(cfg=cfg)
+today = dt.date.fromisoformat(today_str)
+conn = db.connect(db_path)
+for room in curator.curate_rooms(cfg=cfg):
+    row = conn.execute(
+        "SELECT MAX(night) FROM digests WHERE room = ? AND night <= ?",
+        (room, today_str),
+    ).fetchone()
+    last_str = row[0] if row and row[0] else None
+    if last_str is None:
+        print(room)
+        continue
+    if (today - dt.date.fromisoformat(last_str)).days >= interval:
+        print(room)
+PY
+)
+  if [[ -z "$DUE_ROOMS" ]]; then
+    echo "curate skipped: all rooms within ${CURATE_INTERVAL}d interval"
+  else
+    while IFS= read -r room; do
+      [[ -z "$room" ]] && continue
+      if ROOM_OUT="$(with_lock python3 cli.py --curate --room "$room" 2>&1)"; then
+        [[ -z "$ROOM_OUT" ]] || printf '%s\n' "$ROOM_OUT"
+        CURATE_OUT+="${ROOM_OUT}"$'\n'
+      else
+        [[ -z "$ROOM_OUT" ]] || printf '%s\n' "$ROOM_OUT"
+        CURATE_OUT+="${ROOM_OUT}"$'\n'
+        alert "curate ${room} 失败，digest 今晚没更新（continuing）"
+      fi
+    done <<< "$DUE_ROOMS"
+  fi
 fi
 neroli_check_curator_feedback "$CURATE_OUT"
 
