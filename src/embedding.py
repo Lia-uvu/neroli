@@ -12,6 +12,7 @@ cooccur.py / tag_wash.py）只借用其中的 embedding / 文本 / STOP 部分�
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -129,7 +130,7 @@ def _embed_api(
                 f"embedding API failed with HTTP {exc.code} "
                 f"(model={model}, chars={len(text)}): {detail or exc.reason}"
             ) from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
             if attempt < max_retries:
                 time.sleep(backoff_base * (2**attempt))
                 continue
@@ -177,7 +178,7 @@ def _embed_api_batch(
                 f"embedding batch API failed with HTTP {exc.code} "
                 f"(model={model}, count={len(texts)}): {detail or exc.reason}"
             ) from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
             if attempt < max_retries:
                 time.sleep(backoff_base * (2**attempt))
                 continue

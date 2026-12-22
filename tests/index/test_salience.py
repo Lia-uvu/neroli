@@ -1,12 +1,16 @@
 """Unit tests for Jev NONE-sentinel zero-sum salience peeling and MLX scorer."""
 from __future__ import annotations
 
+import http.client
+import io
+import json
 import math
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -891,6 +895,54 @@ class ApiNoulAndFingerprintTests(unittest.TestCase):
                 self.assertIsNone(gone)
             finally:
                 conn.close()
+
+    def test_post_json_retries_on_remote_disconnected(self) -> None:
+        class _FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._buf = io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+            def read(self) -> bytes:
+                return self._buf.read()
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        scorer = salience.ApiNoulScorer(
+            model="deepseek-flash", api_key="test-key", max_retries=2, backoff_base=0.0
+        )
+        calls = 0
+
+        def fake_urlopen(_req, timeout=30.0):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise http.client.RemoteDisconnected(
+                    "Remote end closed connection without response"
+                )
+            return _FakeResp({"choices": []})
+
+        with patch.object(salience.urllib.request, "urlopen", side_effect=fake_urlopen):
+            res = scorer._post_json({"model": "deepseek-flash"})
+        self.assertEqual(res, {"choices": []})
+        self.assertEqual(calls, 2)
+
+        calls = 0
+
+        def always_disconnect(_req, timeout=30.0):
+            nonlocal calls
+            calls += 1
+            raise http.client.RemoteDisconnected(
+                "Remote end closed connection without response"
+            )
+
+        with patch.object(salience.urllib.request, "urlopen", side_effect=always_disconnect):
+            with self.assertRaises(RuntimeError) as ctx:
+                scorer._post_json({"model": "deepseek-flash"})
+        self.assertEqual(calls, 3)
+        self.assertIn("Remote end closed connection without response", str(ctx.exception))
 
 
 if __name__ == "__main__":

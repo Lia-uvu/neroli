@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import copy
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -502,7 +503,7 @@ class ApiNoulScorer:
                 raise RuntimeError(
                     f"salience API failed with HTTP {exc.code} (model={self.model}): {detail or exc.reason}"
                 ) from exc
-            except (urllib.error.URLError, TimeoutError) as exc:
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
                 if attempt < self.max_retries:
                     time.sleep(self.backoff_base * (2**attempt))
                     continue

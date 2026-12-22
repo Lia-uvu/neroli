@@ -1,6 +1,7 @@
 """Unit tests for embedding API error reporting and retry behavior."""
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
@@ -179,6 +180,41 @@ class EmbedApiTest(unittest.TestCase):
         self.assertEqual(vec, [1.0, 0.0])
         self.assertEqual(calls, 2)
         mock_sleep.assert_called_once_with(1.0)
+
+    def test_remote_disconnected_retries_single_and_batch(self) -> None:
+        calls = 0
+
+        def fake_urlopen_single(_req, timeout=120.0):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise http.client.RemoteDisconnected(
+                    "Remote end closed connection without response"
+                )
+            return _FakeResponse({"data": [{"embedding": [0.5, 0.5]}]})
+
+        with patch.object(embedding.urllib.request, "urlopen", side_effect=fake_urlopen_single):
+            vec = embedding._embed_api("hello", model="BAAI/bge-m3", backoff_base=0.0)
+        self.assertEqual(vec, [0.5, 0.5])
+        self.assertEqual(calls, 2)
+
+        calls = 0
+
+        def fake_urlopen_batch(_req, timeout=120.0):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise http.client.RemoteDisconnected(
+                    "Remote end closed connection without response"
+                )
+            return _FakeResponse(
+                {"data": [{"index": 0, "embedding": [1.0, 0.0]}, {"index": 1, "embedding": [0.0, 1.0]}]}
+            )
+
+        with patch.object(embedding.urllib.request, "urlopen", side_effect=fake_urlopen_batch):
+            vecs = embedding._embed_api_batch(["a", "b"], model="BAAI/bge-m3", backoff_base=0.0)
+        self.assertEqual(vecs, [[1.0, 0.0], [0.0, 1.0]])
+        self.assertEqual(calls, 2)
 
 
 if __name__ == "__main__":
