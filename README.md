@@ -2,61 +2,56 @@
 
 English | [中文](README.zh-CN.md)
 
-**A local-first long-term memory system for AI agents**
+**A local-first long-term memory system for personal AI agents**
 
-Neroli turns conversations from multiple sources into durable event Cards in a local SQLite database, then builds rebuildable indexes, short-term summaries, and read-only recall tools on top. The goal is simple: keep everything instead of forcing models to forget, and surface the right level of detail when it is needed.
+Neroli is a long-term memory system for personal AI agents backed by a single local SQLite database. Local disk easily holds years of conversation, so an agent never needs to truly forget—the real problem is handing the right memory to a finite context window at the level of detail the moment calls for.
 
-## How it is layered
+It is built for one person working across several AI roles (configured as separate `rooms`, such as a coding partner and a daily companion). Because every room serves the same person, memories can be shared openly by default (`share`), while personal or room-specific context stays locked to its own room (`private`, enforced centrally in `src/policy.py`).
+
+## Lifecycle of a memory
 
 ```text
-source adapters
-  -> conversation tree (conversation_nodes + observations)   # durable store
-       -> event Cards (cards + card_nodes)                   # durable store
-            |-> derived index (FTS / entities / Leiden tree / salience)
-            |-> consumption (last-24 / optional midlayer / recall CLI & MCP)
+client logs ──► conversation_nodes ──► cards          (durable floor)
+                                         ├── last-24  (same-day context)
+                                         ├── index    (nightly topic tree & salience)
+                                         ├── midlayer (long-term digest & pin board)
+                                         └── recall   (on-demand search & drill-down)
 ```
 
-- **Stable storage, replaceable algorithms.** Raw conversation trees and event Cards are durable; indexing, salience scoring, summaries, and retrieval sit on top and can be rebuilt or swapped without touching stored memory.
-- **Module isolation.** Modules communicate only through the SQLite schema rather than importing each other, with visibility rules centralized in `src/policy.py`.
-- **Single-user, multi-AI friendly.** Designed for personal local setups where multiple AI rooms share one archive with simple `share` / `private` boundaries.
+When you finish talking through something in any connected client, an adapter records the raw messages as immutable nodes in a local conversation tree (`conversation_nodes`). Rather than slicing transcripts every N turns, an LLM follows natural topic shifts to turn that completed exchange into an event Card—carrying a shared summary, an optional room-private note, and links back to the source nodes. If the topic keeps going, only the trailing Card adjusts its boundary; settled Cards freeze permanently.
 
-## Key design choices
+For its first 24 hours, the new Card sits directly in the rolling daily list and short summary refreshed throughout the day. Start a new session an hour later, and the agent wakes up with that recent context already waiting in plain Markdown.
 
-- **Topic-boundary Cards over fixed chunks.** Models group dialogue along natural event shifts into Cards linked back to `conversation_nodes`, updating only the trailing boundary window so settled history stays frozen.
-- **Stateless nightly rebuilds.** Entity resolution (`entity_resolve.py`) and recursive Leiden clustering (`graph.py`, `community.py`) rebuild from scratch each night instead of incremental warm-starts, preventing early clustering drift from compounding.
-- **Dual-axis, privacy-scoped salience.** Separates public milestones (`headline`/`share` only) from relationship pivots and crises (`private`-aware), so private context never leaks across rooms via shared highlights.
-- **Agentic curation with a read-only `recall` harness.** Rather than feeding a stale summary back into itself, `curator.py` rewrites each room's `digest.md` from a multi-scale tree snapshot (`treesnap.py`), a per-room `card_id` pin board (`pins.py`), and active `./recall` verification.
+Once the Card ages into a growing archive of hundreds or thousands of past events, nightly jobs fold it into long-term structure. Noisy or one-off tags are canonicalized into entities, and the entire archive is re-clustered from scratch into a recursive Leiden topic tree—avoiding incremental warm-starts so early grouping errors never compound and older memories can regroup naturally as life moves on.
 
-## Codebase map
+Inside its topic branch, the Card is scored for `salience` along two independent scales: one reads only shared text to spot project decisions and milestones, while the other flags relationship shifts and acute personal crises. Turning points stand out clearly, and any highlight involving private text stays locked to its own room.
 
-| Layer | Key modules | Responsibility |
-| --- | --- | --- |
-| Ingest & Cards | `src/tree_cards.py`, `src/gen_cards.py`, `src/pipeline.py` | Normalize source trees, batch trailing windows, generate `share`/`private` Cards |
-| Policy & DB | `src/policy.py`, `src/db.py`, `config/schema.sql` | Centralized room/visibility SQL filters and SQLite schema |
-| Derived index | `src/entity_resolve.py`, `src/graph.py`, `src/community.py`, `src/salience.py` | Entity canonicalization, similarity graph, recursive Leiden tree, dual-axis salience |
-| Short & mid-term | `src/last24.py`, `src/treesnap.py`, `src/pins.py`, `src/curator.py` | 24h summaries, multi-scale tree snapshots, per-room pin board, nightly digest |
-| Retrieval & MCP | `src/retrieval/`, `src/mcp_server.py`, `bin/recall.py` | Hybrid lexical/semantic search, cross-branch `--tag` timelines, compact MCP output |
+On subsequent nights, a room's `curator` agent scans a multi-scale snapshot of that topic tree—where recent or room-lived branches stay sharp while distant cold branches fade into outline—alongside a per-room `card_id` pin board for multi-month threads and a read-only `./recall` sandbox for fact-checking. Working from a blank slate rather than editing yesterday's file, it rewrites `digest.md`, folding whatever moved a storyline forward into the agent's always-on background.
 
-## Documentation
+Months later, long after the Card has faded from active summaries, any related conversation can pull it back on demand through `recall` (CLI or MCP) via hybrid lexical/semantic search or cross-branch `--tag` timelines—unfolding key Cards, collapsing routine ones, and drilling down to verbatim source messages when exact words matter. Opening it bumps its access heat, warming that branch back into focus in the next nightly snapshot.
 
-Current system (read these when working on the codebase):
+Looking back across that entire path, only the initial conversation tree and the event Cards are permanent state. Everything that happens to a Card afterward—clustering, salience, digests, search—lives in decoupled, rebuildable SQLite layers, so you can swap models or redesign upper algorithms anytime without putting stored memories at risk.
 
-- [Architecture](ARCHITECTURE.md) — system design, layering, and engineering trade-offs (Chinese)
-- [SQLite schema](schema.md) — table map and invariants (`config/schema.sql` is canonical)
-- [Conversation-tree contract](docs/conversation-tree-contract.md) — external source adapter & History contract
-- [Operations](skills/ops/SKILL.md) — module runbooks, launchd/locks, and incident log
+## Code and documentation
 
-Planned work (not yet implemented):
+Where each step of that lifecycle lives in the repository:
 
-- [Roadmap](docs/roadmap.md) — Phase 2 legacy table cleanup and future tree compaction
+| Step | Entry points |
+| --- | --- |
+| Ingest & Card slicing | `src/*_adapter.py`, `src/tree_cards.py`, `src/gen_cards.py`, `src/pipeline.py` |
+| Schema & visibility | `config/schema.sql`, `src/db.py`, `src/policy.py` |
+| Nightly tree & salience | `src/entity_resolve.py`, `src/graph.py`, `src/community.py`, `src/salience.py` |
+| 24h context & curation | `src/last24.py`, `src/treesnap.py`, `src/pins.py`, `src/curator.py`, `src/workbench.py` |
+| Search & MCP | `src/retrieval/`, `bin/recall.py`, `src/mcp_server.py` |
 
-Archived context (past iterations and empirical notes, not current specs):
+For deeper design rationale, contracts, and day-to-day maintenance:
 
-- [Design history](DESIGN-HISTORY/README.md) — v1, v2, and experiment/audit records
+- **Current system**: [Engineering boundaries & trade-offs](ARCHITECTURE.md) (Chinese), [SQLite schema map](schema.md) (`config/schema.sql` is canonical), [Conversation-tree adapter contract](docs/conversation-tree-contract.md), and [Operations runbook](skills/ops/SKILL.md)
+- **Future plans & archive**: [Roadmap](docs/roadmap.md) (planned work, not yet implemented) and [Design history & experiments](DESIGN-HISTORY/README.md) (past iterations and empirical audits, not current specs)
 
-## Running and testing
+## Setup and testing
 
-Installation is agent-assisted rather than a fixed wizard. Hand [`skills/install/SKILL.md`](skills/install/SKILL.md) to a coding agent; it checks prerequisites, sets up private config, and verifies each checkpoint. Tasks that incur model cost start disabled until explicitly enabled.
+Installation is guided by a coding agent rather than a fixed setup wizard. Hand [`skills/install/SKILL.md`](skills/install/SKILL.md) to your agent; it checks prerequisites, walks through private configuration, and verifies each stage. Any scheduled task that incurs model cost starts disabled until you explicitly turn it on.
 
 Run the test suite:
 
