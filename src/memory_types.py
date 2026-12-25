@@ -96,6 +96,11 @@ OUTPUT_META: dict[str, OutputMeta] = {
         needs_dir=True,
         needs_persona=True,
     ),
+    "runtime_inject": OutputMeta(
+        name="runtime_inject",
+        needs_dir=False,
+        needs_persona=False,
+    ),
 }
 
 

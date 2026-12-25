@@ -46,10 +46,24 @@ def _run_midlayer(conn: sqlite3.Connection, cfg: Config, *, model_factory: Calla
     return curator.run_curation(conn, model_factory, **kwargs)
 
 
+def _run_runtime_inject(conn: sqlite3.Connection, cfg: Config, *, query: str = "", viewer: str | None = None, db_path: Any = None, **_kw: Any) -> Any:
+    if not query or not viewer:
+        raise ValueError("runtime_inject requires non-empty query and viewer")
+    from retrieval.runtime import run_runtime_inject
+    kwargs: dict[str, Any] = {"cfg_override": cfg}
+    if db_path is not None:
+        kwargs["db_path"] = db_path
+    for key in ("state_file", "conversation_id", "step_count", "no_llm", "dry_run"):
+        if key in _kw:
+            kwargs[key] = _kw[key]
+    return run_runtime_inject(query, viewer, **kwargs)
+
+
 _RUNNERS: dict[str, Callable[..., Any]] = {
     "cards_last24": _run_cards_last24,
     "last24_summary": _run_last24_summary,
     "midlayer": _run_midlayer,
+    "runtime_inject": _run_runtime_inject,
 }
 
 assert set(_RUNNERS) == set(OUTPUT_META), (

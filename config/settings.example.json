@@ -152,5 +152,20 @@
     "digest_max_tokens": 1000,
     "home_min": 0.5,
     "split_min": 0.3
+  },
+
+  "runtime_inject": {
+    "_comment": "Optional PreInvocation runtime pointer injection: local FTS5/tag recall + top-K change debounce + turn cooldown + single-shot API relevance gate (zero retries, fails open). Point model_profile at a fast provider='api' profile before enabling.",
+    "enabled": false,
+    "model_profile": "judge",
+    "timeout_seconds": 2.5,
+    "max_tokens": 80,
+    "max_inject": 2,
+    "candidate_limit": 12,
+    "debounce_top_k": 5,
+    "debounce_top_slots": 2,
+    "cooldown_turns": 15,
+    "exclude_recent_hours": 24,
+    "min_query_chars": 4
   }
 }

@@ -8,7 +8,8 @@
       "outputs": {
         "cards_last24": true,
         "last24_summary": false,
-        "midlayer": true
+        "midlayer": true,
+        "runtime_inject": false
       }
     },
     {
