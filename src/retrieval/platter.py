@@ -24,8 +24,9 @@ from .cards import (
     communities,
     history_search,
 )
+from .access import _require_view
 from .search import resolve_tag_terms, search_resilient
-from .types import CardHit, Community, SearchDiagnostics, _require_view, _time_filters
+from .types import CardHit, Community, SearchDiagnostics, _time_filters
 
 TIER1_SALIENCE = 0.0
 TIER2_SALIENCE = -1.5

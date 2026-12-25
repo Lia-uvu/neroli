@@ -10,6 +10,7 @@ import history
 import policy
 from policy import Field, View
 
+from .access import _require_view
 from .types import (
     _SQLITE_IN_CHUNK,
     CardDetail,
@@ -18,7 +19,6 @@ from .types import (
     RawTurn,
     Trajectory,
     TrajectoryNode,
-    _require_view,
     _until_bound,
 )
 

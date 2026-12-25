@@ -6,17 +6,10 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
-from policy import View
 from timefmt import format_local_timestamp
 
 _NONASCII_GAP = re.compile(r"(?<=[^\x00-\x7f])\s+(?=[^\x00-\x7f])")
 _SQLITE_IN_CHUNK = 500
-
-
-def _require_view(view: Any) -> View:
-    if not isinstance(view, View):
-        raise TypeError(f"view must be policy.View, got {type(view).__name__}")
-    return view
 
 
 def _until_bound(until: str | None) -> str | None:

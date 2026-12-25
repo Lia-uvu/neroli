@@ -13,12 +13,12 @@ import policy
 from db import _jieba_query_exprs, _quote_fts
 from policy import Field, View
 
+from .access import _require_view
 from .types import (
     CardHit,
     SearchDiagnostics,
     SearchOpts,
     _clean_snip,
-    _require_view,
     _time_filters,
 )
 

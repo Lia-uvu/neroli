@@ -38,7 +38,10 @@ INFRA_CORE = frozenset({
     "workbench",
 })
 
-PURE_SUBMODULES: frozenset[str] = frozenset()
+PURE_SUBMODULES: frozenset[str] = frozenset({
+    "retrieval/render.py",
+    "retrieval/types.py",
+})
 
 FORBIDDEN_PURE_LOCAL_IMPORTS = INFRA_CORE - frozenset({"config"})
 

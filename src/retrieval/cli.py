@@ -13,13 +13,12 @@ import config
 from db import DB, connect
 from policy import View, parse_view
 
+from .access import _db_path_from_conn, record_card_access
 from .cards import _load_card_details, card, card_metadata, card_siblings
 from .platter import cluster_view, recall_platter
 from .render import (
-    _db_path_from_conn,
     _format_expanded_cards,
     format_card_detail,
-    record_card_access,
     render_cluster,
     render_recall,
 )

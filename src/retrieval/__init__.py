@@ -27,10 +27,9 @@ from .platter import (
     cluster_view,
     recall_platter,
 )
+from .access import _db_path_from_conn, record_card_access
 from .render import (
-    _db_path_from_conn,
     format_card_detail,
-    record_card_access,
     render_cluster,
     render_recall,
 )
