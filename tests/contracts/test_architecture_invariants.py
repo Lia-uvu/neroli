@@ -25,6 +25,7 @@ PURE_CORE = frozenset({
     "submitcheck",
     "summarycheck",
     "timefmt",
+    "treesnap_core",
 })
 
 INFRA_CORE = frozenset({
