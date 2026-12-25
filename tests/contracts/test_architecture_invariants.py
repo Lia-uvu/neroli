@@ -6,6 +6,7 @@ schema-version sync checks, and public-repo boundary assertions.
 from __future__ import annotations
 
 import ast
+import builtins
 import json
 import re
 import subprocess
@@ -93,6 +94,332 @@ ALLOWED_CROSS_DOMAIN: frozenset[tuple[str, str]] = frozenset({
 MODULE_TO_DOMAIN: dict[str, str] = {
     mod: domain for domain, mods in DOMAINS.items() for mod in mods
 }
+
+_BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins)) | frozenset({
+    "__name__",
+    "__file__",
+    "__doc__",
+    "__package__",
+    "__spec__",
+    "__all__",
+    "__annotations__",
+    "__cached__",
+    "__loader__",
+    "__path__",
+    "__builtins__",
+})
+
+
+def _collect_pattern_names(pat: ast.AST, out: set[str]) -> None:
+    if isinstance(pat, ast.MatchAs):
+        if pat.name:
+            out.add(pat.name)
+        if pat.pattern is not None:
+            _collect_pattern_names(pat.pattern, out)
+    elif isinstance(pat, ast.MatchStar):
+        if pat.name:
+            out.add(pat.name)
+    elif isinstance(pat, ast.MatchMapping):
+        if pat.rest:
+            out.add(pat.rest)
+        for p in pat.patterns:
+            _collect_pattern_names(p, out)
+    elif isinstance(pat, (ast.MatchSequence, ast.MatchOr)):
+        for p in pat.patterns:
+            _collect_pattern_names(p, out)
+    elif isinstance(pat, ast.MatchClass):
+        for p in pat.patterns:
+            _collect_pattern_names(p, out)
+        for p in pat.kwd_patterns:
+            _collect_pattern_names(p, out)
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if (
+        isinstance(test, ast.Attribute)
+        and test.attr == "TYPE_CHECKING"
+        and isinstance(test.value, ast.Name)
+    ):
+        return True
+    return False
+
+
+def _collect_target_names(node: ast.AST, out: set[str]) -> None:
+    if isinstance(node, ast.Name):
+        out.add(node.id)
+    elif isinstance(node, (ast.Tuple, ast.List)):
+        for elt in node.elts:
+            _collect_target_names(elt, out)
+    elif isinstance(node, ast.Starred):
+        _collect_target_names(node.value, out)
+
+
+def _find_undefined_names(py_file: Path) -> list[tuple[int, str]]:
+    """Return sorted ``(lineno, name)`` pairs for unresolved name loads in ``py_file``."""
+    source = py_file.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(py_file))
+    future_annotations = any(
+        isinstance(stmt, ast.ImportFrom)
+        and stmt.module == "__future__"
+        and any(a.name == "annotations" for a in stmt.names)
+        for stmt in tree.body
+    )
+
+    def _bound_in_body(stmts: list[ast.stmt]) -> tuple[set[str], set[str], bool]:
+        bound: set[str] = set()
+        globals_decl: set[str] = set()
+        has_star = False
+
+        def _walk_stmt(s: ast.AST) -> None:
+            nonlocal has_star
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(s.name)
+                return
+            if isinstance(s, ast.Lambda):
+                return
+            if isinstance(s, (ast.Import, ast.ImportFrom)):
+                for a in s.names:
+                    if a.name == "*":
+                        has_star = True
+                    else:
+                        bound.add((a.asname or a.name).split(".")[0])
+                return
+            if isinstance(s, ast.Global):
+                globals_decl.update(s.names)
+                return
+            if isinstance(s, ast.Nonlocal):
+                globals_decl.update(s.names)
+                return
+            if isinstance(s, ast.Assign):
+                for t in s.targets:
+                    _collect_target_names(t, bound)
+            elif isinstance(s, ast.AnnAssign):
+                if s.target and (s.value is not None or isinstance(s.target, ast.Name)):
+                    _collect_target_names(s.target, bound)
+            elif isinstance(s, ast.AugAssign):
+                # AugAssign loads before storing; it does not introduce a new binding.
+                pass
+            elif isinstance(s, (ast.For, ast.AsyncFor)):
+                _collect_target_names(s.target, bound)
+            elif isinstance(s, (ast.With, ast.AsyncWith)):
+                for item in s.items:
+                    if item.optional_vars is not None:
+                        _collect_target_names(item.optional_vars, bound)
+            elif isinstance(s, ast.ExceptHandler):
+                # Exception alias is scoped solely to handler.body and deleted on exit.
+                pass
+            elif isinstance(s, ast.Match):
+                for case in s.cases:
+                    _collect_pattern_names(case.pattern, bound)
+            elif isinstance(s, ast.NamedExpr):
+                _collect_target_names(s.target, bound)
+            elif isinstance(s, ast.If) and _is_type_checking_guard(s.test):
+                for child in s.orelse:
+                    _walk_stmt(child)
+                return
+            for child in ast.iter_child_nodes(s):
+                if isinstance(child, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    # Python 3.8+ leaks walrus targets inside comprehensions to enclosing scope.
+                    for sub in ast.walk(child):
+                        if isinstance(sub, ast.NamedExpr):
+                            _collect_target_names(sub.target, bound)
+                    continue
+                _walk_stmt(child)
+
+        for st in stmts:
+            _walk_stmt(st)
+        return bound - globals_decl, globals_decl, has_star
+
+    undefined: list[tuple[int, str]] = []
+    module_bound, _, module_has_star = _bound_in_body(tree.body)
+    if module_has_star:
+        return []
+
+    def _visit_expr(node: ast.AST | None, scopes: list[set[str]]) -> None:
+        if node is None:
+            return
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                if node.id not in _BUILTIN_NAMES and not any(node.id in sc for sc in scopes):
+                    undefined.append((node.lineno, node.id))
+            return
+        if isinstance(node, ast.Lambda):
+            arg_names: set[str] = set()
+            for d in node.args.defaults:
+                _visit_expr(d, scopes)
+            for d in node.args.kw_defaults:
+                _visit_expr(d, scopes)
+            for a in (
+                node.args.posonlyargs
+                + node.args.args
+                + node.args.kwonlyargs
+                + ([node.args.vararg] if node.args.vararg else [])
+                + ([node.args.kwarg] if node.args.kwarg else [])
+            ):
+                arg_names.add(a.arg)
+            _visit_expr(node.body, [*scopes, arg_names])
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            cur_scopes = list(scopes)
+            for gen in node.generators:
+                _visit_expr(gen.iter, cur_scopes)
+                t_names: set[str] = set()
+                _collect_target_names(gen.target, t_names)
+                cur_scopes = [*cur_scopes, t_names]
+                for cond in gen.ifs:
+                    walrus: set[str] = set()
+                    for sub in ast.walk(cond):
+                        if isinstance(sub, ast.NamedExpr):
+                            _collect_target_names(sub.target, walrus)
+                    if walrus:
+                        cur_scopes = [*cur_scopes, walrus]
+                    _visit_expr(cond, cur_scopes)
+            if isinstance(node, ast.DictComp):
+                _visit_expr(node.key, cur_scopes)
+                _visit_expr(node.value, cur_scopes)
+            else:
+                _visit_expr(node.elt, cur_scopes)
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit_expr(child, scopes)
+
+    def _visit_stmts(
+        stmts: list[ast.stmt],
+        scopes: list[set[str]],
+        *,
+        in_class: bool = False,
+    ) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.If) and _is_type_checking_guard(stmt.test):
+                _visit_stmts(stmt.orelse, scopes, in_class=in_class)
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in stmt.decorator_list:
+                    _visit_expr(dec, scopes)
+                for d in stmt.args.defaults:
+                    _visit_expr(d, scopes)
+                for d in stmt.args.kw_defaults:
+                    _visit_expr(d, scopes)
+                if not future_annotations:
+                    for a in (
+                        stmt.args.posonlyargs
+                        + stmt.args.args
+                        + stmt.args.kwonlyargs
+                        + ([stmt.args.vararg] if stmt.args.vararg else [])
+                        + ([stmt.args.kwarg] if stmt.args.kwarg else [])
+                    ):
+                        _visit_expr(a.annotation, scopes)
+                    _visit_expr(stmt.returns, scopes)
+                arg_names: set[str] = set()
+                for a in (
+                    stmt.args.posonlyargs
+                    + stmt.args.args
+                    + stmt.args.kwonlyargs
+                    + ([stmt.args.vararg] if stmt.args.vararg else [])
+                    + ([stmt.args.kwarg] if stmt.args.kwarg else [])
+                ):
+                    arg_names.add(a.arg)
+                fn_bound, _, _ = _bound_in_body(stmt.body)
+                # Methods inside a class do not see class-body namespace directly.
+                enclosing = scopes[:-1] if in_class else scopes
+                _visit_stmts(stmt.body, [*enclosing, arg_names | fn_bound], in_class=False)
+                continue
+            if isinstance(stmt, ast.ClassDef):
+                for dec in stmt.decorator_list:
+                    _visit_expr(dec, scopes)
+                for b in stmt.bases:
+                    _visit_expr(b, scopes)
+                for kw in stmt.keywords:
+                    _visit_expr(kw.value, scopes)
+                cls_bound, _, _ = _bound_in_body(stmt.body)
+                _visit_stmts(stmt.body, [*scopes, cls_bound], in_class=True)
+                continue
+            if isinstance(stmt, ast.AugAssign):
+                if isinstance(stmt.target, ast.Name):
+                    if stmt.target.id not in _BUILTIN_NAMES and not any(stmt.target.id in sc for sc in scopes):
+                        undefined.append((stmt.target.lineno, stmt.target.id))
+                else:
+                    _visit_expr(stmt.target, scopes)
+                _visit_expr(stmt.value, scopes)
+                continue
+            if isinstance(stmt, ast.AnnAssign):
+                if not future_annotations:
+                    _visit_expr(stmt.annotation, scopes)
+                _visit_expr(stmt.value, scopes)
+                if not isinstance(stmt.target, ast.Name):
+                    _visit_expr(stmt.target, scopes)
+                continue
+            if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)):
+                continue
+            if isinstance(stmt, ast.Try):
+                _visit_stmts(stmt.body, scopes, in_class=in_class)
+                for handler in stmt.handlers:
+                    _visit_expr(handler.type, scopes)
+                    h_scope = {handler.name} if handler.name else set()
+                    _visit_stmts(handler.body, [*scopes, h_scope], in_class=in_class)
+                _visit_stmts(stmt.orelse, scopes, in_class=in_class)
+                _visit_stmts(stmt.finalbody, scopes, in_class=in_class)
+                continue
+            if isinstance(stmt, ast.If):
+                _visit_expr(stmt.test, scopes)
+                _visit_stmts(stmt.body, scopes, in_class=in_class)
+                _visit_stmts(stmt.orelse, scopes, in_class=in_class)
+                continue
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _visit_expr(stmt.iter, scopes)
+                if not isinstance(stmt.target, ast.Name):
+                    _visit_expr(stmt.target, scopes)
+                _visit_stmts(stmt.body, scopes, in_class=in_class)
+                _visit_stmts(stmt.orelse, scopes, in_class=in_class)
+                continue
+            if isinstance(stmt, ast.While):
+                _visit_expr(stmt.test, scopes)
+                _visit_stmts(stmt.body, scopes, in_class=in_class)
+                _visit_stmts(stmt.orelse, scopes, in_class=in_class)
+                continue
+            if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _visit_expr(item.context_expr, scopes)
+                    if item.optional_vars is not None and not isinstance(item.optional_vars, ast.Name):
+                        _visit_expr(item.optional_vars, scopes)
+                _visit_stmts(stmt.body, scopes, in_class=in_class)
+                continue
+            if isinstance(stmt, ast.Match):
+                _visit_expr(stmt.subject, scopes)
+
+                def _visit_pattern_exprs(pat: ast.AST) -> None:
+                    if isinstance(pat, ast.MatchClass):
+                        _visit_expr(pat.cls, scopes)
+                        for p in pat.patterns:
+                            _visit_pattern_exprs(p)
+                        for p in pat.kwd_patterns:
+                            _visit_pattern_exprs(p)
+                    elif isinstance(pat, ast.MatchValue):
+                        _visit_expr(pat.value, scopes)
+                    elif isinstance(pat, ast.MatchAs) and pat.pattern is not None:
+                        _visit_pattern_exprs(pat.pattern)
+                    elif isinstance(pat, (ast.MatchSequence, ast.MatchOr)):
+                        for p in pat.patterns:
+                            _visit_pattern_exprs(p)
+                    elif isinstance(pat, ast.MatchMapping):
+                        for k in pat.keys:
+                            _visit_expr(k, scopes)
+                        for p in pat.patterns:
+                            _visit_pattern_exprs(p)
+
+                for case in stmt.cases:
+                    _visit_pattern_exprs(case.pattern)
+                    pat_names: set[str] = set()
+                    _collect_pattern_names(case.pattern, pat_names)
+                    _visit_expr(case.guard, [*scopes, pat_names])
+                    _visit_stmts(case.body, [*scopes, pat_names], in_class=in_class)
+                continue
+            _visit_expr(stmt, scopes)
+
+    _visit_stmts(tree.body, [module_bound], in_class=False)
+    return sorted(set(undefined))
 
 
 def _top_level_src_modules() -> set[str]:
@@ -299,6 +626,20 @@ class ArchitectureInvariantsContractTest(unittest.TestCase):
         self.assertIsNotNone(m_doc, f"schema.md line 1 missing (vN): {first_line!r}")
         self.assertEqual(int(m_doc.group(1)), expected)
 
+    def test_no_undefined_names_in_src(self) -> None:
+        hits: list[str] = []
+        for py_file in sorted(SRC_DIR.rglob("*.py")):
+            if "__pycache__" in py_file.parts:
+                continue
+            for lineno, name in _find_undefined_names(py_file):
+                rel = py_file.relative_to(ROOT)
+                hits.append(f"{rel}:{lineno}: undefined name {name!r}")
+        self.assertEqual(
+            hits,
+            [],
+            "Undefined names detected in src/:\n" + "\n".join(hits),
+        )
+
     def test_public_repo_boundary(self) -> None:
         if not (ROOT / ".git").exists():
             self.skipTest("not a git checkout")
@@ -340,6 +681,50 @@ class ArchitectureInvariantsContractTest(unittest.TestCase):
             f"Private/local files tracked in public repo: {leaked}",
         )
 
+        # Whole-repo secret and machine-local absolute path scan.
+        secret_pattern = re.compile(
+            r"(\bsk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{35}|AKIA[0-9A-Z]{16}"
+            r"|gh[opusr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+"
+            r"|xox[baprs]-[A-Za-z0-9-]+"
+            r"|BEGIN (?:RSA |OPENSSH |EC |DSA |ENCRYPTED )?PRIVATE KEY)"
+        )
+        local_path_pattern = re.compile(r"(/Users/|/home/|/Volumes/)")
+        secret_hits: list[str] = []
+        path_hits: list[str] = []
+        for rel_path in tracked:
+            if rel_path.endswith(".DS_Store"):
+                continue
+            full_path = ROOT / rel_path
+            if not full_path.is_file():
+                continue
+            try:
+                raw = full_path.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+            text = raw.decode("utf-8", errors="ignore")
+            for m in secret_pattern.finditer(text):
+                line_no = text[: m.start()].count("\n") + 1
+                secret_hits.append(f"{rel_path}:{line_no}: secret-like token")
+            if not rel_path.startswith("tests/"):
+                for m in local_path_pattern.finditer(text):
+                    line_no = text[: m.start()].count("\n") + 1
+                    path_hits.append(f"{rel_path}:{line_no}: {m.group(0)}")
+
+        self.assertEqual(
+            secret_hits,
+            [],
+            "Secret-like strings detected in tracked public files:\n"
+            + "\n".join(secret_hits),
+        )
+        self.assertEqual(
+            path_hits,
+            [],
+            "Machine-local absolute paths leaked into tracked public files:\n"
+            + "\n".join(path_hits),
+        )
+
         rooms_path = ROOT / "config" / "rooms.json"
         if not rooms_path.exists():
             return
@@ -370,16 +755,46 @@ class ArchitectureInvariantsContractTest(unittest.TestCase):
         pattern = re.compile(
             r"\b(" + "|".join(re.escape(n) for n in private_names) + r")\b"
         )
+        name_prefixes = (
+            "src/",
+            "docs/",
+            "prompts/",
+            "scripts/",
+            "bin/",
+            ".github/",
+            "skills/",
+            "DESIGN-HISTORY/",
+            "migrations/",
+        )
+        name_exact = {
+            "AGENTS.md",
+            "README.md",
+            "README.zh-CN.md",
+            "ARCHITECTURE.md",
+            "schema.md",
+            "config/schema.sql",
+            ".env.example",
+            ".gitignore",
+        }
         name_hits: list[str] = []
         for rel_path in tracked:
-            is_src = rel_path.startswith("src/") and rel_path.endswith(".py")
-            is_example_cfg = (
-                rel_path.startswith("config/")
-                and rel_path.endswith(".example.json")
+            is_checked = (
+                rel_path in name_exact
+                or rel_path.startswith(name_prefixes)
+                or (rel_path.startswith("config/") and rel_path.endswith(".example.json"))
             )
-            if not (is_src or is_example_cfg):
+            if not is_checked or rel_path.endswith(".DS_Store"):
                 continue
-            text = (ROOT / rel_path).read_text(encoding="utf-8")
+            full_path = ROOT / rel_path
+            if not full_path.is_file():
+                continue
+            try:
+                raw = full_path.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+            text = raw.decode("utf-8", errors="ignore")
             for m in pattern.finditer(text):
                 line_no = text[: m.start()].count("\n") + 1
                 name_hits.append(f"{rel_path}:{line_no}: {m.group(0)}")

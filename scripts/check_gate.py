@@ -1,23 +1,46 @@
 #!/usr/bin/env python3
-"""Deterministic diff-risk gate for Neroli.
+"""Deterministic diff-risk, test-routing, and stamp gate for Neroli.
 
-Checks git changes against a base ref (plus uncommitted workspace changes) to:
-1. Classify touched files into Red-Zone vs Green/Gray.
-2. Detect potential weakening of locked tests under tests/contracts/
-   (net removal of `def test_` or `assert` / `self.assert*` lines).
+Pure standard library. Uses ``origin/main`` as the default base ref when it
+exists (falling back to ``main``) so unpushed commits on ``main`` and feature
+branches are both covered identically.
 
-Pure standard library; exits non-zero if --strict-contracts is passed and a
-locked contract test appears weakened.
+Stamps live inside ``.git/`` (never tracked in the repository):
+- ``.git/neroli-gate-stamp.json``: records passing ``bin/gate.sh`` for ``tree_hash``.
+- ``.git/neroli-verify-stamp.json``: records independent read-only Verify for ``red_hash``.
+
+Both hashes are computed from file contents / binary diff (NOT ``HEAD`` SHA),
+so running ``bin/gate.sh`` right before ``git commit`` remains valid after
+committing the exact same contents.
 """
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import hashlib
+import json
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+def _resolve_git_dir() -> Path:
+    proc = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--git-dir"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        raw = Path(proc.stdout.strip())
+        return raw if raw.is_absolute() else (ROOT / raw)
+    return ROOT / ".git"
+
+
+GIT_DIR = _resolve_git_dir()
+GATE_STAMP_FILE = GIT_DIR / "neroli-gate-stamp.json"
+VERIFY_STAMP_FILE = GIT_DIR / "neroli-verify-stamp.json"
 
 RED_ZONE_EXACT: frozenset[str] = frozenset({
     "src/db.py",
@@ -37,21 +60,63 @@ RED_ZONE_PREFIXES: tuple[str, ...] = (
     ".github/workflows/",
 )
 
+# Domain-to-test-directory mapping for targeted test routing.
+MODULE_TO_TEST_DIR: dict[str, str] = {
+    "agy_adapter.py": "ingest",
+    "claude_ai_adapter.py": "ingest",
+    "claude_code_adapter.py": "ingest",
+    "kelivo_adapter.py": "ingest",
+    "loaders.py": "ingest",
+    "incremental.py": "ingest",
+    "gen_cards.py": "card_gen",
+    "tree_cards.py": "card_gen",
+    "embedding.py": "index",
+    "entity_resolve.py": "index",
+    "graph.py": "index",
+    "community.py": "index",
+    "salience.py": "index",
+    "context.py": "midlayer",
+    "last24.py": "midlayer",
+    "treesnap.py": "midlayer",
+    "curator.py": "midlayer",
+    "tempo.py": "midlayer",
+    "pins.py": "midlayer",
+    "history.py": "search",
+    "mcp_server.py": "search",
+}
+
 TEST_DEF_RE = re.compile(r"^\s*def\s+test_[A-Za-z0-9_]*\s*\(")
 ASSERT_RE = re.compile(r"^\s*(?:self\.assert[A-Za-z0-9_]*\s*\(|assert\s+)")
 
 
-def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _git(*args: str, check: bool = True, text: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-C", str(ROOT), *args],
         capture_output=True,
-        text=True,
+        text=text,
         check=check,
     )
 
 
 def _ref_exists(ref: str) -> bool:
     return _git("rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0
+
+
+def _resolve_default_base(explicit_base: str | None) -> str:
+    if explicit_base:
+        return explicit_base
+    if _ref_exists("origin/main"):
+        return "origin/main"
+    return "main"
+
+
+def _merge_base_ref(base: str) -> str | None:
+    if not _ref_exists(base):
+        return None
+    mb = _git("merge-base", base, "HEAD", check=False)
+    if mb.returncode == 0 and mb.stdout.strip():
+        return mb.stdout.strip()
+    return base
 
 
 def _collect_changed_files(base: str) -> list[str]:
@@ -75,6 +140,77 @@ def _is_red_zone(rel_path: str) -> bool:
     if rel_path in RED_ZONE_EXACT:
         return True
     return any(rel_path.startswith(prefix) for prefix in RED_ZONE_PREFIXES)
+
+
+def _compute_state_hashes(base: str) -> tuple[str, list[str], str]:
+    """Return ``(tree_hash, red_files, red_hash)`` derived strictly from file contents.
+
+    Hashes each changed file's current bytes (or ``<deleted>``) uniformly
+    regardless of whether it is untracked, staged, or already committed, so
+    committing right after ``bin/gate.sh`` never invalidates the stamp.
+    """
+    changed = _collect_changed_files(base)
+    red_files = [p for p in changed if _is_red_zone(p)]
+    base_ref = _merge_base_ref(base)
+
+    h_tree = hashlib.sha256()
+    h_tree.update(f"base:{base_ref or '<none>'}\n".encode("utf-8"))
+    for rel in changed:
+        full = ROOT / rel
+        h_tree.update(f"FILE:{rel}\n".encode("utf-8"))
+        if full.is_file():
+            h_tree.update(hashlib.sha256(full.read_bytes()).digest())
+        else:
+            h_tree.update(b"<deleted>")
+    tree_hash = h_tree.hexdigest()
+
+    if not red_files:
+        return tree_hash, [], ""
+
+    h_red = hashlib.sha256()
+    for rel in sorted(red_files):
+        full = ROOT / rel
+        h_red.update(f"RED:{rel}\n".encode("utf-8"))
+        if full.is_file():
+            h_red.update(hashlib.sha256(full.read_bytes()).digest())
+        else:
+            h_red.update(b"<deleted>")
+    return tree_hash, red_files, h_red.hexdigest()
+
+
+def _route_test_dirs(changed: list[str]) -> list[str]:
+    """Return test suite dirs to run: ``['all']`` or subset under ``tests/``."""
+    if not changed:
+        return ["contracts"]
+
+    dirs: set[str] = {"contracts"}
+    for rel in changed:
+        if _is_red_zone(rel):
+            return ["all"]
+        if rel.endswith(".md") or rel.startswith(("docs/", "prompts/")):
+            continue
+        if rel.startswith("tests/"):
+            parts = rel.split("/")
+            if len(parts) >= 2 and (ROOT / "tests" / parts[1]).is_dir():
+                dirs.add(parts[1])
+            else:
+                return ["all"]
+            continue
+        if rel.startswith("src/retrieval/"):
+            dirs.add("search")
+            continue
+        if rel.startswith("src/"):
+            fname = rel.split("/", 1)[1]
+            mapped = MODULE_TO_TEST_DIR.get(fname)
+            if mapped:
+                dirs.add(mapped)
+            else:
+                # Core, orchestrator, or unknown src/ module -> full suite
+                return ["all"]
+            continue
+        return ["all"]
+
+    return sorted(dirs)
 
 
 def _count_diff_deltas(diff_text: str) -> tuple[int, int]:
@@ -134,60 +270,183 @@ def _contract_diff_for_file(rel_path: str) -> str:
     return "\n".join(parts)
 
 
+def _load_json(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _now_iso() -> str:
+    return dt.datetime.now(dt.UTC).isoformat()
+
+
+def _check_weakened_contracts(base: str, changed: list[str]) -> list[tuple[str, int, int]]:
+    contract_touched = [
+        p for p in changed if p.startswith("tests/contracts/") and p.endswith(".py")
+    ]
+    if not contract_touched:
+        return []
+
+    weakened: list[tuple[str, int, int]] = []
+    base_ref = _merge_base_ref(base)
+    if base_ref is not None:
+        full_diff = _git("diff", "-M", "-U0", base_ref, check=False)
+        by_file = _split_diff_by_file(full_diff.stdout)
+        for rel in contract_touched:
+            d_text = by_file.get(rel, "")
+            td, ad = _count_diff_deltas(d_text)
+            if td < 0 or ad < 0:
+                weakened.append((rel, td, ad))
+    else:
+        for rel in contract_touched:
+            d_text = _contract_diff_for_file(rel)
+            td, ad = _count_diff_deltas(d_text)
+            if td < 0 or ad < 0:
+                weakened.append((rel, td, ad))
+    return weakened
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Neroli diff-risk gate")
-    parser.add_argument("--base", default="main", help="Git base ref for comparison (default: main)")
+    parser = argparse.ArgumentParser(description="Neroli diff-risk, routing, and stamp gate")
+    parser.add_argument(
+        "--base",
+        default=None,
+        help="Git base ref for comparison (default: origin/main if present, else main)",
+    )
     parser.add_argument(
         "--strict-contracts",
         action="store_true",
         help="Exit non-zero if locked tests under tests/contracts/ appear weakened",
     )
+    parser.add_argument(
+        "--route-tests",
+        action="store_true",
+        help="Print space-separated test dirs to run ('all' or subdirs under tests/)",
+    )
+    parser.add_argument(
+        "--stamp-gate",
+        action="store_true",
+        help="Write .git/neroli-gate-stamp.json for the current content tree hash",
+    )
+    parser.add_argument(
+        "--gate-mode",
+        default="routed",
+        help="Gate mode label stored by --stamp-gate (e.g. routed, full)",
+    )
+    parser.add_argument(
+        "--stamp-verify",
+        action="store_true",
+        help="Write .git/neroli-verify-stamp.json for the current red-zone content hash",
+    )
+    parser.add_argument(
+        "--note",
+        default="",
+        help="Short verification note stored by --stamp-verify",
+    )
+    parser.add_argument(
+        "--check-ready",
+        action="store_true",
+        help="Exit non-zero unless gate stamp matches tree_hash and (if red) verify stamp matches red_hash",
+    )
     args = parser.parse_args()
 
-    changed = _collect_changed_files(args.base)
-    red_touched = [p for p in changed if _is_red_zone(p)]
-    contract_touched = [
-        p for p in changed if p.startswith("tests/contracts/") and p.endswith(".py")
-    ]
+    base = _resolve_default_base(args.base)
+    changed = _collect_changed_files(base)
 
-    # Compare contract test files holistically across renames (e.g. git mv into tests/contracts/)
-    # plus per-file deltas so pure additions/moves aren't misflagged.
-    base_exists = _ref_exists(args.base)
-    weakened: list[tuple[str, int, int]] = []
-    if contract_touched:
-        if base_exists:
-            mb = _git("merge-base", args.base, "HEAD", check=False)
-            base_ref = mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else args.base
-            # Run full diff with -M so rename detection works across moved files.
-            full_diff = _git("diff", "-M", "-U0", base_ref, check=False)
-            by_file = _split_diff_by_file(full_diff.stdout)
-            for rel in contract_touched:
-                d_text = by_file.get(rel, "")
-                td, ad = _count_diff_deltas(d_text)
-                if td < 0 or ad < 0:
-                    weakened.append((rel, td, ad))
-        else:
-            for rel in contract_touched:
-                d_text = _contract_diff_for_file(rel)
-                td, ad = _count_diff_deltas(d_text)
-                if td < 0 or ad < 0:
-                    weakened.append((rel, td, ad))
+    if args.route_tests:
+        print(" ".join(_route_test_dirs(changed)))
+        return 0
+
+    tree_hash, red_files, red_hash = _compute_state_hashes(base)
+
+    if args.stamp_gate:
+        _write_json(
+            GATE_STAMP_FILE,
+            {
+                "tree_hash": tree_hash,
+                "red_hash": red_hash,
+                "mode": args.gate_mode,
+                "base": base,
+                "timestamp": _now_iso(),
+            },
+        )
+        print(f"[gate] stamped gate pass (mode={args.gate_mode}, tree={tree_hash[:12]})")
+        return 0
+
+    if args.stamp_verify:
+        _write_json(
+            VERIFY_STAMP_FILE,
+            {
+                "verified_red_hash": red_hash,
+                "red_files": red_files,
+                "note": args.note,
+                "base": base,
+                "timestamp": _now_iso(),
+            },
+        )
+        print(f"[gate] stamped independent verify (red={red_hash[:12] or 'none'}, files={len(red_files)})")
+        return 0
+
+    if args.check_ready:
+        if not changed:
+            print("[gate] ready: no changes detected relative to", base)
+            return 0
+        problems: list[str] = []
+        gate_stamp = _load_json(GATE_STAMP_FILE)
+        if not gate_stamp or gate_stamp.get("tree_hash") != tree_hash:
+            problems.append(
+                "Missing or stale gate pass stamp for current changes. Run: ./bin/gate.sh"
+            )
+        if red_hash:
+            verify_stamp = _load_json(VERIFY_STAMP_FILE)
+            if not verify_stamp or verify_stamp.get("verified_red_hash") != red_hash:
+                listed = ", ".join(red_files)
+                problems.append(
+                    f"Red-zone files changed without matching independent Verify stamp ({listed}). "
+                    "Run independent read-only review on `git diff`, then: "
+                    'python3 scripts/check_gate.py --stamp-verify --note "<summary>"'
+                )
+        if problems:
+            print("[gate] BLOCKED:", file=sys.stderr)
+            for msg in problems:
+                print(f"  - {msg}", file=sys.stderr)
+            return 1
+        print(
+            f"[gate] ready (tree={tree_hash[:12]}, red={red_hash[:12] or 'none'})"
+        )
+        return 0
+
+    base_exists = _ref_exists(base)
+    weakened = _check_weakened_contracts(base, changed)
 
     print("=== Neroli Gate Report ===")
-    print(f"Base ref: {args.base} (exists={base_exists})")
+    print(f"Base ref: {base} (exists={base_exists})")
     print(f"Changed files: {len(changed)}")
+    print(f"Tree hash: {tree_hash[:12]}")
     if not base_exists:
-        print(f"WARNING: base ref {args.base!r} not found; only uncommitted workspace changes were inspected.")
+        print(f"WARNING: base ref {base!r} not found; only uncommitted workspace changes were inspected.")
 
     if not changed:
         print("Status: GREEN (no changes detected)")
         return 0
 
-    if red_touched:
+    if red_files:
+        verify_stamp = _load_json(VERIFY_STAMP_FILE)
+        verified = bool(verify_stamp and verify_stamp.get("verified_red_hash") == red_hash)
         print("Status: RED_ZONE_TOUCHED")
-        print("Needs Independent Verify: YES")
+        print(f"Red hash: {red_hash[:12]} (verified={'YES' if verified else 'NO'})")
+        print(f"Needs Independent Verify: {'NO (stamp valid)' if verified else 'YES'}")
         print("Red-zone files touched:")
-        for p in red_touched:
+        for p in red_files:
             print(f"  - {p}")
     else:
         print("Status: GREEN")

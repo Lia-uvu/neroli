@@ -34,10 +34,17 @@ Red-zone paths (require independent read-only Verify review of `git diff` before
 - `tests/contracts/`
 - `.gitignore`, `bin/gate.sh`, `scripts/check_gate.py`, `.github/workflows/`
 
-Always work on a feature branch and run the local gate before committing:
+Always run the local gate before pushing or merging (hard-enforced by local hooks):
 
 ```sh
-./bin/gate.sh
+./bin/gate.sh          # diff-routed tests + risk report + stamp
+./bin/gate.sh --full   # force full test suite
 ```
 
-`./bin/gate.sh` runs `tests/contracts/`, the full `tests/` suite, and `scripts/check_gate.py` (red-zone detection and locked-test weakening checks).
+When red-zone files change, obtain an independent read-only Verify review of `git diff` and stamp the red-zone content hash (unchanged red-zone hashes are cached and skip re-review):
+
+```sh
+python3 scripts/check_gate.py --stamp-verify --note "<summary>"
+```
+
+`scripts/check_gate.py --check-ready` verifies both the gate pass stamp and (when red-zone files changed) the independent Verify stamp.
