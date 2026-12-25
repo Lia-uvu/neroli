@@ -86,12 +86,14 @@ def fetch_keyword_candidates(
     query: str,
     limit: int,
 ) -> list[RuntimeCandidate]:
-    """Fetch local-only FTS5/tag hits annotated with primary cluster_id."""
+    """Fetch local-only FTS5/tag hits annotated with cluster, tags, and visible body."""
     hits = search(conn, view, query, mode="keyword", limit=limit)
     if not hits:
         return []
     card_ids = [h.card_id for h in hits]
     cluster_by_card: dict[str, str] = {}
+    body_by_card: dict[str, str] = {}
+    tags_by_card: dict[str, list[str]] = {}
     placeholders = ", ".join("?" for _ in card_ids)
     try:
         rows = conn.execute(
@@ -110,6 +112,47 @@ def fetch_keyword_candidates(
     except sqlite3.OperationalError:
         pass
 
+    try:
+        card_rows = conn.execute(
+            f"""
+            SELECT card_id, room, share, private
+            FROM cards
+            WHERE card_id IN ({placeholders})
+            """,
+            card_ids,
+        ).fetchall()
+        for r in card_rows:
+            cid = str(r["card_id"])
+            if not policy.allows(view, policy.Field.CARD_ROW, r):
+                continue
+            parts: list[str] = []
+            share_text = str(r["share"] or "").strip()
+            if share_text:
+                parts.append(share_text)
+            if policy.allows(view, policy.Field.PRIVATE, r):
+                priv_text = str(r["private"] or "").strip()
+                if priv_text:
+                    parts.append(priv_text)
+            if parts:
+                body_by_card[cid] = "\n".join(parts)
+    except sqlite3.OperationalError:
+        pass
+
+    try:
+        tag_rows = conn.execute(
+            f"""
+            SELECT card_id, tag
+            FROM card_tags
+            WHERE card_id IN ({placeholders})
+            ORDER BY card_id, tag
+            """,
+            card_ids,
+        ).fetchall()
+        for r in tag_rows:
+            tags_by_card.setdefault(str(r["card_id"]), []).append(str(r["tag"]))
+    except sqlite3.OperationalError:
+        pass
+
     return [
         RuntimeCandidate(
             card_id=h.card_id,
@@ -118,6 +161,8 @@ def fetch_keyword_candidates(
             room=h.room or "",
             cluster_id=cluster_by_card.get(h.card_id, ""),
             score=h.score,
+            body=body_by_card.get(h.card_id, ""),
+            tags=" / ".join(tags_by_card.get(h.card_id, [])),
         )
         for h in hits
     ]

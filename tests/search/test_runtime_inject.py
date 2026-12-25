@@ -299,7 +299,11 @@ class RuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(sent["messages"][0]["role"], "system")
         user_msg = sent["messages"][1]["content"]
         self.assertIn("c_old_a", user_msg)
+        self.assertIn("公开炖肉分享", user_msg)
+        self.assertIn("房间A私密笔记", user_msg)
         self.assertIn("c_share_b", user_msg)
+        self.assertIn("B房公开炖肉正文", user_msg)
+        self.assertNotIn("B房不能泄露的私密", user_msg)
         self.assertNotIn("c_priv_b", user_msg)
         self.assertNotIn("c_recent_a", user_msg)
 

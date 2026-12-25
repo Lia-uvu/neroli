@@ -26,10 +26,10 @@ _JSON_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
 GATE_SYSTEM_PROMPT = (
     "You are a strict relevance gate for implicit historical memory recall "
     "(unknown unknowns). Given the user's current message and a list of "
-    "candidate historical memory cards (card_id | date | room | cluster | "
-    "headline), pick ONLY cards containing a concrete forgotten precedent, "
-    "prior decision, or non-obvious blind spot directly relevant to what the "
-    "user is talking about right now.\n"
+    "candidate historical memory cards (with card_id, date, room, cluster, "
+    "headline, optional tags, and visible body), pick ONLY cards containing "
+    "a concrete forgotten precedent, prior decision, or non-obvious blind "
+    "spot directly relevant to what the user is talking about right now.\n"
     "Rules:\n"
     "- Return ONLY a valid JSON object: {\"ids\": [\"...\"]}.\n"
     "- Select 0 to max_inject card_ids, strictly from the provided candidates.\n"
@@ -48,6 +48,8 @@ class RuntimeCandidate:
     room: str
     cluster_id: str = ""
     score: float = 0.0
+    body: str = ""
+    tags: str = ""
 
 
 @dataclass(frozen=True)
@@ -57,7 +59,7 @@ class RuntimeConfig:
     timeout_seconds: float = 2.5
     max_tokens: int = 80
     max_inject: int = 2
-    candidate_limit: int = 12
+    candidate_limit: int = 6
     debounce_top_k: int = 5
     debounce_top_slots: int = 2
     cooldown_turns: int = 15
@@ -315,15 +317,22 @@ def build_gate_messages(
 ) -> list[dict[str, str]]:
     """Build prefix-cache-friendly chat messages for the relevance gate model."""
     trimmed_input = (user_input or "").strip()[:800]
-    lines = [
-        f"- {c.card_id} | {_date_prefix(c.timestamp)} | {c.room} | "
-        f"{c.cluster_id or '-'} | {c.headline.replace(chr(10), ' ').strip()}"
-        for c in candidates
-    ]
+    blocks: list[str] = []
+    for c in candidates:
+        headline = c.headline.replace("\n", " ").strip()
+        parts = [
+            f"- {c.card_id} | {_date_prefix(c.timestamp)} | {c.room} | "
+            f"{c.cluster_id or '-'} | {headline}"
+        ]
+        if c.tags.strip():
+            parts.append(f"  tags: {c.tags.strip()}")
+        if c.body.strip():
+            parts.append(f"  body: {c.body.strip()}")
+        blocks.append("\n".join(parts))
     user_content = (
         f"max_inject: {max_inject}\n\n"
         f"Current user message:\n{trimmed_input}\n\n"
-        f"Candidate memory cards:\n" + "\n".join(lines)
+        f"Candidate memory cards:\n" + "\n\n".join(blocks)
     )
     return [
         {"role": "system", "content": GATE_SYSTEM_PROMPT},
