@@ -1,0 +1,43 @@
+# Neroli Agent Map
+
+Public repository (`Lia-uvu/neroli`). Never commit local paths, secrets, `.env`, `config/rooms.json`, `config/settings.json`, `*.local.md`, `skills/design/`, or private persona files. Never touch live `data/` or launchd jobs during refactors or tests.
+
+## 1. Architecture Grid (6 Horizontal Domains × 3 Vertical Layers)
+
+Horizontal domains isolate pipeline stages (no cross-domain imports except `search -> embedding`, enforced by `tests/contracts/test_architecture_invariants.py`). Vertical layers isolate side effects so dependencies flow strictly downward:
+
+| Vertical Layer | Modules | Rule |
+|---|---|---|
+| **Green · `PURE_CORE` (black-box)** | `memory_types`, `submitcheck`, `summarycheck`, `timefmt` *(plus extracted `*_core` modules & pure submodules locked in `test_architecture_invariants.py`)* | Pure computation/formatting. Forbidden to import `db`, `policy`, `model`, `workbench`, `tree_topology`, any domain/orchestrator, or `sqlite3`/`urllib`/`http`/`requests`/`httpx`/`socket`/`subprocess`. Safe to rewrite as a black box against I/O contracts. |
+| **Red · `INFRA_CORE` (high-risk I/O)** | `config`, `db`, `policy`, `model`, `workbench`, `tree_topology` | Single exits for configuration, SQLite/migrations, privacy visibility, LLM/network calls, sandboxed runs, and raw tree topology. Strictly forbidden to import any domain or orchestrator module. |
+| **Gray · `ORCHESTRATORS` & Domain Glue** | Orchestrators: `cli`, `pipeline`, `card_queue`, `outputs` | Wire `INFRA_CORE` and `PURE_CORE` together. Keep thin; extract pure logic into `PURE_CORE` when modifying fat modules. |
+
+Horizontal business domains:
+
+1. **`ingest`** (`agy_adapter`, `claude_ai_adapter`, `claude_code_adapter`, `kelivo_adapter`, `loaders`, `incremental`) — Normalize client logs into immutable `conversation_nodes` + observations.
+2. **`card_gen`** (`gen_cards`, `tree_cards`) — Plan tree windows and turn conversations into persona-voiced event cards.
+3. **`index`** (`embedding`, `entity_resolve`, `graph`, `community`, `salience`) — Embed cards, resolve entities, run Leiden clustering, and score per-leaf salience.
+4. **`context`** (`context`, `last24`, `summarycheck`) — Build `cards-last-24.md` and `summary-last-24.md`.
+5. **`midlayer`** (`treesnap`, `curator`, `submitcheck`, `tempo`, `pins`) — Render multi-scale tree snapshots, maintain pins, and rewrite `digest.md` from scratch.
+6. **`search`** (`retrieval`, `history`, `mcp_server`) — Hybrid recall, platter rendering, room-owned history lookup, and MCP tool server.
+
+## 2. Two-Tier Tests
+
+- **Locked layer (`tests/contracts/`)**: High-bar invariants (`test_architecture_invariants.py`, `test_policy.py`, `test_locking.py`, `test_conversation_tree_contract.py`, `test_unified_pool.py`, `test_source_independence.py`, `test_turns_watermark.py`, `test_smoke_pipeline.py`). **Never delete or weaken existing assertions** to make a change pass.
+- **Free layer (all other `tests/*/` dirs)**: Add freely for new features and bug fixes; treat implementation-coupled tests as disposable during dedicated cleanup refactors.
+
+## 3. Red / Green Change Policy & Local Gate
+
+Red-zone paths (require independent read-only Verify review of `git diff` before merging):
+- `src/db.py`, `src/policy.py`, `src/config.py`, `src/model.py`, `src/workbench.py`, `src/tree_topology.py`
+- `migrations/`
+- `tests/contracts/`
+- `.gitignore`, `bin/gate.sh`, `scripts/check_gate.py`, `.github/workflows/`
+
+Always work on a feature branch and run the local gate before committing:
+
+```sh
+./bin/gate.sh
+```
+
+`./bin/gate.sh` runs `tests/contracts/`, the full `tests/` suite, and `scripts/check_gate.py` (red-zone detection and locked-test weakening checks).
