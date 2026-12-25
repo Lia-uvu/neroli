@@ -41,7 +41,7 @@ Always run the local gate before pushing or merging (hard-enforced by local hook
 ./bin/gate.sh --full   # force full test suite
 ```
 
-When red-zone files change, obtain an independent read-only Verify review of `git diff` and stamp the red-zone content hash (unchanged red-zone hashes are cached and skip re-review):
+When red-zone files change, obtain an independent read-only Verify review of `git diff` following [docs/verify-rubric.md](docs/verify-rubric.md) and stamp the red-zone content hash (unchanged red-zone hashes are cached and skip re-review):
 
 ```sh
 python3 scripts/check_gate.py --stamp-verify --note "<summary>"

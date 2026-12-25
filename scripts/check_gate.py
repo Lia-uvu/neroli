@@ -412,7 +412,7 @@ def main() -> int:
                 listed = ", ".join(red_files)
                 problems.append(
                     f"Red-zone files changed without matching independent Verify stamp ({listed}). "
-                    "Run independent read-only review on `git diff`, then: "
+                    "Run independent read-only review using docs/verify-rubric.md on `git diff`, then: "
                     'python3 scripts/check_gate.py --stamp-verify --note "<summary>"'
                 )
         if problems:
