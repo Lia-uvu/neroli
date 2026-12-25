@@ -15,7 +15,7 @@ sqlite3 data/fragments.db "PRAGMA user_version;
   SELECT COUNT(*) FROM conversation_nodes;"
 ```
 
-user_version is `18`; count is > 0 (assuming the configured `sources` project paths contain history). Zero count with existing `.jsonl` files means `sources[].path` is wrong — go back to configure.md.
+user_version is `21`; count is > 0 (assuming the configured `sources` project paths contain history). Zero count with existing `.jsonl` files means `sources[].path` is wrong — go back to configure.md.
 
 ## Room files
 

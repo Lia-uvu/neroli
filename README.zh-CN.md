@@ -28,7 +28,7 @@ client logs ──► conversation_nodes ──► cards          (持久底账)
 
 往后的夜里，整理 agent（`curator`）读取远近景深分明的主题树快照，配合绑在永久 `card_id` 上的房间图钉板与只读 `./recall` 查证，从白纸状态重写长期背景 `digest.md`（不回喂旧稿，免得措辞僵化或误读传代）。这张卡只要推着主线动了，影响就会沉淀进常驻背景里。
 
-哪怕过了大半年、早已退到远景，只要聊起相关话题，随时能用只读的 `recall`（CLI 或 MCP）按语义、关键词或 `--tag` 时间线把它捞出来——关键卡展开、日常卡折叠，还能下钻回最初的原话。一旦被重新翻开，访问热度就会回升，下次夜间快照时自然浮回近景。
+哪怕过了大半年、早已退到远景，只要聊起相关话题，随时能用只读的 `recall`（CLI 或 MCP）按语义、关键词或 `--tag` 时间线把它捞出来——关键卡展开、日常卡折叠，还能下钻回最初的原话。也可按需开启 PreInvocation 实时召回钩子（`runtime_inject`），在本地检索命中相关旧卡时经防抖和单次 API 门控顺手注入精简的 `card_id`/标题指针（零重试、失败放行）。一旦被重新翻开，访问热度就会回升，下次夜间快照时自然浮回近景。
 
 回头看这张卡走过的全过程，只有最开始落盘的原始对话树和事件卡是持久不变的底账。后面它怎么聚成树、怎么打分、怎么写进摘要和被检索，全是挂在 SQLite 表上互不耦合的派生层——想换算法随时推倒重算，底下的记忆永远不会坏。
 
@@ -42,7 +42,7 @@ client logs ──► conversation_nodes ──► cards          (持久底账)
 | 表结构与隐私收口 | `config/schema.sql`, `src/db.py`, `src/policy.py` |
 | 夜间主题树与显著度 | `src/entity_resolve.py`, `src/graph.py`, `src/community.py`, `src/salience.py` |
 | 24h 上下文与夜间整理 | `src/last24.py`, `src/treesnap.py`, `src/pins.py`, `src/curator.py`, `src/workbench.py` |
-| 按需检索与 MCP | `src/retrieval/`, `bin/recall.py`, `src/mcp_server.py` |
+| 按需检索、实时注入与 MCP | `src/retrieval/`, `bin/recall.py`, `bin/runtime-inject.py`, `src/mcp_server.py` |
 
 想细看背后的设计取舍、协议规格或日常维护：
 

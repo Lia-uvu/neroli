@@ -26,13 +26,17 @@ Append to the room agent's instructions file (e.g. `CLAUDE.md`), wrapped in mark
 ```markdown
 <!-- yard:tools:begin -->
 ## Memory (Neroli)
-- Search long-term memory: `python3 <repo-root>/bin/recall.py "<keyword>"` (auto-infers `--viewer` inside a configured room dir; outside a room defaults to share-only with a notice, or pass `--viewer <room|*>`) — or use `--top`, `--cluster <id>`, `--card <id>`, `--hours 24`; or connect `<repo-root>/bin/neroli-mcp.py` (`neroli_recall`, `neroli_card`, `neroli_cluster`).
+- Search long-term memory: `python3 <repo-root>/bin/recall.py "<keyword>"` (auto-infers `--viewer` inside a configured room dir; outside a room defaults to share-only with a notice, or pass `--viewer <room|*>`) — or use `--top`, `--cluster <id>`, `--card <id>`, `--hours 24`; or connect `<repo-root>/bin/neroli-mcp.py` (`neroli_recall`, `neroli_card`, `neroli_cluster`; if your client supports eager MCP tool loading, mark all three eager to skip lazy schema lookups).
 - Rhythm: short chats aren't kept, new content cards within ~1h, digest updates overnight — say so instead of guessing when asked why you don't remember something.
 - not: don't edit cards-last-24.md / summary-last-24.md / digest.md (regenerated); digest.md is a bounded projection of the current memory tree, not history — search instead.
 <!-- yard:tools:end -->
 ```
 
 **Checkpoint:** open a fresh session in the room; the agent sees the injected context, empty files produced no headers, and one retrieval command actually runs from the agent's working directory.
+
+## (c) Optional runtime pointer injection
+
+If the harness exposes a pre-invocation hook and the user wants lightweight mid-conversation reminders of older cards without relying on the agent to remember to search, wire `<repo-root>/bin/runtime-inject.py --stdin-agy` to that hook, point `settings.runtime_inject.model_profile` at a fast `provider: "api"` profile, and enable both `settings.runtime_inject.enabled: true` and `outputs.runtime_inject: true` for the target room. It runs local recall with debounce/cooldown and a single-shot relevance gate (zero retries, fails open) and injects only brief `card_id`/headline pointers. Leave it off by default unless requested.
 
 ## Acceptance (you check, then report)
 

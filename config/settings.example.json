@@ -161,7 +161,7 @@
     "timeout_seconds": 2.5,
     "max_tokens": 80,
     "max_inject": 2,
-    "candidate_limit": 12,
+    "candidate_limit": 6,
     "debounce_top_k": 5,
     "debounce_top_slots": 2,
     "cooldown_turns": 15,

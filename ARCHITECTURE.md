@@ -18,7 +18,7 @@
 
 目前原生对话树切换已完成前两步，早期遗留的 `turns` 等过渡表待短期观察后统一清理（见 [docs/roadmap.md](docs/roadmap.md)）。
 
-往上的业务模块之间也守着同样的解耦边界：入库、出卡、实体、聚类、打分、摘要和检索互不 `import`，各自只读写自己负责的表，统一由顶层的 [src/cli.py](src/cli.py) 和 [src/pipeline.py](src/pipeline.py) 编排。任何上层算法随时可以停掉或重写，不会牵连底层已存的节点与卡片。
+往上的业务模块之间也守着同样的解耦边界：六个横向业务域之间禁止互相 `import`（仅保留 `search -> embedding`），纵向则按纯核（`PURE_CORE`）、基础设施（`INFRA_CORE`）和编排层严格单向依赖，由 `tests/contracts/test_architecture_invariants.py` 与 `./bin/gate.sh` 门禁守住（模块网格见 [AGENTS.md](AGENTS.md)）。各模块各自只读写自己负责的表，统一由顶层的 [src/cli.py](src/cli.py) 和 [src/pipeline.py](src/pipeline.py) 编排，任何上层算法随时可以停掉或重写，不会牵连底层已存的节点与卡片。
 
 ## 3. 带房间视角切卡，靠“冻结旧卡 + 先记后替”防写坏
 
@@ -58,5 +58,5 @@
 
 - **Room**：AI 角色视角，定义工作目录、`persona` 与隐私视角，不绑定具体客户端。
 - **Source**：外部日志接入规则，指定 adapter、归属 `room`、监听方式与出卡门槛，方便区分高信噪比聊天与高频命令行日志。
-- **Output**：按房间独立开关的常驻产出（`cards_last24`、`last24_summary`、`midlayer`）。
+- **Output**：按房间独立开关的常驻产出与实时注入（`cards_last24`、`last24_summary`、`midlayer`、`runtime_inject`；其中 `runtime_inject` 走单次低延迟门控且失败放行，只吐精简指针以控制注入开销与误扰）。
 - **ModelProfile**：封装模型与调用通道（CLI / API / Ollama），出卡、摘要、实体裁判与夜间整理按名取用，换模型不改代码。

@@ -42,12 +42,12 @@ bin/backup-db.sh                                   # 在线 .backup + 有 dir �
 sqlite3 data/fragments.db ".backup '/abs/path.db'" # 迁移前仓库外显式快照
 ```
 
-- **版本机制**：当前为 **v18**（`PRAGMA user_version = 18`），`db.connect()` 只校验不做运行时迁移。
+- **版本机制**：当前为 **v21**（`PRAGMA user_version = 21`），`db.connect()` 只校验不做运行时迁移。
 - **标准迁移顺序**：停两个白天 watcher → 确认无活跃 `data/ingest.lock.d` → 在线备份到仓库外 → `sqlite3 data/fragments.db < migrations/NNN-*.sql` → 检查 `PRAGMA user_version; PRAGMA quick_check; PRAGMA foreign_key_check;` → 拉起 watcher。
 
 ## 核心布局
 
 - `config/rooms.json`、`config/settings.json`：本机私有配置（模板见 `*.example.json`），改动热生效，无需重启 launchd。
-- `config/schema.sql`：v18 建表唯一正本；`migrations/`：手工 SQL 迁移脚本。
+- `config/schema.sql`：v21 建表唯一正本；`migrations/`：手工 SQL 迁移脚本。
 - `prompts/personas/<room>.md`、`prompts/gen-cards-prompt.md`、`prompts/structure.md`：本机私有 prompt 与房间结构。
 - `data/fragments.db`、`logs/`、`reports/`：本机运行产物（全部 gitignored）。

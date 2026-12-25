@@ -28,7 +28,7 @@ Inside its topic branch, the Card is scored for `salience` along two independent
 
 On subsequent nights, a room's `curator` agent scans a multi-scale snapshot of that topic tree—where recent or room-lived branches stay sharp while distant cold branches fade into outline—alongside a per-room `card_id` pin board for multi-month threads and a read-only `./recall` sandbox for fact-checking. Working from a blank slate rather than editing yesterday's file, it rewrites `digest.md`, folding whatever moved a storyline forward into the agent's always-on background.
 
-Months later, long after the Card has faded from active summaries, any related conversation can pull it back on demand through `recall` (CLI or MCP) via hybrid lexical/semantic search or cross-branch `--tag` timelines—unfolding key Cards, collapsing routine ones, and drilling down to verbatim source messages when exact words matter. Opening it bumps its access heat, warming that branch back into focus in the next nightly snapshot.
+Months later, long after the Card has faded from active summaries, any related conversation can pull it back on demand through `recall` (CLI or MCP) via hybrid lexical/semantic search or cross-branch `--tag` timelines—unfolding key Cards, collapsing routine ones, and drilling down to verbatim source messages when exact words matter. An optional PreInvocation hook (`runtime_inject`) can also surface brief `card_id`/headline pointers automatically when local recall spots a relevant older Card (debounced, single-shot API gate, fails open). Opening a Card bumps its access heat, warming that branch back into focus in the next nightly snapshot.
 
 Looking back across that entire path, only the initial conversation tree and the event Cards are permanent state. Everything that happens to a Card afterward—clustering, salience, digests, search—lives in decoupled, rebuildable SQLite layers, so you can swap models or redesign upper algorithms anytime without putting stored memories at risk.
 
@@ -42,7 +42,7 @@ Where each step of that lifecycle lives in the repository:
 | Schema & visibility | `config/schema.sql`, `src/db.py`, `src/policy.py` |
 | Nightly tree & salience | `src/entity_resolve.py`, `src/graph.py`, `src/community.py`, `src/salience.py` |
 | 24h context & curation | `src/last24.py`, `src/treesnap.py`, `src/pins.py`, `src/curator.py`, `src/workbench.py` |
-| Search & MCP | `src/retrieval/`, `bin/recall.py`, `src/mcp_server.py` |
+| Search, runtime inject & MCP | `src/retrieval/`, `bin/recall.py`, `bin/runtime-inject.py`, `src/mcp_server.py` |
 
 For deeper design rationale, contracts, and day-to-day maintenance:
 
