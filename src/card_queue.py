@@ -12,7 +12,7 @@ from typing import Any
 import config
 import gen_cards
 import pipeline
-import tree_cards
+import tree_topology
 from config import Config, ModelProfile
 from context import rebuild_context
 from db import create_pipeline_run, record_model_call, room_for_session, source_for_session
@@ -163,11 +163,11 @@ def export_card_jobs(
             )
 
     candidates: list[tuple[str, str, str | None, ModelProfile, Path]] = []
-    all_branches: dict[str, tree_cards.TreeBranch] | None = None
+    all_branches: dict[str, tree_topology.TreeBranch] | None = None
     if session_ids is not None:
         for sid in session_ids:
             if all_branches is None and not _has_fast_session_metadata(conn, sid):
-                all_branches = tree_cards.decompose_forest(conn)
+                all_branches = tree_topology.decompose_forest(conn)
             room = room_for_session(
                 conn, sid, cfg=active_cfg, branches_by_id=all_branches
             )
@@ -211,7 +211,7 @@ def export_card_jobs(
                 return []
 
     pending_by_dir: dict[Path, set[str]] = {}
-    forest_by_scope: dict[tuple[str, str], dict[str, tree_cards.TreeBranch]] = {}
+    forest_by_scope: dict[tuple[str, str], dict[str, tree_topology.TreeBranch]] = {}
     exported: list[dict[str, Any]] = []
     for sid, room, source, profile, dest in candidates:
         if len(exported) >= limit:
@@ -224,12 +224,12 @@ def export_card_jobs(
             continue
 
         if all_branches is not None:
-            branches_for_sid: dict[str, tree_cards.TreeBranch] | None = all_branches
+            branches_for_sid: dict[str, tree_topology.TreeBranch] | None = all_branches
         elif source and source != "legacy":
             scope_key = (source, room)
             branches_for_sid = forest_by_scope.get(scope_key)
             if branches_for_sid is None:
-                branches_for_sid = tree_cards.decompose_forest(
+                branches_for_sid = tree_topology.decompose_forest(
                     conn, source_rooms=[scope_key]
                 )
                 forest_by_scope[scope_key] = branches_for_sid

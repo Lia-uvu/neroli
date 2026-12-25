@@ -20,6 +20,7 @@ import config  # noqa: E402
 import db  # noqa: E402
 import gen_cards  # noqa: E402
 import tree_cards  # noqa: E402
+import tree_topology  # noqa: E402
 from loaders import load_conversation_tree  # noqa: E402
 
 
@@ -590,7 +591,7 @@ class CardQueueTest(unittest.TestCase):
         self._ingest_rounds(3, prefix="loft-1", source="porch", room="loft", cfg=cfg)
 
         with mock.patch.object(
-            tree_cards, "decompose_forest", wraps=tree_cards.decompose_forest
+            tree_topology, "decompose_forest", wraps=tree_topology.decompose_forest
         ) as spy:
             exported = card_queue.export_card_jobs(
                 self.conn,
@@ -627,7 +628,7 @@ class CardQueueTest(unittest.TestCase):
         )
 
         with mock.patch.object(
-            tree_cards, "decompose_forest", wraps=tree_cards.decompose_forest
+            tree_topology, "decompose_forest", wraps=tree_topology.decompose_forest
         ) as spy:
             res = card_queue.import_card_jobs(self.conn, cfg=self.cfg, no_index=True)
 
@@ -641,7 +642,7 @@ class CardQueueTest(unittest.TestCase):
         self._ingest_rounds(2, prefix="scoped-1", source="porch", room="den")
 
         with mock.patch.object(
-            tree_cards, "decompose_forest", wraps=tree_cards.decompose_forest
+            tree_topology, "decompose_forest", wraps=tree_topology.decompose_forest
         ) as spy:
             branch, _ = tree_cards.resolve_tree_branch(
                 self.conn, "nonexistent-session", room="den"

@@ -19,15 +19,37 @@ sys.path.insert(0, str(SRC_DIR))
 
 import db  # noqa: E402
 
-SHARED_CORE = frozenset({
+PURE_CORE = frozenset({
+    "memory_types",
+    "submitcheck",
+    "summarycheck",
+    "timefmt",
+})
+
+INFRA_CORE = frozenset({
     "config",
     "db",
-    "memory_types",
     "model",
     "policy",
-    "timefmt",
+    "tree_topology",
     "workbench",
 })
+
+PURE_SUBMODULES: frozenset[str] = frozenset()
+
+FORBIDDEN_PURE_LOCAL_IMPORTS = INFRA_CORE - frozenset({"config"})
+
+FORBIDDEN_PURE_IO_IMPORTS = frozenset({
+    "sqlite3",
+    "urllib",
+    "http",
+    "requests",
+    "httpx",
+    "socket",
+    "subprocess",
+})
+
+SHARED_CORE = PURE_CORE | INFRA_CORE
 
 ORCHESTRATORS = frozenset({
     "cli",
@@ -96,6 +118,61 @@ def _local_imports(py_file: Path, local_mods: set[str]) -> set[str]:
 
 
 class ArchitectureInvariantsContractTest(unittest.TestCase):
+    def test_infra_core_never_imports_domains_or_orchestrators(self) -> None:
+        local_mods = _top_level_src_modules()
+        forbidden = ORCHESTRATORS | set(MODULE_TO_DOMAIN)
+        violations: list[str] = []
+        for mod in sorted(INFRA_CORE):
+            py_file = SRC_DIR / f"{mod}.py"
+            if not py_file.exists():
+                continue
+            for imp in sorted(_local_imports(py_file, local_mods)):
+                if imp in forbidden:
+                    rel = py_file.relative_to(ROOT)
+                    violations.append(f"{rel} (INFRA_CORE) imports {imp}")
+        self.assertEqual(
+            violations,
+            [],
+            "INFRA_CORE must never import domain or orchestrator modules:\n"
+            + "\n".join(violations),
+        )
+
+    def test_pure_core_has_no_io_or_infra_imports(self) -> None:
+        local_mods = _top_level_src_modules()
+        forbidden_local = FORBIDDEN_PURE_LOCAL_IMPORTS | ORCHESTRATORS | set(MODULE_TO_DOMAIN)
+        targets: list[Path] = []
+        for mod in sorted(PURE_CORE):
+            p = SRC_DIR / f"{mod}.py"
+            if p.exists():
+                targets.append(p)
+        for rel_sub in sorted(PURE_SUBMODULES):
+            p = SRC_DIR / rel_sub
+            if p.exists():
+                targets.append(p)
+
+        violations: list[str] = []
+        for py_file in targets:
+            rel = py_file.relative_to(ROOT)
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                tops: list[str] = []
+                if isinstance(node, ast.Import):
+                    tops = [alias.name.split(".")[0] for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                    tops = [node.module.split(".")[0]]
+                for top in tops:
+                    if top in FORBIDDEN_PURE_IO_IMPORTS:
+                        violations.append(f"{rel} (PURE) imports forbidden I/O module {top}")
+                    elif top in local_mods and top in forbidden_local:
+                        violations.append(f"{rel} (PURE) imports forbidden local module {top}")
+
+        self.assertEqual(
+            violations,
+            [],
+            "PURE_CORE / PURE_SUBMODULES must stay side-effect free:\n"
+            + "\n".join(violations),
+        )
+
     def test_domain_module_import_isolation(self) -> None:
         local_mods = _top_level_src_modules()
         known = SHARED_CORE | ORCHESTRATORS | set(MODULE_TO_DOMAIN)

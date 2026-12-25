@@ -211,9 +211,9 @@ def ingest_conversation_tree(
         if project_cards:
             refresh_session_forks(conn)
         elif inserted_node_ids:
-            import tree_cards
+            import tree_topology
 
-            owner = tree_cards.branch_node_owner_map(
+            owner = tree_topology.branch_node_owner_map(
                 conn, source=batch.source, room=batch.room
             )
             for nid in inserted_node_ids:
@@ -867,9 +867,9 @@ def reconcile_deleted_files(
 
 
 def get_session_ids(conn: sqlite3.Connection) -> list[str]:
-    import tree_cards
+    import tree_topology
 
-    ids = set(tree_cards.tree_session_ids(conn))
+    ids = set(tree_topology.tree_session_ids(conn))
     ids.update(row["session_id"] for row in conn.execute("SELECT DISTINCT session_id FROM turns").fetchall())
     return sorted(ids)
 
@@ -912,9 +912,9 @@ def room_for_session(
         if tally:
             return max(tally, key=tally.get)
         return None
-    import tree_cards
+    import tree_topology
 
-    branch, _ = tree_cards.resolve_tree_branch(
+    branch, _ = tree_topology.resolve_tree_branch(
         conn, session_id, branches_by_id=branches_by_id
     )
     if branch is not None and active_cfg.room(branch.room) is not None:
@@ -959,9 +959,9 @@ def source_for_session(
         return "legacy"
     if conn.execute("SELECT 1 FROM turns WHERE session_id = ? LIMIT 1", (session_id,)).fetchone():
         return "legacy"
-    import tree_cards
+    import tree_topology
 
-    branch, _ = tree_cards.resolve_tree_branch(
+    branch, _ = tree_topology.resolve_tree_branch(
         conn, session_id, branches_by_id=branches_by_id
     )
     if branch is not None:
@@ -970,9 +970,9 @@ def source_for_session(
 
 
 def is_tree_card_session(conn: sqlite3.Connection, session_id: str) -> bool:
-    import tree_cards
+    import tree_topology
 
-    branch, _ = tree_cards.resolve_tree_branch(conn, session_id)
+    branch, _ = tree_topology.resolve_tree_branch(conn, session_id)
     if branch is not None:
         return True
     return conn.execute(
@@ -984,11 +984,11 @@ def is_tree_card_session(conn: sqlite3.Connection, session_id: str) -> bool:
 def tree_session_has_uncovered_nodes(
     conn: sqlite3.Connection, session_id: str
 ) -> bool:
-    import tree_cards
+    import tree_topology
 
-    branch, _ = tree_cards.resolve_tree_branch(conn, session_id)
+    branch, _ = tree_topology.resolve_tree_branch(conn, session_id)
     if branch is not None:
-        return bool(tree_cards.branch_uncovered_rounds(conn, branch))
+        return bool(tree_topology.branch_uncovered_rounds(conn, branch))
     return conn.execute(
         """
         SELECT 1

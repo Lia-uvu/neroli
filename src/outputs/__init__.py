@@ -1,13 +1,16 @@
 """Registry of per-room memory outputs.
 
-Each registered output declares whether it requires a room directory (`needs_dir`)
-and/or a room persona file (`needs_persona`), so config validation checks every
-enabled output uniformly without hardcoding output names in config.py.
+Metadata (``needs_dir``, ``needs_persona``) is defined once in
+``memory_types.OUTPUT_META`` so ``config.py`` never imports this orchestrator
+package. This module attaches the executable runners and asserts exact key
+alignment at import time.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
+
+from memory_types import OUTPUT_META
 
 if TYPE_CHECKING:
     import sqlite3
@@ -43,25 +46,25 @@ def _run_midlayer(conn: sqlite3.Connection, cfg: Config, *, model_factory: Calla
     return curator.run_curation(conn, model_factory, **kwargs)
 
 
+_RUNNERS: dict[str, Callable[..., Any]] = {
+    "cards_last24": _run_cards_last24,
+    "last24_summary": _run_last24_summary,
+    "midlayer": _run_midlayer,
+}
+
+assert set(_RUNNERS) == set(OUTPUT_META), (
+    f"outputs runners out of sync with memory_types.OUTPUT_META: "
+    f"runners={sorted(_RUNNERS)} meta={sorted(OUTPUT_META)}"
+)
+
 OUTPUTS: dict[str, OutputSpec] = {
-    "cards_last24": OutputSpec(
-        name="cards_last24",
-        needs_dir=True,
-        needs_persona=False,
-        runner=_run_cards_last24,
-    ),
-    "last24_summary": OutputSpec(
-        name="last24_summary",
-        needs_dir=True,
-        needs_persona=True,
-        runner=_run_last24_summary,
-    ),
-    "midlayer": OutputSpec(
-        name="midlayer",
-        needs_dir=True,
-        needs_persona=True,
-        runner=_run_midlayer,
-    ),
+    name: OutputSpec(
+        name=meta.name,
+        needs_dir=meta.needs_dir,
+        needs_persona=meta.needs_persona,
+        runner=_RUNNERS[name],
+    )
+    for name, meta in OUTPUT_META.items()
 }
 
 

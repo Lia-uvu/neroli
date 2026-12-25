@@ -72,6 +72,34 @@ class ConversationTreeBatch:
 
 
 @dataclass(frozen=True)
+class OutputMeta:
+    """Declarative metadata for one per-room memory output."""
+
+    name: str
+    needs_dir: bool
+    needs_persona: bool
+
+
+OUTPUT_META: dict[str, OutputMeta] = {
+    "cards_last24": OutputMeta(
+        name="cards_last24",
+        needs_dir=True,
+        needs_persona=False,
+    ),
+    "last24_summary": OutputMeta(
+        name="last24_summary",
+        needs_dir=True,
+        needs_persona=True,
+    ),
+    "midlayer": OutputMeta(
+        name="midlayer",
+        needs_dir=True,
+        needs_persona=True,
+    ),
+}
+
+
+@dataclass(frozen=True)
 class IngestLoad:
     messages: tuple[Message, ...]
     conversation_trees: tuple[ConversationTreeBatch, ...]

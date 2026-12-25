@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from outputs import OUTPUTS
+from memory_types import OUTPUT_META as OUTPUTS
 
 MEMORY = Path(__file__).resolve().parents[1]
 ROOMS_FILE = MEMORY / "config" / "rooms.json"
