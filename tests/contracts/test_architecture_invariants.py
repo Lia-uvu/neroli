@@ -21,6 +21,7 @@ import db  # noqa: E402
 
 PURE_CORE = frozenset({
     "memory_types",
+    "salience_core",
     "submitcheck",
     "summarycheck",
     "timefmt",
