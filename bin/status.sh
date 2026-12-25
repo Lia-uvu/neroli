@@ -132,7 +132,7 @@ if [[ -n "$backup_dir" ]]; then
   if [[ -n "$newest" ]]; then
     h=$(age_h "$(mtime_of "$newest")")
     if (( h <= 28 )); then ok "最新 DB 备份 ${h}h 前 ($(basename "$newest"))"
-    else bad "最新 DB 备份已 ${h}h（>28h）— local.recall-backup 没跑？"; fi
+    else bad "最新 DB 备份已 ${h}h（>28h）— 定时备份任务（backup-db.sh）没跑？"; fi
   else
     bad "备份目录里没有任何 fragments-*.db.gz: $backup_dir/databases"
   fi
