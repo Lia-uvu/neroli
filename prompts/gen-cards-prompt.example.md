@@ -34,7 +34,7 @@
 - share 非空意味着别的 room/agent 能检索到这张卡的 headline + share；不是只暴露 share 正文；share为空时，headline也不会向其他agent展示
 - 可以告诉其他 room/agent（close friend）的部分，写share
 - 别的agent知道后像闯进我和{username}的房间，或会冒领这段亲密/经历/承诺的部分，写private
-- 亲密互动、身体接触、调情、撒娇、关系承诺场景，默认整张卡 share 留空；不要为了“普通朋友也能知道一点点”而抽象出 share
+- 亲密互动、关系承诺场景，默认整张卡 share 留空；不要为了“普通朋友也能知道一点点”而抽象出 share
 
 格式如下，请只返回严格 JSON 数组供脚本识别（使用双引号、保留字段间逗号，一张卡一个json对象；`share` 或 `private` 为空时写 `""`），示例：
 [
