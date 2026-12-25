@@ -530,6 +530,13 @@ class MultiscaleHippocampusRenderTest(unittest.TestCase):
             conn.close()
             path.unlink(missing_ok=True)
 
+    def test_tonight_night_uses_cfg_timezone(self) -> None:
+        from types import SimpleNamespace
+
+        cfg = SimpleNamespace(settings={"timezone": "UTC"})
+        got = treesnap.tonight_night(cfg=cfg)
+        self.assertRegex(got, r"^\d{4}-\d{2}-\d{2}$")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,9 +36,13 @@ jobs:
           BEFORE_SHA: ${{ github.event.before }}
         run: |
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
-            python scripts/check_gate.py --base "origin/$BASE_REF"
-          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            python scripts/check_gate.py --base "$BEFORE_SHA"
+            python scripts/check_gate.py --strict-contracts --base "origin/$BASE_REF"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            python scripts/check_gate.py --strict-contracts --base "$BEFORE_SHA"
+          elif git rev-parse --verify --quiet origin/main >/dev/null; then
+            python scripts/check_gate.py --strict-contracts --base origin/main
+          elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+            python scripts/check_gate.py --strict-contracts --base HEAD~1
           else
-            python scripts/check_gate.py --base HEAD~1 || python scripts/check_gate.py
+            python scripts/check_gate.py --strict-contracts
           fi

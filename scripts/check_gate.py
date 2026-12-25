@@ -99,16 +99,31 @@ def _count_diff_deltas(diff_text: str) -> tuple[int, int]:
     return (test_added - test_removed, assert_added - assert_removed)
 
 
-def _contract_diff_for_file(base: str, rel_path: str) -> str:
+def _split_diff_by_file(diff_text: str) -> dict[str, str]:
+    """Split a full unified diff (preserving rename headers) into per-new-path chunks."""
+    chunks: dict[str, list[str]] = {}
+    current_path: str | None = None
+    buf: list[str] = []
+
+    def _flush() -> None:
+        if current_path is not None and buf:
+            chunks[current_path] = list(buf)
+
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            _flush()
+            buf = [line]
+            parts = line.split()
+            current_path = parts[3][2:] if len(parts) >= 4 and parts[3].startswith("b/") else None
+            continue
+        if current_path is not None:
+            buf.append(line)
+    _flush()
+    return {k: "\n".join(v) for k, v in chunks.items()}
+
+
+def _contract_diff_for_file(rel_path: str) -> str:
     parts: list[str] = []
-    if _ref_exists(base):
-        # Compare base merge-base directly against working tree for accurate net change
-        mb = _git("merge-base", base, "HEAD", check=False)
-        if mb.returncode == 0 and mb.stdout.strip():
-            d = _git("diff", "-U0", mb.stdout.strip(), "--", rel_path, check=False)
-            if d.returncode == 0:
-                parts.append(d.stdout)
-            return "\n".join(parts)
     for cmd in (
         ("diff", "-U0", "--cached", "--", rel_path),
         ("diff", "-U0", "--", rel_path),
@@ -137,26 +152,32 @@ def main() -> int:
 
     # Compare contract test files holistically across renames (e.g. git mv into tests/contracts/)
     # plus per-file deltas so pure additions/moves aren't misflagged.
+    base_exists = _ref_exists(args.base)
     weakened: list[tuple[str, int, int]] = []
     if contract_touched:
-        if _ref_exists(args.base):
+        if base_exists:
             mb = _git("merge-base", args.base, "HEAD", check=False)
             base_ref = mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else args.base
+            # Run full diff with -M so rename detection works across moved files.
+            full_diff = _git("diff", "-M", "-U0", base_ref, check=False)
+            by_file = _split_diff_by_file(full_diff.stdout)
             for rel in contract_touched:
-                diff = _git("diff", "-M", "-U0", base_ref, "--", rel, check=False)
-                td, ad = _count_diff_deltas(diff.stdout)
+                d_text = by_file.get(rel, "")
+                td, ad = _count_diff_deltas(d_text)
                 if td < 0 or ad < 0:
                     weakened.append((rel, td, ad))
         else:
             for rel in contract_touched:
-                d_text = _contract_diff_for_file(args.base, rel)
+                d_text = _contract_diff_for_file(rel)
                 td, ad = _count_diff_deltas(d_text)
                 if td < 0 or ad < 0:
                     weakened.append((rel, td, ad))
 
     print("=== Neroli Gate Report ===")
-    print(f"Base ref: {args.base} (exists={_ref_exists(args.base)})")
+    print(f"Base ref: {args.base} (exists={base_exists})")
     print(f"Changed files: {len(changed)}")
+    if not base_exists:
+        print(f"WARNING: base ref {args.base!r} not found; only uncommitted workspace changes were inspected.")
 
     if not changed:
         print("Status: GREEN (no changes detected)")
