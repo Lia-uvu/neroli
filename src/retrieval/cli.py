@@ -53,7 +53,7 @@ def _parse_rooms_arg(raw_rooms: list[str] | None) -> list[str] | None:
 def _infer_viewer_from_cwd(cwd: Path | None = None) -> str | None:
     try:
         cfg = config.load()
-    except (FileNotFoundError, config.ConfigError):
+    except (FileNotFoundError, ValueError, OSError):
         return None
     here = (cwd or Path.cwd()).resolve()
     best: tuple[int, str] | None = None

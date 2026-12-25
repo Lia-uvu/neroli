@@ -11,6 +11,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+import config  # noqa: E402
 import db  # noqa: E402
 from gen_cards import update_session_cards  # noqa: E402
 from memory_types import Message  # noqa: E402
@@ -178,7 +179,14 @@ class CardPlannerCharacterizationTest(unittest.TestCase):
         run_id = db.create_pipeline_run(self.conn, model.name, None, [])
 
         with patch("gen_cards.generate", return_value=[replacement]) as generate:
-            update_session_cards(self.conn, run_id, child_id, model, room="main")
+            update_session_cards(
+                self.conn,
+                run_id,
+                child_id,
+                model,
+                room="main",
+                cfg=config.from_dicts({"rooms": [{"name": "main"}]}),
+            )
 
         context_messages = generate.call_args.args[0]
         self.assertEqual(

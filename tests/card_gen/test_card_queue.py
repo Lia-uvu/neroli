@@ -90,6 +90,11 @@ class CardQueueTest(unittest.TestCase):
         )
         self.db_path = self.root / "fragments.db"
         self.conn = db.connect(self.db_path)
+        prompt_patcher = mock.patch.object(
+            gen_cards, "PROMPT_FILE", ROOT / "prompts" / "gen-cards-prompt.example.md"
+        )
+        prompt_patcher.start()
+        self.addCleanup(prompt_patcher.stop)
 
     def tearDown(self) -> None:
         self.conn.close()

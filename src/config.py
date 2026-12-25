@@ -606,6 +606,8 @@ def from_dicts(
 
 def load_settings(settings_path: Path | None = None) -> dict[str, Any]:
     path = settings_path or SETTINGS_FILE
+    if settings_path is None and not path.exists():
+        return {}
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{path} root must be a JSON object")

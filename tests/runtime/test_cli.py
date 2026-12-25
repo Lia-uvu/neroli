@@ -33,8 +33,10 @@ class CliTest(unittest.TestCase):
         (personas / "den.md").write_text("den persona\n", encoding="utf-8")
         (personas / "loft.md").write_text("loft persona\n", encoding="utf-8")
 
-        self.rooms_file = self.root / "rooms.json"
-        self.settings_file = self.root / "settings.json"
+        config_dir = self.root / "config"
+        config_dir.mkdir()
+        self.rooms_file = config_dir / "rooms.json"
+        self.settings_file = config_dir / "settings.json"
         self.rooms_file.write_text(
             json.dumps(
                 {

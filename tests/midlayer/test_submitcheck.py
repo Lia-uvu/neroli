@@ -74,16 +74,21 @@ class WorkbenchExportTest(unittest.TestCase):
     def test_submit_exported_and_stale_submission_cleared(self):
         conn, path = _tmp_conn()
         curator_dir = Path(tempfile.mkdtemp())
+        cfg = config.from_dicts({"rooms": [{"name": "room"}]})
         try:
             with mock.patch.object(curator, "CURATOR_DIR", curator_dir):
-                dest = curator.export_workbench(conn, "room", "2026-07-06", db_path=path)
+                dest = curator.export_workbench(
+                    conn, "room", "2026-07-06", db_path=path, cfg=cfg
+                )
                 submit = dest / "submit"
                 self.assertTrue(submit.exists())
                 self.assertTrue(submit.stat().st_mode & 0o100)  # 可执行
                 # 同夜重跑：上一轮的 submission.json 和旧版文件都要被清掉
                 (dest / "submission.json").write_text("{}", encoding="utf-8")
                 (dest / "constants.json").write_text("[]", encoding="utf-8")
-                curator.export_workbench(conn, "room", "2026-07-06", db_path=path)
+                curator.export_workbench(
+                    conn, "room", "2026-07-06", db_path=path, cfg=cfg
+                )
                 self.assertFalse((dest / "submission.json").exists())
                 self.assertFalse((dest / "constants.json").exists())
                 self.assertTrue((dest / "tree-view.md").exists())
@@ -179,9 +184,12 @@ class SubmitWrapperTest(unittest.TestCase):
     def _workbench(self):
         conn, path = _tmp_conn()
         curator_dir = Path(tempfile.mkdtemp())
+        cfg = config.from_dicts({"rooms": [{"name": "room"}]})
         with mock.patch.object(curator, "CURATOR_DIR", curator_dir), \
              mock.patch("curator.digest_max_tokens", return_value=800):
-            dest = curator.export_workbench(conn, "room", "2026-07-06", db_path=path)
+            dest = curator.export_workbench(
+                conn, "room", "2026-07-06", db_path=path, cfg=cfg
+            )
         conn.close()
         path.unlink(missing_ok=True)
         return dest

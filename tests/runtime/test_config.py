@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -368,6 +369,13 @@ class ConfigValidationTest(unittest.TestCase):
                 },
                 base_dir=self.root,
             )
+
+    def test_load_settings_missing_default_returns_empty_but_explicit_raises(self) -> None:
+        missing = self.root / "missing-settings.json"
+        with mock.patch.object(config, "SETTINGS_FILE", missing):
+            self.assertEqual(config.load_settings(), {})
+        with self.assertRaises(FileNotFoundError):
+            config.load_settings(missing)
 
     def test_modules_have_no_import_time_config_reads(self) -> None:
         code = (

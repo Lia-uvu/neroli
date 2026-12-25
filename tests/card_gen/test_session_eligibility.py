@@ -238,9 +238,9 @@ class SessionEligibilityTest(unittest.TestCase):
             "claude-session", 3,
             "/Users/test/.claude/projects/-tmp-room/session.jsonl",
         )
-        self.assertEqual(db.source_for_session(self.conn, "phone-session"), "phone")
+        self.assertEqual(db.source_for_session(self.conn, "phone-session", cfg=self.cfg), "phone")
         self.assertEqual(
-            db.source_for_session(self.conn, "claude-session"), "claude-code"
+            db.source_for_session(self.conn, "claude-session", cfg=self.cfg), "claude-code"
         )
 
     def test_uncovered_rounds_before_last_success_and_idle_tail_flush(self) -> None:

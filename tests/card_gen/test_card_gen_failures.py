@@ -60,8 +60,15 @@ class FakeModel:
 class CardGenFailureSafetyTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.conn = db.connect(Path(self.tmp.name) / "test.db")
+        root = Path(self.tmp.name)
+        self.conn = db.connect(root / "test.db")
         self.sid = "abcdefgh-session"
+        persona = root / "den.md"
+        persona.write_text("den persona\n", encoding="utf-8")
+        self.cfg = config.from_dicts(
+            {"rooms": [{"name": "den", "persona": str(persona)}]},
+            base_dir=root,
+        )
 
     def tearDown(self):
         self.conn.close()
@@ -97,7 +104,9 @@ class CardGenFailureSafetyTest(unittest.TestCase):
         good = FakeModel([
             "turns:1-3\nheadline:old tail\nshare:kept fact\nprivate:\ntags:test"
         ])
-        process_session_cards(self.conn, self._run_id(good), self.sid, good, room="den")
+        process_session_cards(
+            self.conn, self._run_id(good), self.sid, good, room="den", cfg=self.cfg
+        )
         before = [tuple(r) for r in self.conn.execute(
             "SELECT card_id, headline FROM cards ORDER BY card_id"
         )]
@@ -106,7 +115,9 @@ class CardGenFailureSafetyTest(unittest.TestCase):
         bad_raw = "completed, but not in the required card format"
         bad = FakeModel([bad_raw])
         with self.assertRaisesRegex(RuntimeError, "no parseable cards"):
-            update_session_cards(self.conn, self._run_id(bad), self.sid, bad, room="den")
+            update_session_cards(
+                self.conn, self._run_id(bad), self.sid, bad, room="den", cfg=self.cfg
+            )
         self.conn.rollback()
 
         after = [tuple(r) for r in self.conn.execute(
@@ -118,7 +129,7 @@ class CardGenFailureSafetyTest(unittest.TestCase):
         ).fetchone()
         self.assertEqual(audit["step"], "gen_cards_attempt_error")
         self.assertEqual(audit["raw_output"], bad_raw)
-        ok, reason = check_card_gen_threshold(self.conn)
+        ok, reason = check_card_gen_threshold(self.conn, cfg=self.cfg)
         self.assertFalse(ok)
         self.assertIn("too soon", reason)
 
@@ -135,7 +146,7 @@ class CardGenFailureSafetyTest(unittest.TestCase):
         model = FakeModel([first, second, RuntimeError("third window failed")])
         with self.assertRaisesRegex(RuntimeError, "third window failed"):
             process_session_cards(
-                self.conn, self._run_id(model), self.sid, model, room="den"
+                self.conn, self._run_id(model), self.sid, model, room="den", cfg=self.cfg
             )
         self.conn.rollback()
 

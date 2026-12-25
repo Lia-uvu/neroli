@@ -9,9 +9,17 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import config  # noqa: E402
 import db  # noqa: E402
 import loaders  # noqa: E402
 from ingest_claude_tree import _repair_history_only_nodes  # noqa: E402
+
+TEST_CFG = config.from_dicts(
+    {
+        "rooms": [{"name": "den"}],
+        "sources": [{"adapter": "claude-code", "room": "den", "cards": False}],
+    }
+)
 
 
 def batch(nodes: list[dict]):
@@ -24,6 +32,7 @@ def batch(nodes: list[dict]):
             "observations": [],
         },
         Path("repair-test.json"),
+        cfg=TEST_CFG,
     )
 
 

@@ -131,7 +131,7 @@ class CardBehaviorCompatibilityTest(unittest.TestCase):
         run_id = db.create_pipeline_run(self.conn, model.name, None, [])
 
         gen_cards.process_session_cards(
-            self.conn, run_id, session_id, model, room="den"
+            self.conn, run_id, session_id, model, room="den", cfg=self.cfg
         )
 
         after = (

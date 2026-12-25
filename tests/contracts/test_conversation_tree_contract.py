@@ -392,7 +392,17 @@ class ConversationTreeContractTest(unittest.TestCase):
         )
 
     def test_tree_first_card_policy_is_source_local(self) -> None:
+        import config
+
         db.ingest_conversation_tree(self.conn, self.load(envelope()))
+        persona = self.root / "den.md"
+        persona.write_text("den persona\n", encoding="utf-8")
+        cfg = config.from_dicts(
+            rooms_data={
+                "rooms": [{"name": "den", "dir": str(self.root), "persona": str(persona)}],
+                "sources": [{"adapter": "fake-tree", "room": "den", "cards": True}],
+            }
+        )
         settings = {
             "card_gen": {
                 "min_first_session_turns": 3,
@@ -400,7 +410,7 @@ class ConversationTreeContractTest(unittest.TestCase):
             }
         }
         with patch.object(pipeline, "load_settings", return_value=settings):
-            selected = {sid for sid, _room in pipeline.sessions_needing_update(self.conn)}
+            selected = {sid for sid, _room in pipeline.sessions_needing_update(self.conn, cfg=cfg)}
         self.assertEqual(selected, set(tree_cards.decompose_forest(self.conn)))
 
     def test_missing_parent_and_node_mutation_are_hard_failures(self) -> None:
@@ -747,9 +757,11 @@ class ConversationTreeContractTest(unittest.TestCase):
 
         self.assertFalse(db.tree_session_has_uncovered_nodes(self.conn, session_id))
         import config
+        persona = self.root / "den.md"
+        persona.write_text("den persona\n", encoding="utf-8")
         cfg = config.from_dicts(
             rooms_data={
-                "rooms": [{"name": "den", "dir": str(ROOT / "tests")}],
+                "rooms": [{"name": "den", "dir": str(ROOT / "tests"), "persona": str(persona)}],
                 "sources": [{"adapter": "fake-tree", "room": "den", "cards": True}],
             }
         )
