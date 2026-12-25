@@ -20,6 +20,7 @@ sys.path.insert(0, str(SRC_DIR))
 import db  # noqa: E402
 
 PURE_CORE = frozenset({
+    "entity_resolve_core",
     "memory_types",
     "salience_core",
     "submitcheck",
