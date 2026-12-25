@@ -8,7 +8,7 @@ Horizontal domains isolate pipeline stages (no cross-domain imports except `sear
 
 | Vertical Layer | Modules | Rule |
 |---|---|---|
-| **Green · `PURE_CORE` (black-box)** | `memory_types`, `submitcheck`, `summarycheck`, `timefmt` *(plus extracted `*_core` modules & pure submodules locked in `test_architecture_invariants.py`)* | Pure computation/formatting. Forbidden to import `db`, `policy`, `model`, `workbench`, `tree_topology`, any domain/orchestrator, or `sqlite3`/`urllib`/`http`/`requests`/`httpx`/`socket`/`subprocess`. Safe to rewrite as a black box against I/O contracts. |
+| **Green · `PURE_CORE` (black-box)** | `entity_resolve_core`, `memory_types`, `salience_core`, `submitcheck`, `summarycheck`, `timefmt`, `treesnap_core` · pure submodules: `retrieval/render.py`, `retrieval/types.py` | Pure computation/formatting. Forbidden to import `db`, `policy`, `model`, `workbench`, `tree_topology`, any domain/orchestrator, or `sqlite3`/`urllib`/`http`/`requests`/`httpx`/`socket`/`subprocess`. Safe to rewrite as a black box against I/O contracts. |
 | **Red · `INFRA_CORE` (high-risk I/O)** | `config`, `db`, `policy`, `model`, `workbench`, `tree_topology` | Single exits for configuration, SQLite/migrations, privacy visibility, LLM/network calls, sandboxed runs, and raw tree topology. Strictly forbidden to import any domain or orchestrator module. |
 | **Gray · `ORCHESTRATORS` & Domain Glue** | Orchestrators: `cli`, `pipeline`, `card_queue`, `outputs` | Wire `INFRA_CORE` and `PURE_CORE` together. Keep thin; extract pure logic into `PURE_CORE` when modifying fat modules. |
 
