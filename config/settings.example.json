@@ -155,17 +155,32 @@
   },
 
   "runtime_inject": {
-    "_comment": "Optional PreInvocation runtime pointer injection: local FTS5/tag recall + top-K change debounce + turn cooldown + single-shot API relevance gate (zero retries, fails open). Point model_profile at a fast provider='api' profile before enabling.",
+    "_comment": "Optional PreInvocation runtime pointer injection: recency-weighted rolling window local FTS5/tag recall + OBV-style card-level mute propagation + cluster debounce + turn cooldown + prefix-cache-friendly gate (Jev Yes/No log-odds or JSON list; zero retries, fails open). Point model_profile at a fast provider='api' profile before enabling.",
     "enabled": false,
     "model_profile": "judge",
+    "gate_mode": "jev",
+    "jev_threshold": 1.0,
+    "jev_top_logprobs": 20,
+    "jev_temperature": 1.0,
+    "jev_tail_grace_seconds": 0.35,
+    "jev_min_done_for_grace": 4,
     "timeout_seconds": 2.5,
     "max_tokens": 80,
     "max_inject": 2,
     "candidate_limit": 6,
     "debounce_top_k": 5,
     "debounce_top_slots": 2,
-    "cooldown_turns": 15,
+    "cooldown_turns": 0,
+    "rejected_cooldown_turns": 4,
+    "same_cluster_breakthrough_rank": 2,
     "exclude_recent_hours": 24,
-    "min_query_chars": 4
+    "min_query_chars": 4,
+    "window_turns": 4,
+    "cache_max_turns": 8,
+    "turn_decay": 0.65,
+    "assistant_weight": 0.7,
+    "msg_max_chars": 600,
+    "cluster_mute_ratio": 0.5,
+    "muted_cards_file": ""
   }
 }

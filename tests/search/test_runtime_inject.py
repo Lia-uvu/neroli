@@ -22,22 +22,39 @@ import db  # noqa: E402
 from retrieval.runtime import (  # noqa: E402
     call_gate_api,
     load_ledger,
+    load_muted_card_ids,
     main as runtime_main,
     run_runtime_inject,
     save_ledger,
 )
 from retrieval.runtime_core import (  # noqa: E402
+    GATE_SYSTEM_PROMPT,
+    JEV_SYSTEM_PROMPT,
+    ContextMessage,
     ConversationLedger,
     RuntimeCandidate,
     RuntimeConfig,
+    build_gate_messages,
+    build_jev_card_messages,
+    compute_window_weights,
     evaluate_candidates,
+    extract_user_request_text,
+    filter_muted_candidates,
     filter_recent_candidates,
     format_pointer_block,
+    fuse_window_candidates,
+    merge_current_user_message,
     parse_gate_response,
     parse_runtime_config,
     record_injected,
+    record_rejected,
+    select_by_log_odds,
+    select_cache_window,
     should_skip_prompt,
+    slice_recent_turns,
 )
+from retrieval.runtime_daemon import RuntimeDaemonServer  # noqa: E402
+from retrieval.runtime_gate import score_candidates_jev  # noqa: E402
 
 
 def _cand(
@@ -114,6 +131,27 @@ def _fake_urlopen_response(content: str) -> MagicMock:
     return resp
 
 
+def _fake_jev_response(yes_lp: float, no_lp: float) -> MagicMock:
+    resp = MagicMock()
+    resp.read.return_value = json.dumps({
+        "choices": [{
+            "message": {"content": "Yes" if yes_lp >= no_lp else "No"},
+            "logprobs": {
+                "content": [{
+                    "top_logprobs": [
+                        {"token": "Yes", "logprob": yes_lp},
+                        {"token": "No", "logprob": no_lp},
+                    ]
+                }]
+            },
+        }],
+        "usage": {"prompt_tokens": 50, "prompt_cache_hit_tokens": 40},
+    }).encode("utf-8")
+    resp.__enter__.return_value = resp
+    resp.__exit__.return_value = False
+    return resp
+
+
 class RuntimeCoreTests(unittest.TestCase):
     def test_should_skip_prompt(self) -> None:
         self.assertTrue(should_skip_prompt(""))
@@ -138,7 +176,13 @@ class RuntimeCoreTests(unittest.TestCase):
         self.assertEqual([c.card_id for c in kept], ["edge", "old", "bad"])
 
     def test_evaluate_candidates_debounce_cooldown_and_compaction(self) -> None:
-        cfg = RuntimeConfig(debounce_top_k=3, debounce_top_slots=1, cooldown_turns=3, candidate_limit=5)
+        cfg = RuntimeConfig(
+            debounce_top_k=3,
+            debounce_top_slots=1,
+            cooldown_turns=3,
+            same_cluster_breakthrough_rank=0,
+            candidate_limit=5,
+        )
         c1 = _cand("a1", cluster_id="c1", score=10.0)
         c2 = _cand("a2", cluster_id="c1", score=8.0)
         c4 = _cand("a3", cluster_id="c1", score=9.0)
@@ -206,18 +250,282 @@ class RuntimeCoreTests(unittest.TestCase):
         default_cfg = parse_runtime_config({})
         self.assertTrue(default_cfg.enabled)
         self.assertEqual(default_cfg.max_inject, 2)
+        self.assertEqual(default_cfg.cooldown_turns, 0)
+        self.assertEqual(default_cfg.rejected_cooldown_turns, 4)
+        self.assertEqual(default_cfg.same_cluster_breakthrough_rank, 2)
+        self.assertEqual(default_cfg.window_turns, 4)
+        self.assertEqual(default_cfg.cache_max_turns, 8)
+        self.assertAlmostEqual(default_cfg.turn_decay, 0.65)
+        self.assertAlmostEqual(default_cfg.assistant_weight, 0.7)
+        self.assertEqual(default_cfg.msg_max_chars, 600)
+        self.assertEqual(default_cfg.gate_mode, "jev")
+        self.assertAlmostEqual(default_cfg.jev_threshold, 1.0)
+        self.assertEqual(default_cfg.jev_top_logprobs, 20)
+        self.assertAlmostEqual(default_cfg.jev_temperature, 1.0)
+        self.assertAlmostEqual(default_cfg.jev_tail_grace_seconds, 0.35)
+        self.assertEqual(default_cfg.jev_min_done_for_grace, 4)
+        self.assertAlmostEqual(default_cfg.cluster_mute_ratio, 0.5)
+        self.assertEqual(default_cfg.muted_cards_file, "")
         custom = parse_runtime_config({
             "runtime_inject": {
                 "enabled": False,
                 "max_inject": 1,
                 "timeout_seconds": 1.5,
                 "cooldown_turns": 8,
+                "window_turns": 3,
+                "cache_max_turns": 6,
+                "turn_decay": 0.5,
+                "assistant_weight": 0.4,
+                "msg_max_chars": 400,
+                "gate_mode": "json",
+                "jev_threshold": 1.5,
+                "jev_top_logprobs": 10,
+                "jev_temperature": 0.8,
+                "cluster_mute_ratio": 0.75,
+                "muted_cards_file": "/tmp/muted.json",
             }
         })
         self.assertFalse(custom.enabled)
         self.assertEqual(custom.max_inject, 1)
         self.assertEqual(custom.timeout_seconds, 1.5)
         self.assertEqual(custom.cooldown_turns, 8)
+        self.assertEqual(custom.window_turns, 3)
+        self.assertEqual(custom.cache_max_turns, 6)
+        self.assertAlmostEqual(custom.turn_decay, 0.5)
+        self.assertAlmostEqual(custom.assistant_weight, 0.4)
+        self.assertEqual(custom.msg_max_chars, 400)
+        self.assertEqual(custom.gate_mode, "json")
+        self.assertAlmostEqual(custom.jev_threshold, 1.5)
+        self.assertEqual(custom.jev_top_logprobs, 10)
+        self.assertAlmostEqual(custom.jev_temperature, 0.8)
+        self.assertAlmostEqual(custom.cluster_mute_ratio, 0.75)
+        self.assertEqual(custom.muted_cards_file, "/tmp/muted.json")
+
+        # Out-of-range floats and unknown gate_mode fall back to defaults.
+        invalid = parse_runtime_config({
+            "runtime_inject": {
+                "turn_decay": 0.0,
+                "assistant_weight": 1.5,
+                "msg_max_chars": 10,
+                "gate_mode": "bogus",
+                "jev_temperature": 0.0,
+                "cluster_mute_ratio": 0.0,
+                "jev_threshold": float("nan"),
+            }
+        })
+        self.assertAlmostEqual(invalid.turn_decay, 0.65)
+        self.assertAlmostEqual(invalid.assistant_weight, 0.7)
+        self.assertEqual(invalid.msg_max_chars, 600)
+        self.assertEqual(invalid.gate_mode, "jev")
+        self.assertAlmostEqual(invalid.jev_temperature, 1.0)
+        self.assertAlmostEqual(invalid.cluster_mute_ratio, 0.5)
+        self.assertAlmostEqual(invalid.jev_threshold, 1.0)
+
+    def test_extract_user_request_text(self) -> None:
+        wrapped = (
+            "<USER_REQUEST>\n按这个方案修一下\n</USER_REQUEST>\n"
+            "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-26\n</ADDITIONAL_METADATA>"
+        )
+        self.assertEqual(extract_user_request_text(wrapped), "按这个方案修一下")
+        plain_meta = "直接查一下\n<ADDITIONAL_METADATA>\nfoo\n</ADDITIONAL_METADATA>"
+        self.assertEqual(extract_user_request_text(plain_meta), "直接查一下")
+        self.assertEqual(extract_user_request_text("  普通文本  "), "普通文本")
+
+    def test_slice_and_merge_recent_turns(self) -> None:
+        msgs = [
+            ContextMessage("assistant", "orphan", 0),
+            ContextMessage("user", "u1", 1),
+            ContextMessage("assistant", "a1", 2),
+            ContextMessage("user", "u2", 3),
+            ContextMessage("assistant", "a2", 4),
+            ContextMessage("user", "u3", 5),
+        ]
+        sliced = slice_recent_turns(msgs, 2)
+        self.assertEqual([m.text for m in sliced], ["u2", "a2", "u3"])
+        self.assertEqual([m.text for m in slice_recent_turns(msgs, 10)], ["u1", "a1", "u2", "a2", "u3"])
+
+        # Dedup when tail user message matches current query (whitespace normalized).
+        merged_same = merge_current_user_message(msgs, "  u3  ")
+        self.assertEqual(len(merged_same), 6)
+        # Append when query differs from tail user message.
+        merged_new = merge_current_user_message(msgs, "u4")
+        self.assertEqual(merged_new[-1], ContextMessage("user", "u4", 6))
+
+    def test_compute_window_weights(self) -> None:
+        msgs = [
+            ContextMessage("user", "u1", 1),
+            ContextMessage("assistant", "a1", 2),
+            ContextMessage("user", "u2", 3),
+            ContextMessage("assistant", "a2", 4),
+        ]
+        weighted = compute_window_weights(msgs, turn_decay=0.5, assistant_weight=0.6)
+        self.assertEqual([m.text for m, _ in weighted], ["u1", "a1", "u2", "a2"])
+        self.assertAlmostEqual(weighted[0][1], 0.5)
+        self.assertAlmostEqual(weighted[1][1], 0.5 * 0.6)
+        self.assertAlmostEqual(weighted[2][1], 1.0)
+        self.assertAlmostEqual(weighted[3][1], 0.6)
+        self.assertLess(weighted[1][1], weighted[0][1])
+        self.assertLess(weighted[3][1], weighted[2][1])
+
+    def test_fuse_window_candidates_prefers_repeated_hits(self) -> None:
+        incidental = _cand("c_single", cluster_id="cl_noise", score=100.0)
+        recurring_1 = _cand("c_rec", cluster_id="cl_main", score=100.0)
+        recurring_2 = _cand("c_rec", cluster_id="cl_main", score=200.0)
+        fused = fuse_window_candidates(
+            [
+                (1.0, [incidental]),
+                (0.7, [recurring_1]),
+                (0.65, [recurring_2]),
+            ],
+            limit=5,
+        )
+        self.assertEqual([c.card_id for c in fused], ["c_rec", "c_single"])
+        self.assertEqual(fused[0].cluster_id, "cl_main")
+        self.assertGreater(fused[0].score, fused[1].score)
+
+    def test_select_cache_window_and_compaction_reset(self) -> None:
+        msgs = [
+            ContextMessage("user", "u1", 1),
+            ContextMessage("assistant", "a1", 2),
+            ContextMessage("user", "u2", 3),
+            ContextMessage("assistant", "a2", 4),
+            ContextMessage("user", "u3", 5),
+        ]
+        # No anchor -> slices last window_turns=2 and sets anchor to u2 (step 3).
+        win1, anchor1 = select_cache_window(msgs, -1, window_turns=2, cache_max_turns=3)
+        self.assertEqual([m.text for m in win1], ["u2", "a2", "u3"])
+        self.assertEqual(anchor1, 3)
+
+        # Next turn still within cache_max_turns=3 -> anchor stays 3.
+        msgs2 = [*msgs, ContextMessage("assistant", "a3", 6), ContextMessage("user", "u4", 7)]
+        win2, anchor2 = select_cache_window(msgs2, anchor1, window_turns=2, cache_max_turns=3)
+        self.assertEqual([m.text for m in win2], ["u2", "a2", "u3", "a3", "u4"])
+        self.assertEqual(anchor2, 3)
+
+        # Exceeds cache_max_turns=3 -> rolls forward to window_turns=2 anchored at u4 (step 7).
+        msgs3 = [*msgs2, ContextMessage("assistant", "a4", 8), ContextMessage("user", "u5", 9)]
+        win3, anchor3 = select_cache_window(msgs3, anchor2, window_turns=2, cache_max_turns=3)
+        self.assertEqual([m.text for m in win3], ["u4", "a4", "u5"])
+        self.assertEqual(anchor3, 7)
+
+        # Compaction in evaluate_candidates resets context_anchor_step to -1.
+        led = ConversationLedger(turn=3, last_step_count=20, context_anchor_step=7)
+        _, updated, _ = evaluate_candidates([_cand("x")], led, RuntimeConfig(), step_count=2)
+        self.assertEqual(updated.context_anchor_step, -1)
+
+    def test_build_gate_messages_prefix_cache_and_str_compat(self) -> None:
+        cands = [_cand("c1", headline="Memory note")]
+        # Backward compatible with plain str.
+        single = build_gate_messages("hello world", cands, 2)
+        self.assertEqual(single[0]["role"], "system")
+        self.assertEqual(single[1]["role"], "user")
+        self.assertIn("hello world", single[1]["content"])
+        self.assertIn("c1", single[1]["content"])
+
+        # Multi-turn prefix stays byte-identical on prior turns and start of final user turn.
+        t1 = build_gate_messages(
+            [
+                ContextMessage("assistant", "leading assistant dropped", 0),
+                ContextMessage("user", "u1", 1),
+                ContextMessage("assistant", "a1", 2),
+                ContextMessage("user", "u2", 3),
+            ],
+            cands,
+            2,
+        )
+        t2 = build_gate_messages(
+            [
+                ContextMessage("user", "u1", 1),
+                ContextMessage("assistant", "a1", 2),
+                ContextMessage("user", "u2", 3),
+                ContextMessage("assistant", "a2", 4),
+                ContextMessage("user", "u3", 5),
+            ],
+            cands,
+            2,
+        )
+        self.assertEqual(t1[0], t2[0])
+        self.assertEqual(t1[1], t2[1])
+        self.assertEqual(t1[2], t2[2])
+        self.assertTrue(t1[3]["content"].startswith("u2\n\n---\n"))
+        self.assertEqual(t2[3], {"role": "user", "content": "u2"})
+        self.assertEqual(t2[4], {"role": "assistant", "content": "a2"})
+        self.assertTrue(t2[5]["content"].startswith("u3\n\n---\n"))
+
+    def test_gate_system_prompt_excludes_coding_cards(self) -> None:
+        self.assertIn("Do NOT select coding", GATE_SYSTEM_PROMPT)
+        self.assertIn("software-engineering implementation log cards", GATE_SYSTEM_PROMPT)
+        self.assertIn("explicit recall", GATE_SYSTEM_PROMPT)
+
+    def test_filter_muted_candidates_cluster_ratio_propagation(self) -> None:
+        c_eng_1 = _cand("e1", cluster_id="cl_eng")
+        c_eng_2 = _cand("e2", cluster_id="cl_eng")
+        c_mix_muted = _cand("m1", cluster_id="cl_mix")
+        c_mix_ok = _cand("m2", cluster_id="cl_mix")
+        c_unclustered = _cand("u1", cluster_id="")
+        members = {
+            "cl_eng": ["e1", "e2"],
+            "cl_mix": ["m1", "m2", "m3", "m4"],
+        }
+        kept = filter_muted_candidates(
+            [c_eng_1, c_eng_2, c_mix_muted, c_mix_ok, c_unclustered],
+            muted_card_ids={"e1", "m1"},
+            cluster_member_ids=members,
+            cluster_mute_ratio=0.5,
+        )
+        # cl_eng has 1/2 = 0.5 >= 0.5 -> BOTH e1 and unmuted sibling e2 dropped!
+        # cl_mix has 1/4 = 0.25 < 0.5 -> only directly muted m1 dropped, m2 kept!
+        self.assertEqual([c.card_id for c in kept], ["m2", "u1"])
+
+    def test_build_jev_card_messages_shared_prefix(self) -> None:
+        ctx = [
+            ContextMessage("user", "u1", 1),
+            ContextMessage("assistant", "a1", 2),
+            ContextMessage("user", "u2", 3),
+        ]
+        m1 = build_jev_card_messages(ctx, _cand("c1", headline="Card One"))
+        m2 = build_jev_card_messages(ctx, _cand("c2", headline="Card Two"))
+        self.assertEqual(m1[0], {"role": "system", "content": JEV_SYSTEM_PROMPT})
+        self.assertEqual(m1[:3], m2[:3])
+        self.assertTrue(m1[3]["content"].startswith("u2\n\n---\n"))
+        self.assertTrue(m2[3]["content"].startswith("u2\n\n---\n"))
+        self.assertIn("c1", m1[3]["content"])
+        self.assertNotIn("c2", m1[3]["content"])
+        self.assertIn("c2", m2[3]["content"])
+        self.assertIn("Reply with ONLY Yes or No.", m1[3]["content"])
+
+    def test_select_by_log_odds_threshold_dedup_and_cap(self) -> None:
+        c1_a = _cand("c1_a", cluster_id="cl1")
+        c1_b = _cand("c1_b", cluster_id="cl1")
+        c2 = _cand("c2", cluster_id="cl2")
+        c3 = _cand("c3", cluster_id="cl3")
+        c_no_cl_1 = _cand("n1", cluster_id="")
+        c_no_cl_2 = _cand("n2", cluster_id="")
+
+        # All below threshold -> 0 cards.
+        self.assertEqual(
+            select_by_log_odds([(c1_a, 0.5), (c2, -1.0)], threshold=1.0, max_inject=2),
+            [],
+        )
+        # Only one above threshold -> 1 card.
+        self.assertEqual(
+            [c.card_id for c in select_by_log_odds([(c1_a, 1.8), (c2, 0.9)], threshold=1.0, max_inject=2)],
+            ["c1_a"],
+        )
+        # Leaf-cluster dedup keeps highest per cluster; caps at max_inject.
+        picked = select_by_log_odds(
+            [(c1_b, 2.1), (c1_a, 3.0), (c2, 2.5), (c3, 1.9)],
+            threshold=1.0,
+            max_inject=2,
+        )
+        self.assertEqual([c.card_id for c in picked], ["c1_a", "c2"])
+        # Cards without cluster_id do not collide.
+        unclustered = select_by_log_odds(
+            [(c_no_cl_1, 2.0), (c_no_cl_2, 1.5)],
+            threshold=1.0,
+            max_inject=2,
+        )
+        self.assertEqual([c.card_id for c in unclustered], ["n1", "n2"])
 
 
 class RuntimeIntegrationTests(unittest.TestCase):
@@ -248,12 +556,14 @@ class RuntimeIntegrationTests(unittest.TestCase):
                 "runtime_inject": {
                     "enabled": True,
                     "model_profile": "test-api",
+                    "gate_mode": "json",
                     "timeout_seconds": 2.0,
                     "max_tokens": 60,
                     "max_inject": 2,
                     "cooldown_turns": 15,
                     "exclude_recent_hours": 24,
                     "min_query_chars": 4,
+                    "muted_cards_file": str(self.tmp / "muted.json"),
                 },
             },
             base_dir=self.tmp,
@@ -272,7 +582,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime.urllib.request.urlopen", side_effect=fake_urlopen),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_urlopen),
         ):
             res = run_runtime_inject(
                 "上次炖肉那把钝刀",
@@ -312,7 +622,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(led.cooldown.get("c_old_a"), 1)
 
     def test_room_toggle_disabled_skips_db_and_llm(self) -> None:
-        with patch("retrieval.runtime.urllib.request.urlopen") as mock_open:
+        with patch("retrieval.runtime_gate.urllib.request.urlopen") as mock_open:
             res = run_runtime_inject(
                 "上次炖肉那把钝刀",
                 "room-b",
@@ -331,7 +641,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
             patch(
-                "retrieval.runtime.urllib.request.urlopen",
+                "retrieval.runtime_gate.urllib.request.urlopen",
                 side_effect=urllib.error.URLError("timed out"),
             ),
         ):
@@ -348,7 +658,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
             patch(
-                "retrieval.runtime.urllib.request.urlopen",
+                "retrieval.runtime_gate.urllib.request.urlopen",
                 side_effect=TimeoutError("deadline"),
             ),
         ):
@@ -416,7 +726,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
             patch("retrieval.runtime.config.load", return_value=self.cfg),
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
             patch(
-                "retrieval.runtime.urllib.request.urlopen",
+                "retrieval.runtime_gate.urllib.request.urlopen",
                 return_value=_fake_urlopen_response('{"ids": ["c_old_a"]}'),
             ),
         ):
@@ -428,6 +738,416 @@ class RuntimeIntegrationTests(unittest.TestCase):
         self.assertIn("<neroli_hint>", msg_text)
         self.assertIn("c_old_a", msg_text)
         self.assertTrue((art_dir / "scratch" / ".neroli_runtime_state.json").is_file())
+
+    def test_cli_stdin_agy_rolling_window_transcript_retrieval(self) -> None:
+        art_dir = self.tmp / "art-rolling"
+        log_dir = art_dir / ".system_generated" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        transcript = log_dir / "transcript.jsonl"
+        entries = [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\n我们刚刚聊到炖肉钝刀那个事\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>",
+            },
+            {
+                "step_index": 1,
+                "type": "SYSTEM_MESSAGE",
+                "content": "hook noise should be ignored",
+            },
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "content": "",
+            },
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "content": "我看了下记录，确实是那把钝刀相关的炖肉旧事。",
+            },
+        ]
+        transcript.write_text(
+            "\n".join(json.dumps(e, ensure_ascii=False) for e in entries) + "\n",
+            encoding="utf-8",
+        )
+
+        captured_payloads: list[dict] = []
+
+        def fake_urlopen(req, timeout=0):
+            captured_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _fake_urlopen_response('{"ids": ["c_old_a"]}')
+
+        # Current prompt is a short referential follow-up with zero matching keywords itself.
+        payload_followup = json.dumps({
+            "invocationNum": 0,
+            "initialNumSteps": 4,
+            "conversationId": "conv-rolling",
+            "artifactDirectoryPath": str(art_dir),
+            "lastUserInput": "按这个方案直接修吧",
+        })
+        buf = io.StringIO()
+        with (
+            patch.object(sys, "stdin", io.StringIO(payload_followup)),
+            patch.object(sys, "stdout", buf),
+            patch("retrieval.runtime.config.load", return_value=self.cfg),
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            rc = runtime_main(["--stdin-agy", "--viewer", "room-a", "--db", str(self.db_path)])
+
+        self.assertEqual(rc, 0)
+        out_obj = json.loads(buf.getvalue())
+        self.assertIn("injectSteps", out_obj)
+        msg_text = out_obj["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("c_old_a", msg_text)
+
+        # Gate received multi-turn context (user -> assistant -> current user + candidates).
+        sent_msgs = captured_payloads[0]["messages"]
+        self.assertEqual([m["role"] for m in sent_msgs], ["system", "user", "assistant", "user"])
+        self.assertEqual(sent_msgs[1]["content"], "我们刚刚聊到炖肉钝刀那个事")
+        self.assertIn("钝刀相关的炖肉旧事", sent_msgs[2]["content"])
+        self.assertNotIn("hook noise should be ignored", sent_msgs[2]["content"])
+        self.assertTrue(sent_msgs[3]["content"].startswith("按这个方案直接修吧\n\n---\n"))
+        self.assertIn("c_old_a", sent_msgs[3]["content"])
+
+        led = load_ledger(art_dir / "scratch" / ".neroli_runtime_state.json", "conv-rolling")
+        self.assertEqual(led.context_anchor_step, 0)
+
+    def test_jev_mode_threshold_dedup_and_partial_failure(self) -> None:
+        jev_cfg = config.from_dicts(
+            {
+                "rooms": [{"name": "room-a", "outputs": {"runtime_inject": True}}],
+                "sources": [],
+            },
+            {
+                "model_profiles": {
+                    "test-api": {
+                        "provider": "api",
+                        "model": "test-model",
+                        "base_url": "https://example.invalid/v1",
+                        "api_key_env": "TEST_NEROLI_RUNTIME_KEY",
+                        "thinking_disabled": True,
+                    }
+                },
+                "runtime_inject": {
+                    "enabled": True,
+                    "model_profile": "test-api",
+                    "gate_mode": "jev",
+                    "jev_threshold": 1.0,
+                    "jev_temperature": 1.0,
+                    "jev_top_logprobs": 20,
+                    "timeout_seconds": 2.0,
+                    "max_inject": 2,
+                    "muted_cards_file": str(self.tmp / "muted.json"),
+                },
+            },
+            base_dir=self.tmp,
+            validate=False,
+        )
+
+        captured_payloads: list[dict] = []
+
+        def fake_urlopen(req, timeout=0):
+            payload = json.loads(req.data.decode("utf-8"))
+            captured_payloads.append(payload)
+            tail = payload["messages"][-1]["content"]
+            if "c_old_a" in tail:
+                return _fake_jev_response(-0.1, -2.5)  # log-odds = +2.4 >= 1.0
+            if "c_share_b" in tail:
+                raise TimeoutError("slow card")
+            return _fake_jev_response(-2.5, -0.1)
+
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            res = run_runtime_inject(
+                "上次炖肉那把钝刀",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.state_file,
+                conversation_id="conv-jev",
+                cfg_override=jev_cfg,
+            )
+
+        self.assertTrue(res.llm_called)
+        self.assertEqual(res.reason, "injected")
+        self.assertEqual(res.selected_ids, ["c_old_a"])
+        self.assertTrue(all(p["max_tokens"] == 1 and p["logprobs"] is True for p in captured_payloads))
+        self.assertTrue(all(p["temperature"] == 1.0 for p in captured_payloads))
+        self.assertEqual(len(captured_payloads), 2)
+
+        # Threshold raised above +2.4 -> llm_rejected with 0 injected.
+        strict_cfg = config.from_dicts(
+            {"rooms": [{"name": "room-a", "outputs": {"runtime_inject": True}}], "sources": []},
+            {
+                "model_profiles": jev_cfg.settings["model_profiles"],
+                "runtime_inject": {**jev_cfg.settings["runtime_inject"], "jev_threshold": 3.0},
+            },
+            base_dir=self.tmp,
+            validate=False,
+        )
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            res_strict = run_runtime_inject(
+                "上次炖肉那把钝刀",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.tmp / "state2.json",
+                conversation_id="conv-jev-strict",
+                cfg_override=strict_cfg,
+            )
+        self.assertEqual(res_strict.reason, "llm_rejected")
+        self.assertEqual(res_strict.selected_ids, [])
+
+    def test_mute_cluster_cli_and_all_muted_short_circuit(self) -> None:
+        muted_path = self.tmp / "custom_muted.json"
+        buf = io.StringIO()
+        with patch.object(sys, "stdout", buf):
+            rc = runtime_main([
+                "--mute-cluster", "c0423",
+                "--db", str(self.db_path),
+                "--muted-file", str(muted_path),
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(load_muted_card_ids(muted_path), {"c_old_a", "c_share_b"})
+
+        # Add one standalone card without DB lookup.
+        buf2 = io.StringIO()
+        with patch.object(sys, "stdout", buf2):
+            rc2 = runtime_main([
+                "--mute-card", "c_extra",
+                "--muted-file", str(muted_path),
+            ])
+        self.assertEqual(rc2, 0)
+        self.assertEqual(load_muted_card_ids(muted_path), {"c_old_a", "c_share_b", "c_extra"})
+
+        # Both c_old_a and c_share_b are in c0423 -> all_muted, LLM never called.
+        with patch("retrieval.runtime_gate.urllib.request.urlopen") as mock_open:
+            res = run_runtime_inject(
+                "上次炖肉那把钝刀",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.state_file,
+                conversation_id="conv-muted",
+                muted_cards_file=muted_path,
+                cfg_override=self.cfg,
+            )
+        self.assertEqual(res.reason, "all_muted")
+        self.assertFalse(res.llm_called)
+        self.assertEqual(res.pointer_block, "")
+        mock_open.assert_not_called()
+
+    def test_session_once_cooldown_and_rejected_cooldown(self) -> None:
+        cfg = RuntimeConfig(
+            debounce_top_k=3,
+            debounce_top_slots=1,
+            cooldown_turns=0,
+            rejected_cooldown_turns=4,
+            same_cluster_breakthrough_rank=2,
+            candidate_limit=5,
+        )
+        a1 = _cand("a1", cluster_id="c1", score=10.0)
+        a2 = _cand("a2", cluster_id="c1", score=9.0)
+        b1 = _cand("b1", cluster_id="c2", score=12.0)
+
+        # Turn 1: triggers [a1, a2]; mark a1 injected, a2 rejected.
+        eval_cands, led, reason = evaluate_candidates([a1, a2], ConversationLedger(), cfg, step_count=10)
+        self.assertEqual(reason, "trigger")
+        self.assertEqual([c.card_id for c in eval_cands], ["a1", "a2"])
+        led = record_injected(led, ["a1"])
+        led = record_rejected(led, ["a1", "a2"])
+        self.assertNotIn("a1", led.rejected_cooldown)  # injected cards stay in cooldown, not rejected
+        self.assertEqual(led.rejected_cooldown.get("a2"), 1)
+
+        # Turns 2..4: a2 stays suppressed by rejected_cooldown_turns=4; a1 stays suppressed forever.
+        for turn_step in (12, 14, 16):
+            eval_cands, led, reason = evaluate_candidates([a1, a2], led, cfg, step_count=turn_step)
+            self.assertEqual(reason, "debounced")
+            self.assertEqual(eval_cands, [])
+
+        # Turn 5: a2 rejected cooldown expired (5 - 1 == 4 >= 4) -> breakthrough re-allows a2, NOT a1.
+        eval_cands, led, reason = evaluate_candidates([a1, a2], led, cfg, step_count=18)
+        self.assertEqual(reason, "trigger")
+        self.assertEqual([c.card_id for c in eval_cands], ["a2"])
+
+        # Simulate 25 more turns with a different cluster in between -> a1 MUST remain suppressed.
+        led = ConversationLedger(
+            turn=25,
+            last_step_count=40,
+            last_top_clusters=["c2"],
+            cooldown={"a1": 1},
+            rejected_cooldown={},
+        )
+        eval_cands, led, reason = evaluate_candidates([a1, b1], led, cfg, step_count=42)
+        self.assertEqual(reason, "trigger")
+        self.assertEqual([c.card_id for c in eval_cands], ["b1"])
+
+        # Compaction resets both injected cooldown and rejected cooldown.
+        led = record_rejected(led, ["a2"])
+        eval_cands, led, reason = evaluate_candidates([a1, a2], led, cfg, step_count=2)
+        self.assertEqual(reason, "trigger")
+        self.assertEqual([c.card_id for c in eval_cands], ["a1", "a2"])
+        self.assertEqual(led.cooldown, {})
+        self.assertEqual(led.rejected_cooldown, {})
+
+    def test_same_cluster_breakthrough_evaluates_only_fresh_peak(self) -> None:
+        cfg = RuntimeConfig(
+            debounce_top_k=4,
+            debounce_top_slots=1,
+            cooldown_turns=0,
+            rejected_cooldown_turns=4,
+            same_cluster_breakthrough_rank=2,
+            candidate_limit=6,
+        )
+        c_inj = _cand("c_inj", cluster_id="c1", score=10.0)
+        c_rej = _cand("c_rej", cluster_id="c1", score=9.0)
+        c_new = _cand("c_new", cluster_id="c1", score=8.5)
+        c_low = _cand("c_low", cluster_id="c1", score=5.0)
+
+        led = ConversationLedger(
+            turn=1,
+            last_step_count=10,
+            last_top_ids=["c_inj", "c_rej"],
+            last_top_clusters=["c1"],
+            cooldown={"c_inj": 1},
+            rejected_cooldown={"c_rej": 1},
+        )
+        # Same dominant cluster c1, but c_new entered top-2 eligible (rank 0 after c_rej? rank 1).
+        # Only c_new (NOT c_rej and NOT c_low) should be sent to the gate!
+        eval_cands, updated, reason = evaluate_candidates(
+            [c_inj, c_rej, c_new, c_low], led, cfg, step_count=12
+        )
+        self.assertEqual(reason, "trigger")
+        self.assertEqual([c.card_id for c in eval_cands], ["c_new"])
+        self.assertEqual(updated.last_top_clusters, ["c1"])
+
+    def test_llm_error_does_not_mark_rejected(self) -> None:
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch(
+                "retrieval.runtime_gate.urllib.request.urlopen",
+                side_effect=TimeoutError("network down"),
+            ),
+        ):
+            res = run_runtime_inject(
+                "上次炖肉那把钝刀",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.state_file,
+                conversation_id="conv-no-rej",
+                cfg_override=self.cfg,
+            )
+        self.assertEqual(res.reason, "llm_empty_or_error")
+        led = load_ledger(self.state_file, "conv-no-rej")
+        self.assertEqual(led.rejected_cooldown, {})
+
+    def test_jev_daemon_threads_soft_tail_cutoff(self) -> None:
+        import time as _time
+
+        profile = self.cfg.model_profile("test-api")
+        cands = [_cand(f"k{i}", cluster_id=f"cl{i}") for i in range(6)]
+        stats: dict = {}
+
+        def fake_urlopen(req, timeout=0):
+            payload = json.loads(req.data.decode("utf-8"))
+            tail = payload["messages"][-1]["content"]
+            if "k5" in tail:
+                _time.sleep(1.5)  # straggler exceeds tail grace + deadline
+            return _fake_jev_response(2.0, -2.0)
+
+        t0 = _time.monotonic()
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            scored = score_candidates_jev(
+                "hello world",
+                cands,
+                profile,
+                timeout_seconds=2.5,
+                tail_grace_seconds=0.12,
+                min_done_for_grace=4,
+                stats=stats,
+            )
+        elapsed = _time.monotonic() - t0
+        self.assertLess(elapsed, 0.9)
+        self.assertGreaterEqual(stats["done"], 4)
+        self.assertLess(stats["done"], 6)
+        self.assertEqual(len(scored), stats["scored"])
+
+    def test_uds_daemon_roundtrip_and_missing_socket_fallback(self) -> None:
+        import threading
+
+        # Use /tmp to keep Unix socket path well under macOS 104-byte limit.
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="nr_") as sock_dir:
+            sock_path = Path(sock_dir) / "d.sock"
+            log_path = self.tmp / "daemon-test.log"
+            server = RuntimeDaemonServer(
+                socket_path=sock_path,
+                db_path=self.db_path,
+                cfg_override=self.cfg,
+                log_path=log_path,
+            )
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            thread.start()
+            try:
+                payload = json.dumps({
+                    "invocationNum": 0,
+                    "initialNumSteps": 5,
+                    "conversationId": "conv-uds",
+                    "artifactDirectoryPath": str(self.tmp / "art-uds"),
+                    "lastUserInput": "嗯",  # skipped_noise -> instant zero-LLM round-trip
+                })
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "bin" / "runtime-inject.py"),
+                        "--stdin-agy",
+                        "--viewer", "room-a",
+                        "--socket", str(sock_path),
+                    ],
+                    input=payload,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(json.loads(proc.stdout), {})
+                self.assertTrue(log_path.is_file())
+                log_line = log_path.read_text(encoding="utf-8")
+                self.assertIn("via=daemon", log_line)
+                self.assertIn("reason=skipped_noise", log_line)
+            finally:
+                server.shutdown()
+                server.server_close()
+                server.cleanup_socket()
+
+            # Missing socket transparently falls back to in-process execution.
+            missing_sock = Path(sock_dir) / "missing.sock"
+            payload_fb = json.dumps({
+                "invocationNum": 0,
+                "initialNumSteps": 5,
+                "conversationId": "conv-fb",
+                "lastUserInput": "嗯",
+            })
+            proc_fb = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "bin" / "runtime-inject.py"),
+                    "--stdin-agy",
+                    "--viewer", "room-a",
+                    "--socket", str(missing_sock),
+                ],
+                input=payload_fb,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_fb.returncode, 0)
+            self.assertEqual(json.loads(proc_fb.stdout), {})
 
 
 if __name__ == "__main__":

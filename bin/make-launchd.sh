@@ -12,6 +12,7 @@
 #                          fswatch realtime watcher (for machines without fswatch)
 #   --no-ingest            skip the ingest job entirely
 #   --no-card-watch        skip the source-independent DB card watcher
+#   --no-runtime-daemon    skip the warm runtime_inject Unix socket daemon
 set -euo pipefail
 
 PIPELINE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,6 +23,7 @@ BACKUP="04:40"
 INGEST_MODE="fswatch"   # fswatch | interval | none
 INTERVAL_MIN=15
 CARD_WATCH=1
+RUNTIME_DAEMON=1
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -32,6 +34,7 @@ while [ $# -gt 0 ]; do
     --ingest-interval) INGEST_MODE="interval"; INTERVAL_MIN="$2"; shift 2 ;;
     --no-ingest)       INGEST_MODE="none"; shift ;;
     --no-card-watch)   CARD_WATCH=0; shift ;;
+    --no-runtime-daemon) RUNTIME_DAEMON=0; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -113,6 +116,23 @@ if (( CARD_WATCH )); then
   <array><string>$PIPELINE/bin/watch-cards.sh</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+</dict>
+</plist>
+EOF
+  } > "$f"
+  written="$written$f"$'\n'
+fi
+
+if (( RUNTIME_DAEMON )); then
+  f="$DIR/$PREFIX.runtime-inject.plist"
+  { plist_head "$PREFIX.runtime-inject" "runtime-inject-daemon.log"
+    cat <<EOF
+  <key>ProgramArguments</key>
+  <array><string>/usr/bin/env</string><string>python3</string><string>$PIPELINE/bin/runtime-inject-daemon.py</string></array>
+  <key>WorkingDirectory</key><string>$PIPELINE</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
 </dict>
 </plist>
 EOF
