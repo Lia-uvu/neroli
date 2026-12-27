@@ -43,6 +43,7 @@ from retrieval.runtime_core import (  # noqa: E402
     filter_recent_candidates,
     format_pointer_block,
     format_recent_context_block,
+    format_room_context_block,
     fuse_window_candidates,
     merge_current_user_message,
     parse_gate_response,
@@ -621,6 +622,66 @@ class RuntimeCoreTests(unittest.TestCase):
         )
         self.assertEqual(updated_comp.recent_context_snapshot, "")
         self.assertEqual(updated_comp.context_anchor_step, -1)
+
+    def test_format_room_context_block_and_system_prompt_ordering(self) -> None:
+        self.assertEqual(format_room_context_block(), "")
+        viewer_only = format_room_context_block(viewer="greenhouse")
+        self.assertIn("Current conversation room (viewer): greenhouse", viewer_only)
+        self.assertNotIn("Space / room topology:", viewer_only)
+
+        both = format_room_context_block(
+            viewer="greenhouse",
+            structure_text="- den: XiaoKe\n- greenhouse: Fern",
+        )
+        self.assertIn("Current conversation room (viewer): greenhouse", both)
+        self.assertIn("Space / room topology:\n- den: XiaoKe\n- greenhouse: Fern", both)
+
+        cand = _cand("c1", headline="old card")
+        ctx = [ContextMessage(role="user", text="想起昨天那事儿", step_index=1)]
+        recent = "Recent background events from the last 24h:\n- 12-26 21:21 [room-a] 私信被敷衍"
+
+        msg_json = build_gate_messages(
+            ctx, [cand], max_inject=2, room_context=both, recent_context=recent
+        )
+        sys_json = msg_json[0]["content"]
+        self.assertLess(sys_json.index(GATE_SYSTEM_PROMPT), sys_json.index(both))
+        self.assertLess(sys_json.index(both), sys_json.index(recent))
+
+        msg_jev = build_jev_card_messages(
+            ctx, cand, room_context=both, recent_context=recent
+        )
+        sys_jev = msg_jev[0]["content"]
+        self.assertLess(sys_jev.index(JEV_SYSTEM_PROMPT), sys_jev.index(both))
+        self.assertLess(sys_jev.index(both), sys_jev.index(recent))
+
+    def test_parse_runtime_config_structure_file_fallback_and_override(self) -> None:
+        # Falls back to last24_summary.structure_file when omitted in runtime_inject.
+        cfg_fb = parse_runtime_config({
+            "last24_summary": {"structure_file": "  /tmp/yards.md  "},
+            "runtime_inject": {"enabled": True},
+        })
+        self.assertEqual(cfg_fb.structure_file, "/tmp/yards.md")
+
+        # Explicit override wins.
+        cfg_ov = parse_runtime_config({
+            "last24_summary": {"structure_file": "/tmp/yards.md"},
+            "runtime_inject": {"structure_file": "/tmp/custom.md"},
+        })
+        self.assertEqual(cfg_ov.structure_file, "/tmp/custom.md")
+
+        # Explicit empty string disables fallback.
+        cfg_dis = parse_runtime_config({
+            "last24_summary": {"structure_file": "/tmp/yards.md"},
+            "runtime_inject": {"structure_file": ""},
+        })
+        self.assertEqual(cfg_dis.structure_file, "")
+
+        # Non-string explicit value yields "".
+        cfg_bad = parse_runtime_config({
+            "last24_summary": {"structure_file": "/tmp/yards.md"},
+            "runtime_inject": {"structure_file": None},
+        })
+        self.assertEqual(cfg_bad.structure_file, "")
 
 
 class RuntimeIntegrationTests(unittest.TestCase):
@@ -1573,8 +1634,108 @@ class RuntimeIntegrationTests(unittest.TestCase):
             )
 
         self.assertEqual(len(captured), 1)
-        self.assertEqual(captured[0]["messages"][0]["content"], GATE_SYSTEM_PROMPT)
+        sys_off = captured[0]["messages"][0]["content"]
+        self.assertTrue(sys_off.startswith(GATE_SYSTEM_PROMPT))
+        self.assertIn("Current conversation room (viewer): room-a", sys_off)
+        self.assertNotIn("last 24h", sys_off)
+        self.assertNotIn("stale-snapshot", sys_off)
         self.assertEqual(load_ledger(self.state_file, "conv-off").recent_context_snapshot, "")
+
+    def test_room_and_topology_context_injected_and_fails_open(self) -> None:
+        topo_file = self.tmp / "YARDS.md"
+        topo_file.write_text("# Yard\n- room-a: Fern\n- room-b: XiaoKe\n", encoding="utf-8")
+
+        def _make_cfg(rt_extra: dict, last24_extra: dict | None = None):
+            settings: dict = {
+                "model_profiles": {
+                    "test-api": {
+                        "provider": "api",
+                        "model": "test-model",
+                        "base_url": "https://example.invalid/v1",
+                        "api_key_env": "TEST_NEROLI_RUNTIME_KEY",
+                    }
+                },
+                "runtime_inject": {
+                    "enabled": True,
+                    "model_profile": "test-api",
+                    "gate_mode": "json",
+                    "muted_cards_file": str(self.tmp / "muted.json"),
+                    **rt_extra,
+                },
+            }
+            if last24_extra is not None:
+                settings["last24_summary"] = last24_extra
+            return config.from_dicts(
+                {
+                    "rooms": [{"name": "room-a", "outputs": {"runtime_inject": True}}],
+                    "sources": [],
+                },
+                settings,
+                base_dir=self.tmp,
+                validate=False,
+            )
+
+        # 1) Direct runtime_inject.structure_file placed BEFORE recent_context.
+        captured: list[dict] = []
+
+        def fake_json(req, timeout=0):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return _fake_urlopen_response('{"ids": []}')
+
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+        ):
+            run_runtime_inject(
+                "上次炖肉那把钝刀",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.state_file,
+                conversation_id="conv-topo-direct",
+                step_count=1,
+                cfg_override=_make_cfg({"structure_file": str(topo_file)}),
+            )
+        sys1 = captured[0]["messages"][0]["content"]
+        self.assertIn("Current conversation room (viewer): room-a", sys1)
+        self.assertIn("room-a: Fern", sys1)
+        self.assertIn("last 24h", sys1)
+        self.assertLess(sys1.index("room-a: Fern"), sys1.index("last 24h"))
+
+        # 2) Fallback to last24_summary.structure_file.
+        captured.clear()
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+        ):
+            run_runtime_inject(
+                "上次炖肉那把钝刀",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.state_file,
+                conversation_id="conv-topo-fb",
+                step_count=1,
+                cfg_override=_make_cfg({}, last24_extra={"structure_file": str(topo_file)}),
+            )
+        self.assertIn("room-a: Fern", captured[0]["messages"][0]["content"])
+
+        # 3) Missing structure_file fails open (viewer room line still present).
+        captured.clear()
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+        ):
+            run_runtime_inject(
+                "上次炖肉那把钝刀",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.state_file,
+                conversation_id="conv-topo-missing",
+                step_count=1,
+                cfg_override=_make_cfg({"structure_file": str(self.tmp / "does-not-exist.md")}),
+            )
+        sys3 = captured[0]["messages"][0]["content"]
+        self.assertIn("Current conversation room (viewer): room-a", sys3)
+        self.assertNotIn("Space / room topology:", sys3)
 
 
 if __name__ == "__main__":

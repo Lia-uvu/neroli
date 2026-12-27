@@ -118,6 +118,7 @@ class RuntimeConfig:
     jev_min_done_for_grace: int = 4
     cluster_mute_ratio: float = 0.5
     muted_cards_file: str = ""
+    structure_file: str = ""
 
 
 @dataclass
@@ -245,6 +246,14 @@ def parse_runtime_config(settings: dict[str, Any]) -> RuntimeConfig:
     raw_muted_file = sec.get("muted_cards_file")
     muted_cards_file = raw_muted_file.strip() if isinstance(raw_muted_file, str) else defaults.muted_cards_file
 
+    if "structure_file" in sec:
+        raw_structure_file = sec.get("structure_file")
+        structure_file = raw_structure_file.strip() if isinstance(raw_structure_file, str) else ""
+    else:
+        last24_sec = settings.get("last24_summary") if isinstance(settings, dict) else None
+        raw_fallback = last24_sec.get("structure_file") if isinstance(last24_sec, dict) else None
+        structure_file = raw_fallback.strip() if isinstance(raw_fallback, str) else ""
+
     return RuntimeConfig(
         enabled=_bool("enabled", defaults.enabled),
         model_profile=profile,
@@ -311,6 +320,7 @@ def parse_runtime_config(settings: dict[str, Any]) -> RuntimeConfig:
             exclusive_min=True,
         ),
         muted_cards_file=muted_cards_file,
+        structure_file=structure_file,
     )
 
 
@@ -737,6 +747,25 @@ def format_recent_context_block(
     return "\n".join(lines)
 
 
+def format_room_context_block(
+    viewer: str = "",
+    structure_text: str = "",
+) -> str:
+    """Format static current-room and optional topology background for the gate."""
+    v = (viewer or "").strip()
+    s = (structure_text or "").strip()
+    parts: list[str] = []
+    if v:
+        parts.append(
+            f'Current conversation room (viewer): {v}. First-person "I/me" in candidate '
+            "cards from OTHER rooms belongs to that room's assistant, NOT the current "
+            "room's assistant."
+        )
+    if s:
+        parts.append(f"Space / room topology:\n{s}")
+    return "\n\n".join(parts)
+
+
 def _format_candidate_card(c: RuntimeCandidate) -> str:
     headline = c.headline.replace("\n", " ").strip()
     parts = [
@@ -787,11 +816,19 @@ def _append_to_last_user_turn(
     return turns
 
 
-def _build_system_content(base_prompt: str, recent_context: str) -> str:
+def _build_system_content(
+    base_prompt: str,
+    room_context: str = "",
+    recent_context: str = "",
+) -> str:
+    parts = [base_prompt]
+    room = (room_context or "").strip()
+    if room:
+        parts.append(room)
     recent = (recent_context or "").strip()
-    if not recent:
-        return base_prompt
-    return f"{base_prompt}\n\n{recent}"
+    if recent:
+        parts.append(recent)
+    return "\n\n".join(parts)
 
 
 def build_gate_messages(
@@ -800,6 +837,7 @@ def build_gate_messages(
     max_inject: int,
     *,
     msg_max_chars: int = 600,
+    room_context: str = "",
     recent_context: str = "",
 ) -> list[dict[str, str]]:
     """Build prefix-cache-friendly multi-turn chat messages for the relevance gate."""
@@ -813,7 +851,10 @@ def build_gate_messages(
         candidates_block,
     )
     return [
-        {"role": "system", "content": _build_system_content(GATE_SYSTEM_PROMPT, recent_context)},
+        {
+            "role": "system",
+            "content": _build_system_content(GATE_SYSTEM_PROMPT, room_context, recent_context),
+        },
         *chat_turns,
     ]
 
@@ -823,6 +864,7 @@ def build_jev_card_messages(
     candidate: RuntimeCandidate,
     *,
     msg_max_chars: int = 600,
+    room_context: str = "",
     recent_context: str = "",
 ) -> list[dict[str, str]]:
     """Build shared-prefix single-card Yes/No prompt for Jev log-odds gating."""
@@ -837,7 +879,10 @@ def build_jev_card_messages(
         card_block,
     )
     return [
-        {"role": "system", "content": _build_system_content(JEV_SYSTEM_PROMPT, recent_context)},
+        {
+            "role": "system",
+            "content": _build_system_content(JEV_SYSTEM_PROMPT, room_context, recent_context),
+        },
         *chat_turns,
     ]
 

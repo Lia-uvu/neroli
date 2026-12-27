@@ -38,6 +38,7 @@ from .runtime_core import (
     filter_recent_candidates,
     format_pointer_block,
     format_recent_context_block,
+    format_room_context_block,
     fuse_window_candidates,
     merge_current_user_message,
     parse_gate_response,
@@ -60,6 +61,7 @@ __all__ = [
     "fetch_recent_context_cards",
     "load_ledger",
     "load_muted_card_ids",
+    "load_structure_text",
     "main",
     "run_runtime_inject",
     "save_ledger",
@@ -326,6 +328,27 @@ def _hydrate_bodies_and_tags(
         )
         for c in candidates
     ]
+
+
+def load_structure_text(
+    path_str: str,
+    *,
+    base_dir: Path | None = None,
+    max_chars: int = 2000,
+) -> str:
+    """Read an optional room-topology markdown file (fail-open to '')."""
+    raw = (path_str or "").strip()
+    if not raw or max_chars <= 0:
+        return ""
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = (base_dir if base_dir is not None else config.MEMORY) / path
+    try:
+        if not path.is_file():
+            return ""
+        return path.read_text(encoding="utf-8").strip()[:max_chars]
+    except OSError:
+        return ""
 
 
 def _append_latency_log(
@@ -738,6 +761,14 @@ def run_runtime_inject(
 
         # Budget remaining time carefully so hook stays within its outer timeout.
         remaining = max(0.3, rt_cfg.timeout_seconds - (time.monotonic() - t0))
+        structure_text = load_structure_text(
+            rt_cfg.structure_file,
+            base_dir=cfg_obj.base_dir if cfg_obj is not None else config.MEMORY,
+        )
+        room_context = format_room_context_block(
+            viewer=viewer,
+            structure_text=structure_text,
+        )
         recent_context = updated_ledger.recent_context_snapshot
         llm_called = True
         t_llm = time.monotonic()
@@ -750,6 +781,7 @@ def run_runtime_inject(
                 top_logprobs=rt_cfg.jev_top_logprobs,
                 temperature=rt_cfg.jev_temperature,
                 msg_max_chars=rt_cfg.msg_max_chars,
+                room_context=room_context,
                 recent_context=recent_context,
                 tail_grace_seconds=rt_cfg.jev_tail_grace_seconds,
                 min_done_for_grace=rt_cfg.jev_min_done_for_grace,
@@ -784,6 +816,7 @@ def run_runtime_inject(
                 to_eval,
                 rt_cfg.max_inject,
                 msg_max_chars=rt_cfg.msg_max_chars,
+                room_context=room_context,
                 recent_context=recent_context,
             )
             raw_reply = call_gate_api(

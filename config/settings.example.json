@@ -183,6 +183,7 @@
     "recent_context_hours": 24,
     "recent_context_max_cards": 40,
     "cluster_mute_ratio": 0.5,
-    "muted_cards_file": ""
+    "muted_cards_file": "",
+    "structure_file": ""
   }
 }
