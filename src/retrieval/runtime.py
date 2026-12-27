@@ -363,16 +363,18 @@ def _append_latency_log(
     eval_n: int,
     done_n: int,
     ids: Sequence[str],
+    scores: Sequence[tuple[str, float]] = (),
     log_path: Path | None = None,
 ) -> None:
     """Best-effort single-line latency log (never raises)."""
     target = log_path if log_path is not None else (config.MEMORY / "logs" / "runtime-inject.log")
     ts = datetime.now().astimezone().isoformat(timespec="milliseconds")
     id_str = ",".join(ids) if ids else "-"
+    score_str = ",".join(f"{cid}:{sc:+.2f}" for cid, sc in scores) if scores else "-"
     line = (
         f"{ts} via={via} viewer={viewer} reason={reason} "
         f"local_ms={local_ms:.1f} llm_ms={llm_ms:.1f} total_ms={total_ms:.1f} "
-        f"cands={cands} eval={eval_n} done={done_n} ids={id_str}\n"
+        f"cands={cands} eval={eval_n} done={done_n} ids={id_str} scores={score_str}\n"
     )
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -587,6 +589,7 @@ def run_runtime_inject(
         llm_ms: float = 0.0,
         eval_n: int = 0,
         done_n: int = 0,
+        scores: Sequence[tuple[str, float]] = (),
     ) -> RuntimeInjectResult:
         total_ms = round((time.monotonic() - t0) * 1000.0, 2)
         sel_ids = [c.card_id for c in selected]
@@ -602,6 +605,7 @@ def run_runtime_inject(
                 eval_n=eval_n,
                 done_n=done_n,
                 ids=sel_ids,
+                scores=scores,
                 log_path=log_path,
             )
         return RuntimeInjectResult(
@@ -749,6 +753,7 @@ def run_runtime_inject(
     local_ms = round((time.monotonic() - t0) * 1000.0, 2)
     llm_ms = 0.0
     gate_stats: dict[str, Any] = {}
+    scored_pairs: list[tuple[str, float]] = []
     llm_called = False
     if no_llm:
         selected = to_eval[: rt_cfg.max_inject]
@@ -801,6 +806,10 @@ def run_runtime_inject(
                     eval_n=len(to_eval),
                     done_n=int(gate_stats.get("done", 0)),
                 )
+            scored_pairs = sorted(
+                ((c.card_id, float(s)) for c, s in scored),
+                key=lambda item: (-item[1], item[0]),
+            )
             selected = select_by_log_odds(
                 scored,
                 threshold=rt_cfg.jev_threshold,
@@ -862,6 +871,7 @@ def run_runtime_inject(
         llm_ms=llm_ms,
         eval_n=len(to_eval),
         done_n=int(gate_stats.get("done", 0)),
+        scores=scored_pairs,
     )
 
 

@@ -1737,6 +1737,112 @@ class RuntimeIntegrationTests(unittest.TestCase):
         self.assertIn("Current conversation room (viewer): room-a", sys3)
         self.assertNotIn("Space / room topology:", sys3)
 
+    def test_latency_log_records_jev_scores_and_dash_fallback(self) -> None:
+        log_path = self.tmp / "scores.log"
+        base_profile = {
+            "test-api": {
+                "provider": "api",
+                "model": "test-model",
+                "base_url": "https://example.invalid/v1",
+                "api_key_env": "TEST_NEROLI_RUNTIME_KEY",
+                "thinking_disabled": True,
+            }
+        }
+        jev_cfg = config.from_dicts(
+            {"rooms": [{"name": "room-a", "outputs": {"runtime_inject": True}}], "sources": []},
+            {
+                "model_profiles": base_profile,
+                "runtime_inject": {
+                    "enabled": True,
+                    "model_profile": "test-api",
+                    "gate_mode": "jev",
+                    "jev_threshold": 1.0,
+                    "jev_temperature": 1.0,
+                    "jev_top_logprobs": 20,
+                    "timeout_seconds": 2.0,
+                    "max_inject": 2,
+                    "muted_cards_file": str(self.tmp / "muted.json"),
+                },
+            },
+            base_dir=self.tmp,
+            validate=False,
+        )
+        json_cfg = config.from_dicts(
+            {"rooms": [{"name": "room-a", "outputs": {"runtime_inject": True}}], "sources": []},
+            {
+                "model_profiles": base_profile,
+                "runtime_inject": {
+                    "enabled": True,
+                    "model_profile": "test-api",
+                    "gate_mode": "json",
+                    "timeout_seconds": 2.0,
+                    "max_inject": 2,
+                    "muted_cards_file": str(self.tmp / "muted.json"),
+                },
+            },
+            base_dir=self.tmp,
+            validate=False,
+        )
+
+        def fake_jev(req, timeout=0):
+            payload = json.loads(req.data.decode("utf-8"))
+            tail = payload["messages"][-1]["content"]
+            if "c_old_a" in tail:
+                return _fake_jev_response(-0.1, -2.5)  # +2.40
+            if "c_share_b" in tail:
+                return _fake_jev_response(-2.1, -0.35)  # -1.75
+            return _fake_jev_response(-3.0, -0.1)
+
+        def fake_json(req, timeout=0):
+            return _fake_urlopen_response('{"ids": []}')
+
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_jev),
+        ):
+            res_jev = run_runtime_inject(
+                "上次炖肉那把钝刀",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.tmp / "state-jev-log.json",
+                conversation_id="conv-jev-log",
+                cfg_override=jev_cfg,
+                log_path=log_path,
+            )
+            res_skip = run_runtime_inject(
+                "嗯",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.tmp / "state-skip-log.json",
+                conversation_id="conv-skip-log",
+                cfg_override=jev_cfg,
+                log_path=log_path,
+            )
+
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+        ):
+            res_json = run_runtime_inject(
+                "上次炖肉那把钝刀",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.tmp / "state-json-log.json",
+                conversation_id="conv-json-log",
+                cfg_override=json_cfg,
+                log_path=log_path,
+            )
+
+        self.assertEqual(res_jev.reason, "injected")
+        self.assertEqual(res_skip.reason, "skipped_noise")
+        self.assertEqual(res_json.reason, "llm_rejected")
+
+        lines = log_path.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[0].endswith(" scores=c_old_a:+2.40,c_share_b:-1.75"))
+        self.assertTrue(lines[1].endswith(" scores=-"))
+        self.assertTrue(lines[2].endswith(" scores=-"))
+
 
 if __name__ == "__main__":
     unittest.main()
