@@ -1,6 +1,6 @@
 # Neroli Agent Map
 
-Public repository (`Lia-uvu/neroli`). Never commit local paths, secrets, `.env`, `config/rooms.json`, `config/settings.json`, `*.local.md`, `skills/design/`, or private persona files. Never touch live `data/` or launchd jobs during refactors or tests.
+Public repository (`Lia-uvu/neroli`). Never commit local paths, secrets, `.env`, `config/rooms.json`, `config/settings.json`, `*.local.md`, `skills/design/`, or private persona files. Never touch live `data/` or launchd jobs during refactors or tests (restarting an affected daemon's launchd service *after* a verified change to load the new code is fine).
 
 ## 1. Architecture Grid (6 Horizontal Domains × 3 Vertical Layers)
 
