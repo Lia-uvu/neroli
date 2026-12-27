@@ -243,6 +243,7 @@ def _score_one_jev_candidate(
     top_logprobs: int,
     temperature: float,
     msg_max_chars: int,
+    recent_context: str = "",
 ) -> float | None:
     payload: dict[str, Any] = {
         "model": profile.model,
@@ -250,6 +251,7 @@ def _score_one_jev_candidate(
             context_messages,
             candidate,
             msg_max_chars=msg_max_chars,
+            recent_context=recent_context,
         ),
         "temperature": temperature,
         "max_tokens": 1,
@@ -275,6 +277,7 @@ def score_candidates_jev(
     top_logprobs: int = 20,
     temperature: float = 1.0,
     msg_max_chars: int = 600,
+    recent_context: str = "",
     tail_grace_seconds: float = 0.35,
     min_done_for_grace: int = 4,
     stats: dict[str, Any] | None = None,
@@ -311,6 +314,7 @@ def score_candidates_jev(
                 top_logprobs=top_logprobs,
                 temperature=temperature,
                 msg_max_chars=msg_max_chars,
+                recent_context=recent_context,
             )
         except Exception:  # noqa: BLE001 -- fail open per candidate
             lo = None

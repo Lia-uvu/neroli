@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -37,6 +37,7 @@ from .runtime_core import (
     filter_muted_candidates,
     filter_recent_candidates,
     format_pointer_block,
+    format_recent_context_block,
     fuse_window_candidates,
     merge_current_user_message,
     parse_gate_response,
@@ -56,6 +57,7 @@ __all__ = [
     "call_gate_api",
     "default_muted_cards_path",
     "fetch_cluster_member_ids",
+    "fetch_recent_context_cards",
     "load_ledger",
     "load_muted_card_ids",
     "main",
@@ -200,6 +202,62 @@ def _hydrate_clusters(
         )
         for c in candidates
     ]
+
+
+def fetch_recent_context_cards(
+    conn: sqlite3.Connection,
+    view: policy.View,
+    now_ts: datetime,
+    *,
+    hours: float,
+    max_cards: int,
+    muted_ids: Collection[str] = (),
+    cluster_mute_ratio: float = 0.5,
+) -> list[RuntimeCandidate]:
+    """Fetch recent visible card headlines for static disambiguation background."""
+    if hours <= 0 or max_cards <= 0:
+        return []
+    now_dt = now_ts if now_ts.tzinfo is not None else now_ts.replace(tzinfo=timezone.utc)
+    cutoff = (now_dt - timedelta(hours=hours)).isoformat()
+    visible_clause, visible_params = policy.where(view, policy.Field.CARD_ROW, "cards")
+    fetch_n = max_cards * 2 if muted_ids else max_cards
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT card_id, timestamp, headline, room
+            FROM cards
+            WHERE timestamp >= ? AND {visible_clause}
+            ORDER BY timestamp DESC
+            LIMIT ?
+            """,
+            (cutoff, *visible_params, fetch_n),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    if not rows:
+        return []
+    cards = [
+        RuntimeCandidate(
+            card_id=str(r["card_id"]),
+            timestamp=str(r["timestamp"] or ""),
+            headline=str(r["headline"] or ""),
+            room=str(r["room"] or ""),
+        )
+        for r in rows
+    ]
+    if muted_ids:
+        cards = _hydrate_clusters(conn, cards)
+        cluster_members = fetch_cluster_member_ids(
+            conn,
+            {c.cluster_id for c in cards if c.cluster_id},
+        )
+        cards = filter_muted_candidates(
+            cards,
+            muted_ids,
+            cluster_members,
+            cluster_mute_ratio=cluster_mute_ratio,
+        )
+    return cards[:max_cards]
 
 
 def _hydrate_bodies_and_tags(
@@ -591,6 +649,7 @@ def run_runtime_inject(
     to_eval: list[RuntimeCandidate] = []
     ledger = load_ledger(state_file, conversation_id)
     updated_ledger = ledger
+    gate_context: list[ContextMessage] = []
     reason = "no_candidates"
     candidates: list[RuntimeCandidate] = []
     conn = _open_readonly_db(db_path)
@@ -626,6 +685,31 @@ def run_runtime_inject(
             )
             if reason == "trigger" and to_eval and not no_llm:
                 to_eval = _hydrate_bodies_and_tags(conn, view, to_eval)
+                prev_anchor = updated_ledger.context_anchor_step
+                gate_context, new_anchor = select_cache_window(
+                    all_messages,
+                    prev_anchor,
+                    rt_cfg.window_turns,
+                    rt_cfg.cache_max_turns,
+                )
+                updated_ledger.context_anchor_step = new_anchor
+                should_refresh_recent = (new_anchor != prev_anchor) or (prev_anchor == -1)
+                if rt_cfg.recent_context_hours <= 0 or rt_cfg.recent_context_max_cards <= 0:
+                    updated_ledger.recent_context_snapshot = ""
+                elif should_refresh_recent:
+                    recent_cards = fetch_recent_context_cards(
+                        conn,
+                        view,
+                        now,
+                        hours=rt_cfg.recent_context_hours,
+                        max_cards=rt_cfg.recent_context_max_cards,
+                        muted_ids=muted_ids,
+                        cluster_mute_ratio=rt_cfg.cluster_mute_ratio,
+                    )
+                    updated_ledger.recent_context_snapshot = format_recent_context_block(
+                        recent_cards,
+                        hours=rt_cfg.recent_context_hours,
+                    )
     finally:
         conn.close()
 
@@ -652,15 +736,9 @@ def run_runtime_inject(
                 save_ledger(state_file, conversation_id, updated_ledger)
             return _finish([], "no_api_profile", len(to_eval), False, local_ms=local_ms, eval_n=len(to_eval))
 
-        gate_context, new_anchor = select_cache_window(
-            all_messages,
-            updated_ledger.context_anchor_step,
-            rt_cfg.window_turns,
-            rt_cfg.cache_max_turns,
-        )
-        updated_ledger.context_anchor_step = new_anchor
         # Budget remaining time carefully so hook stays within its outer timeout.
         remaining = max(0.3, rt_cfg.timeout_seconds - (time.monotonic() - t0))
+        recent_context = updated_ledger.recent_context_snapshot
         llm_called = True
         t_llm = time.monotonic()
         if rt_cfg.gate_mode == "jev":
@@ -672,6 +750,7 @@ def run_runtime_inject(
                 top_logprobs=rt_cfg.jev_top_logprobs,
                 temperature=rt_cfg.jev_temperature,
                 msg_max_chars=rt_cfg.msg_max_chars,
+                recent_context=recent_context,
                 tail_grace_seconds=rt_cfg.jev_tail_grace_seconds,
                 min_done_for_grace=rt_cfg.jev_min_done_for_grace,
                 stats=gate_stats,
@@ -705,6 +784,7 @@ def run_runtime_inject(
                 to_eval,
                 rt_cfg.max_inject,
                 msg_max_chars=rt_cfg.msg_max_chars,
+                recent_context=recent_context,
             )
             raw_reply = call_gate_api(
                 messages,

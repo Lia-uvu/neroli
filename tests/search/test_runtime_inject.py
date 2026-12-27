@@ -42,6 +42,7 @@ from retrieval.runtime_core import (  # noqa: E402
     filter_muted_candidates,
     filter_recent_candidates,
     format_pointer_block,
+    format_recent_context_block,
     fuse_window_candidates,
     merge_current_user_message,
     parse_gate_response,
@@ -526,6 +527,100 @@ class RuntimeCoreTests(unittest.TestCase):
             max_inject=2,
         )
         self.assertEqual([c.card_id for c in unclustered], ["n1", "n2"])
+
+    def test_format_recent_context_block_strips_card_id_and_handles_empty(self) -> None:
+        self.assertEqual(format_recent_context_block([]), "")
+        cards = [
+            _cand(
+                "deadbeef#9",
+                ts="2026-12-27T04:00:00Z",
+                headline="  第一行\n第二行聊到炖肉  ",
+                room="room-a",
+            ),
+            _cand("cafebabe#1", ts="not-a-timestamp", headline="   ", room="room-a"),
+        ]
+        block = format_recent_context_block(cards, hours=24.0)
+        self.assertIn("last 24h", block)
+        self.assertIn("NOT candidate cards to select", block)
+        self.assertIn("[room-a] 第一行 第二行聊到炖肉", block)
+        self.assertNotIn("deadbeef#9", block)
+        self.assertNotIn("cafebabe#1", block)
+
+        # Whole-blank headlines produce empty string.
+        self.assertEqual(format_recent_context_block([cards[1]], hours=24.0), "")
+
+    def test_recent_context_embedded_in_system_prompt_only(self) -> None:
+        cand = _cand("c1", headline="old card")
+        ctx = [ContextMessage(role="user", text="想起昨天那事儿", step_index=1)]
+        recent = "Recent background events from the last 24h:\n- 12-26 21:21 [room-a] 私信被敷衍"
+
+        base_json = build_gate_messages(ctx, [cand], max_inject=2)
+        with_json = build_gate_messages(ctx, [cand], max_inject=2, recent_context=recent)
+        self.assertEqual(base_json[0]["content"], GATE_SYSTEM_PROMPT)
+        self.assertIn(recent, with_json[0]["content"])
+        self.assertTrue(with_json[0]["content"].startswith(GATE_SYSTEM_PROMPT))
+        self.assertEqual(base_json[1:], with_json[1:])
+
+        base_jev = build_jev_card_messages(ctx, cand)
+        with_jev = build_jev_card_messages(ctx, cand, recent_context=recent)
+        self.assertEqual(base_jev[0]["content"], JEV_SYSTEM_PROMPT)
+        self.assertIn(recent, with_jev[0]["content"])
+        self.assertTrue(with_jev[0]["content"].startswith(JEV_SYSTEM_PROMPT))
+        self.assertEqual(base_jev[1:], with_jev[1:])
+
+    def test_ledger_recent_context_snapshot_roundtrip_and_compaction(self) -> None:
+        ledger = ConversationLedger(
+            turn=2,
+            last_step_count=10,
+            context_anchor_step=3,
+            last_top_ids=["c1"],
+            last_top_clusters=["cl1"],
+            recent_context_snapshot="snapshot-text",
+        )
+        restored = ConversationLedger.from_dict(ledger.to_dict())
+        self.assertEqual(restored.recent_context_snapshot, "snapshot-text")
+
+        # Backward compat with older ledger JSON without the field or invalid type.
+        self.assertEqual(ConversationLedger.from_dict({"turn": 1}).recent_context_snapshot, "")
+        self.assertEqual(
+            ConversationLedger.from_dict({"recent_context_snapshot": 123}).recent_context_snapshot,
+            "",
+        )
+
+        # Preserved by record_injected and record_rejected.
+        self.assertEqual(
+            record_injected(restored, ["c1"]).recent_context_snapshot,
+            "snapshot-text",
+        )
+        self.assertEqual(
+            record_rejected(restored, ["c2"]).recent_context_snapshot,
+            "snapshot-text",
+        )
+
+        # Preserved across normal evaluate_candidates (debounced & triggered).
+        cfg = RuntimeConfig(
+            debounce_top_slots=1,
+            cooldown_turns=5,
+            same_cluster_breakthrough_rank=0,
+        )
+        _, updated_debounced, reason_deb = evaluate_candidates(
+            [_cand("c1", cluster_id="cl1")], restored, cfg, step_count=12
+        )
+        self.assertEqual(reason_deb, "debounced")
+        self.assertEqual(updated_debounced.recent_context_snapshot, "snapshot-text")
+
+        _, updated_trig, reason_trig = evaluate_candidates(
+            [_cand("c9", cluster_id="cl9")], restored, cfg, step_count=13
+        )
+        self.assertEqual(reason_trig, "trigger")
+        self.assertEqual(updated_trig.recent_context_snapshot, "snapshot-text")
+
+        # Cleared on compaction (step_count < last_step_count).
+        _, updated_comp, _ = evaluate_candidates(
+            [_cand("c9", cluster_id="cl9")], restored, cfg, step_count=2
+        )
+        self.assertEqual(updated_comp.recent_context_snapshot, "")
+        self.assertEqual(updated_comp.context_anchor_step, -1)
 
 
 class RuntimeIntegrationTests(unittest.TestCase):
@@ -1148,6 +1243,338 @@ class RuntimeIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(proc_fb.returncode, 0)
             self.assertEqual(json.loads(proc_fb.stdout), {})
+
+    def test_recent_context_visibility_muting_and_card_id_stripped(self) -> None:
+        now = datetime.now(timezone.utc)
+        conn = db.connect(self.db_path)
+        try:
+            ts = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+            # Visible recent card in room-a (should appear without card_id)
+            conn.execute(
+                "INSERT INTO cards (card_id, session_id, timestamp, room, headline, share, private) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("c_vis_rec", "s10", ts, "room-a", "昨天私信被回嗯嗯", "s", ""),
+            )
+            # Private recent card in room-b (must NOT appear for room-a viewer)
+            conn.execute(
+                "INSERT INTO cards (card_id, session_id, timestamp, room, headline, share, private) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("c_hidden_b", "s11", ts, "room-b", "B房秘密近况标题", "", "secret"),
+            )
+            # Muted recent card in room-a (must NOT appear)
+            conn.execute(
+                "INSERT INTO cards (card_id, session_id, timestamp, room, headline, share, private) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("c_muted_rec", "s12", ts, "room-a", "被静音的工程流水账", "s", ""),
+            )
+            # Recent card in a muted cluster (>= 50% muted -> filtered out)
+            conn.execute(
+                "INSERT INTO cards (card_id, session_id, timestamp, room, headline, share, private) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("c_mcl_1", "s13", ts, "room-a", "工程簇静音卡一", "s", ""),
+            )
+            conn.execute(
+                "INSERT INTO cards (card_id, session_id, timestamp, room, headline, share, private) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("c_mcl_2", "s14", ts, "room-a", "工程簇同簇未标静音卡", "s", ""),
+            )
+            conn.execute(
+                "INSERT INTO clusters (cluster_id, summary, level) VALUES ('c_eng', 'eng', 0)"
+            )
+            conn.execute(
+                "INSERT INTO cluster_members (card_id, cluster_id, role) VALUES ('c_mcl_1', 'c_eng', 'primary')"
+            )
+            conn.execute(
+                "INSERT INTO cluster_members (card_id, cluster_id, role) VALUES ('c_mcl_2', 'c_eng', 'primary')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        muted_path = self.tmp / "muted.json"
+        muted_path.write_text(
+            json.dumps({"muted_card_ids": ["c_muted_rec", "c_mcl_1"]}),
+            encoding="utf-8",
+        )
+
+        # Jev mode check
+        jev_cfg = config.from_dicts(
+            {
+                "rooms": [{"name": "room-a", "outputs": {"runtime_inject": True}}],
+                "sources": [],
+            },
+            {
+                "model_profiles": {
+                    "test-api": {
+                        "provider": "api",
+                        "model": "test-model",
+                        "base_url": "https://example.invalid/v1",
+                        "api_key_env": "TEST_NEROLI_RUNTIME_KEY",
+                        "thinking_disabled": True,
+                    }
+                },
+                "runtime_inject": {
+                    "enabled": True,
+                    "model_profile": "test-api",
+                    "gate_mode": "jev",
+                    "jev_threshold": 1.0,
+                    "recent_context_hours": 24,
+                    "recent_context_max_cards": 40,
+                    "muted_cards_file": str(muted_path),
+                },
+            },
+            base_dir=self.tmp,
+            validate=False,
+        )
+        captured: list[dict] = []
+
+        def fake_jev(req, timeout=0):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return _fake_jev_response(-2.0, 2.0)
+
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_jev),
+        ):
+            res = run_runtime_inject(
+                "上次炖肉那把钝刀",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.state_file,
+                conversation_id="conv-rec-jev",
+                step_count=10,
+                now_ts=now,
+                cfg_override=jev_cfg,
+            )
+
+        self.assertTrue(res.llm_called)
+        self.assertGreaterEqual(len(captured), 1)
+        sys_msg = captured[0]["messages"][0]["content"]
+        self.assertIn("last 24h", sys_msg)
+        self.assertIn("昨天私信被回嗯嗯", sys_msg)
+        self.assertIn("刚刚聊过的炖肉记录", sys_msg)
+        self.assertNotIn("c_vis_rec", sys_msg)
+        self.assertNotIn("c_recent_a", sys_msg)
+        self.assertNotIn("B房秘密近况标题", sys_msg)
+        self.assertNotIn("c_hidden_b", sys_msg)
+        self.assertNotIn("被静音的工程流水账", sys_msg)
+        self.assertNotIn("工程簇静音卡一", sys_msg)
+        self.assertNotIn("工程簇同簇未标静音卡", sys_msg)
+
+        # Every concurrent Jev request shares the exact same system prompt prefix.
+        for payload in captured[1:]:
+            self.assertEqual(payload["messages"][0]["content"], sys_msg)
+
+    def test_recent_context_snapshot_locked_per_anchor_and_refreshed(self) -> None:
+        now = datetime.now(timezone.utc)
+        cfg = config.from_dicts(
+            {
+                "rooms": [{"name": "room-a", "outputs": {"runtime_inject": True}}],
+                "sources": [],
+            },
+            {
+                "model_profiles": {
+                    "test-api": {
+                        "provider": "api",
+                        "model": "test-model",
+                        "base_url": "https://example.invalid/v1",
+                        "api_key_env": "TEST_NEROLI_RUNTIME_KEY",
+                        "thinking_disabled": True,
+                    }
+                },
+                "runtime_inject": {
+                    "enabled": True,
+                    "model_profile": "test-api",
+                    "gate_mode": "json",
+                    "window_turns": 2,
+                    "cache_max_turns": 2,
+                    "cooldown_turns": 0,
+                    "rejected_cooldown_turns": 0,
+                    "same_cluster_breakthrough_rank": 2,
+                    "recent_context_hours": 24,
+                    "recent_context_max_cards": 40,
+                    "muted_cards_file": str(self.tmp / "muted.json"),
+                },
+            },
+            base_dir=self.tmp,
+            validate=False,
+        )
+        captured: list[dict] = []
+
+        def fake_json(req, timeout=0):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return _fake_urlopen_response('{"ids": []}')
+
+        # Turn 1: initializes anchor and snapshots recent card.
+        ctx1 = [ContextMessage(role="user", text="炖肉钝刀第一轮", step_index=1)]
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+        ):
+            run_runtime_inject(
+                "炖肉钝刀第一轮",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.state_file,
+                conversation_id="conv-anchor",
+                step_count=1,
+                context_messages=ctx1,
+                now_ts=now,
+                cfg_override=cfg,
+            )
+        self.assertEqual(len(captured), 1)
+        sys1 = captured[0]["messages"][0]["content"]
+        self.assertIn("刚刚聊过的炖肉记录", sys1)
+
+        # Insert a brand-new recent card between turns.
+        conn = db.connect(self.db_path)
+        try:
+            ts_new = (now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+            conn.execute(
+                "INSERT INTO cards (card_id, session_id, timestamp, room, headline, share, private) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("c_after_anchor", "s20", ts_new, "room-a", "锚点后新增的近况卡片", "s", ""),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Turn 2: still within cache_max_turns=2 -> anchor stays at 1 -> snapshot must NOT refresh.
+        ctx2 = ctx1 + [
+            ContextMessage(role="assistant", text="好的记得", step_index=2),
+            ContextMessage(role="user", text="炖肉钝刀第二轮", step_index=3),
+        ]
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+        ):
+            run_runtime_inject(
+                "炖肉钝刀第二轮",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.state_file,
+                conversation_id="conv-anchor",
+                step_count=3,
+                context_messages=ctx2,
+                now_ts=now,
+                cfg_override=cfg,
+            )
+        self.assertEqual(len(captured), 2)
+        sys2 = captured[1]["messages"][0]["content"]
+        self.assertEqual(sys2, sys1)
+        self.assertNotIn("锚点后新增的近况卡片", sys2)
+
+        # Turn 3: exceeds cache_max_turns=2 -> anchor resets -> snapshot refreshes.
+        ctx3 = ctx2 + [
+            ContextMessage(role="assistant", text="继续聊", step_index=4),
+            ContextMessage(role="user", text="炖肉钝刀第三轮", step_index=5),
+        ]
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+        ):
+            run_runtime_inject(
+                "炖肉钝刀第三轮",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.state_file,
+                conversation_id="conv-anchor",
+                step_count=5,
+                context_messages=ctx3,
+                now_ts=now,
+                cfg_override=cfg,
+            )
+        self.assertEqual(len(captured), 3)
+        sys3 = captured[2]["messages"][0]["content"]
+        self.assertIn("锚点后新增的近况卡片", sys3)
+
+        # Compaction (step_count drops) also clears & refreshes snapshot.
+        conn = db.connect(self.db_path)
+        try:
+            ts_comp = (now - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+            conn.execute(
+                "INSERT INTO cards (card_id, session_id, timestamp, room, headline, share, private) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("c_after_compact", "s21", ts_comp, "room-a", "压缩后新增的近况卡片", "s", ""),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+        ):
+            run_runtime_inject(
+                "炖肉钝刀压缩后",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.state_file,
+                conversation_id="conv-anchor",
+                step_count=1,
+                context_messages=[ContextMessage(role="user", text="炖肉钝刀压缩后", step_index=1)],
+                now_ts=now,
+                cfg_override=cfg,
+            )
+        self.assertEqual(len(captured), 4)
+        self.assertIn("压缩后新增的近况卡片", captured[3]["messages"][0]["content"])
+
+    def test_recent_context_disabled_when_hours_zero(self) -> None:
+        cfg_off = config.from_dicts(
+            {
+                "rooms": [{"name": "room-a", "outputs": {"runtime_inject": True}}],
+                "sources": [],
+            },
+            {
+                "model_profiles": {
+                    "test-api": {
+                        "provider": "api",
+                        "model": "test-model",
+                        "base_url": "https://example.invalid/v1",
+                        "api_key_env": "TEST_NEROLI_RUNTIME_KEY",
+                    }
+                },
+                "runtime_inject": {
+                    "enabled": True,
+                    "model_profile": "test-api",
+                    "gate_mode": "json",
+                    "recent_context_hours": 0,
+                    "recent_context_max_cards": 40,
+                    "muted_cards_file": str(self.tmp / "muted.json"),
+                },
+            },
+            base_dir=self.tmp,
+            validate=False,
+        )
+        # Seed ledger with a stale snapshot to confirm disabling clears it.
+        save_ledger(
+            self.state_file,
+            "conv-off",
+            ConversationLedger(context_anchor_step=1, recent_context_snapshot="stale-snapshot"),
+        )
+        captured: list[dict] = []
+
+        def fake_json(req, timeout=0):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return _fake_urlopen_response('{"ids": []}')
+
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+        ):
+            run_runtime_inject(
+                "上次炖肉那把钝刀",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.state_file,
+                conversation_id="conv-off",
+                step_count=5,
+                cfg_override=cfg_off,
+            )
+
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["messages"][0]["content"], GATE_SYSTEM_PROMPT)
+        self.assertEqual(load_ledger(self.state_file, "conv-off").recent_context_snapshot, "")
 
 
 if __name__ == "__main__":

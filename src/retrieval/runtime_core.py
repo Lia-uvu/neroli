@@ -108,6 +108,8 @@ class RuntimeConfig:
     turn_decay: float = 0.65
     assistant_weight: float = 0.7
     msg_max_chars: int = 600
+    recent_context_hours: float = 24.0
+    recent_context_max_cards: int = 40
     gate_mode: str = "jev"
     jev_threshold: float = 1.0
     jev_top_logprobs: int = 20
@@ -125,6 +127,7 @@ class ConversationLedger:
     context_anchor_step: int = -1
     last_top_ids: list[str] = field(default_factory=list)
     last_top_clusters: list[str] = field(default_factory=list)
+    recent_context_snapshot: str = ""
     cooldown: dict[str, int] = field(default_factory=dict)
     rejected_cooldown: dict[str, int] = field(default_factory=dict)
 
@@ -135,6 +138,7 @@ class ConversationLedger:
             "context_anchor_step": self.context_anchor_step,
             "last_top_ids": list(self.last_top_ids),
             "last_top_clusters": list(self.last_top_clusters),
+            "recent_context_snapshot": self.recent_context_snapshot,
             "cooldown": dict(self.cooldown),
             "rejected_cooldown": dict(self.rejected_cooldown),
         }
@@ -148,6 +152,8 @@ class ConversationLedger:
         context_anchor_step = raw.get("context_anchor_step", -1)
         last_top_ids = raw.get("last_top_ids", [])
         last_top_clusters = raw.get("last_top_clusters", [])
+        recent_snapshot_raw = raw.get("recent_context_snapshot", "")
+        recent_context_snapshot = recent_snapshot_raw if isinstance(recent_snapshot_raw, str) else ""
         cooldown_raw = raw.get("cooldown", {})
         cooldown: dict[str, int] = {}
         if isinstance(cooldown_raw, dict):
@@ -180,6 +186,7 @@ class ConversationLedger:
                 if isinstance(last_top_clusters, list)
                 else []
             ),
+            recent_context_snapshot=recent_context_snapshot,
             cooldown=cooldown,
             rejected_cooldown=rejected_cooldown,
         )
@@ -274,6 +281,12 @@ def parse_runtime_config(settings: dict[str, Any]) -> RuntimeConfig:
             maximum=1.0,
         ),
         msg_max_chars=_int("msg_max_chars", defaults.msg_max_chars, minimum=64),
+        recent_context_hours=_float(
+            "recent_context_hours", defaults.recent_context_hours, minimum=0.0
+        ),
+        recent_context_max_cards=_int(
+            "recent_context_max_cards", defaults.recent_context_max_cards, minimum=0
+        ),
         gate_mode=gate_mode,
         jev_threshold=_float("jev_threshold", defaults.jev_threshold, minimum=None),
         jev_top_logprobs=_int("jev_top_logprobs", defaults.jev_top_logprobs, minimum=1),
@@ -551,6 +564,7 @@ def evaluate_candidates(
 
     next_step = step_count if step_count is not None else ledger.last_step_count
     next_anchor = -1 if compacted else ledger.context_anchor_step
+    next_recent_snapshot = "" if compacted else ledger.recent_context_snapshot
     eligible = [c for c in candidates if c.card_id not in active_cooldown]
 
     if not eligible:
@@ -560,6 +574,7 @@ def evaluate_candidates(
             context_anchor_step=next_anchor,
             last_top_ids=[] if compacted else list(ledger.last_top_ids),
             last_top_clusters=[] if compacted else list(ledger.last_top_clusters),
+            recent_context_snapshot=next_recent_snapshot,
             cooldown=active_cooldown,
             rejected_cooldown=active_rejected,
         )
@@ -593,6 +608,7 @@ def evaluate_candidates(
                 context_anchor_step=next_anchor,
                 last_top_ids=list(ledger.last_top_ids),
                 last_top_clusters=list(ledger.last_top_clusters),
+                recent_context_snapshot=next_recent_snapshot,
                 cooldown=active_cooldown,
                 rejected_cooldown=active_rejected,
             )
@@ -603,6 +619,7 @@ def evaluate_candidates(
             context_anchor_step=next_anchor,
             last_top_ids=cur_top_ids,
             last_top_clusters=cur_top_slots,
+            recent_context_snapshot=next_recent_snapshot,
             cooldown=active_cooldown,
             rejected_cooldown=active_rejected,
         )
@@ -615,6 +632,7 @@ def evaluate_candidates(
             context_anchor_step=next_anchor,
             last_top_ids=cur_top_ids,
             last_top_clusters=cur_top_slots,
+            recent_context_snapshot=next_recent_snapshot,
             cooldown=active_cooldown,
             rejected_cooldown=active_rejected,
         )
@@ -626,6 +644,7 @@ def evaluate_candidates(
         context_anchor_step=next_anchor,
         last_top_ids=list(ledger.last_top_ids),
         last_top_clusters=list(ledger.last_top_clusters),
+        recent_context_snapshot=next_recent_snapshot,
         cooldown=active_cooldown,
         rejected_cooldown=active_rejected,
     )
@@ -648,6 +667,7 @@ def record_injected(ledger: ConversationLedger, card_ids: list[str]) -> Conversa
         context_anchor_step=ledger.context_anchor_step,
         last_top_ids=list(ledger.last_top_ids),
         last_top_clusters=list(ledger.last_top_clusters),
+        recent_context_snapshot=ledger.recent_context_snapshot,
         cooldown=updated_cooldown,
         rejected_cooldown=updated_rejected,
     )
@@ -671,6 +691,7 @@ def record_rejected(ledger: ConversationLedger, card_ids: Collection[str]) -> Co
         context_anchor_step=ledger.context_anchor_step,
         last_top_ids=list(ledger.last_top_ids),
         last_top_clusters=list(ledger.last_top_clusters),
+        recent_context_snapshot=ledger.recent_context_snapshot,
         cooldown=dict(ledger.cooldown),
         rejected_cooldown=updated_rejected,
     )
@@ -682,6 +703,38 @@ def _date_prefix(timestamp: str) -> str:
         return text[:10]
     dt = _parse_iso_ts(text)
     return dt.strftime("%Y-%m-%d") if dt is not None else (text[:10] or "unknown")
+
+
+def _format_recent_ts(timestamp: str) -> str:
+    dt = _parse_iso_ts(timestamp)
+    if dt is not None:
+        return dt.astimezone().strftime("%m-%d %H:%M")
+    return _date_prefix(timestamp)
+
+
+def format_recent_context_block(
+    cards: Sequence[RuntimeCandidate],
+    *,
+    hours: float = 24.0,
+    headline_max_chars: int = 160,
+) -> str:
+    """Format recent cards without card_id as non-candidate disambiguation context."""
+    if not cards:
+        return ""
+    hours_label = str(int(hours)) if float(hours).is_integer() else f"{hours:g}"
+    lines = [
+        f"Recent background events from the last {hours_label}h (already in the main "
+        "assistant's active context; for pronoun/topic disambiguation ONLY — NOT "
+        "candidate cards to select):"
+    ]
+    for c in cards:
+        headline = _WHITESPACE_RE.sub(" ", c.headline).strip()[:headline_max_chars]
+        if not headline:
+            continue
+        lines.append(f"- {_format_recent_ts(c.timestamp)} [{c.room}] {headline}")
+    if len(lines) == 1:
+        return ""
+    return "\n".join(lines)
 
 
 def _format_candidate_card(c: RuntimeCandidate) -> str:
@@ -734,12 +787,20 @@ def _append_to_last_user_turn(
     return turns
 
 
+def _build_system_content(base_prompt: str, recent_context: str) -> str:
+    recent = (recent_context or "").strip()
+    if not recent:
+        return base_prompt
+    return f"{base_prompt}\n\n{recent}"
+
+
 def build_gate_messages(
     context_messages: Sequence[ContextMessage] | str,
     candidates: Sequence[RuntimeCandidate],
     max_inject: int,
     *,
     msg_max_chars: int = 600,
+    recent_context: str = "",
 ) -> list[dict[str, str]]:
     """Build prefix-cache-friendly multi-turn chat messages for the relevance gate."""
     blocks = [_format_candidate_card(c) for c in candidates]
@@ -752,7 +813,7 @@ def build_gate_messages(
         candidates_block,
     )
     return [
-        {"role": "system", "content": GATE_SYSTEM_PROMPT},
+        {"role": "system", "content": _build_system_content(GATE_SYSTEM_PROMPT, recent_context)},
         *chat_turns,
     ]
 
@@ -762,6 +823,7 @@ def build_jev_card_messages(
     candidate: RuntimeCandidate,
     *,
     msg_max_chars: int = 600,
+    recent_context: str = "",
 ) -> list[dict[str, str]]:
     """Build shared-prefix single-card Yes/No prompt for Jev log-odds gating."""
     card_block = (
@@ -775,7 +837,7 @@ def build_jev_card_messages(
         card_block,
     )
     return [
-        {"role": "system", "content": JEV_SYSTEM_PROMPT},
+        {"role": "system", "content": _build_system_content(JEV_SYSTEM_PROMPT, recent_context)},
         *chat_turns,
     ]
 
