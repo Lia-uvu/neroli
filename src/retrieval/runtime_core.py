@@ -117,6 +117,12 @@ class RuntimeConfig:
     jev_tail_grace_seconds: float = 0.35
     jev_min_done_for_grace: int = 4
     cluster_mute_ratio: float = 0.5
+    sibling_expand_top_k: int = 3
+    sibling_weight_decay: float = 0.7
+    momentum_turns: int = 3
+    momentum_decay: float = 0.65
+    momentum_base_score: float = 0.65
+    momentum_cluster_anchors: int = 2
     muted_cards_file: str = ""
     structure_file: str = ""
 
@@ -319,6 +325,29 @@ def parse_runtime_config(settings: dict[str, Any]) -> RuntimeConfig:
             maximum=1.0,
             exclusive_min=True,
         ),
+        sibling_expand_top_k=_int(
+            "sibling_expand_top_k", defaults.sibling_expand_top_k, minimum=0
+        ),
+        sibling_weight_decay=_float(
+            "sibling_weight_decay",
+            defaults.sibling_weight_decay,
+            minimum=0.0,
+            maximum=1.0,
+        ),
+        momentum_turns=_int("momentum_turns", defaults.momentum_turns, minimum=0),
+        momentum_decay=_float(
+            "momentum_decay",
+            defaults.momentum_decay,
+            minimum=0.0,
+            maximum=1.0,
+            exclusive_min=True,
+        ),
+        momentum_base_score=_float(
+            "momentum_base_score", defaults.momentum_base_score, minimum=0.0
+        ),
+        momentum_cluster_anchors=_int(
+            "momentum_cluster_anchors", defaults.momentum_cluster_anchors, minimum=0
+        ),
         muted_cards_file=muted_cards_file,
         structure_file=structure_file,
     )
@@ -451,6 +480,78 @@ def fuse_window_candidates(
         )
         for cid in ranked
     ]
+
+
+def active_momentum_seeds(
+    ledger: ConversationLedger,
+    cfg: RuntimeConfig,
+    *,
+    step_count: int | None = None,
+) -> list[tuple[str, float]]:
+    """Return recently injected card IDs with exponentially decayed momentum weights."""
+    compacted = (
+        step_count is not None
+        and ledger.last_step_count > 0
+        and step_count < ledger.last_step_count
+    )
+    if compacted or cfg.momentum_turns <= 0 or cfg.momentum_base_score <= 0:
+        return []
+    next_turn = ledger.turn + 1
+    out: list[tuple[str, float]] = []
+    for cid, inj_turn in ledger.cooldown.items():
+        if not cid:
+            continue
+        age = next_turn - inj_turn
+        if 1 <= age <= cfg.momentum_turns:
+            weight = round(cfg.momentum_base_score * (cfg.momentum_decay ** (age - 1)), 6)
+            if weight > 0:
+                out.append((cid, weight))
+    out.sort(key=lambda item: (-item[1], item[0]))
+    return out
+
+
+def merge_activated_candidates(
+    base_candidates: Sequence[RuntimeCandidate],
+    extra_candidates: Sequence[RuntimeCandidate],
+    *,
+    limit: int,
+) -> list[RuntimeCandidate]:
+    """Merge spreading-activation candidates into base candidates keeping max score."""
+    if limit <= 0:
+        return []
+    by_id: dict[str, RuntimeCandidate] = {}
+    for cand in base_candidates:
+        if cand.card_id not in by_id or cand.score > by_id[cand.card_id].score:
+            by_id[cand.card_id] = cand
+    for cand in extra_candidates:
+        if cand.score <= 0:
+            continue
+        existing = by_id.get(cand.card_id)
+        if existing is None:
+            by_id[cand.card_id] = cand
+            continue
+        best_score = max(existing.score, cand.score)
+        merged_cluster = existing.cluster_id or cand.cluster_id
+        merged_body = existing.body or cand.body
+        merged_tags = existing.tags or cand.tags
+        if (
+            best_score != existing.score
+            or merged_cluster != existing.cluster_id
+            or merged_body != existing.body
+            or merged_tags != existing.tags
+        ):
+            by_id[cand.card_id] = RuntimeCandidate(
+                card_id=existing.card_id,
+                timestamp=existing.timestamp or cand.timestamp,
+                headline=existing.headline or cand.headline,
+                room=existing.room or cand.room,
+                cluster_id=merged_cluster,
+                score=best_score,
+                body=merged_body,
+                tags=merged_tags,
+            )
+    ranked = sorted(by_id.values(), key=lambda c: (-round(c.score, 9), c.card_id))
+    return ranked[:limit]
 
 
 def should_skip_prompt(text: str, min_chars: int = 4) -> bool:

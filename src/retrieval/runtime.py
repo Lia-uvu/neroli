@@ -30,6 +30,7 @@ from .runtime_core import (
     ConversationLedger,
     RuntimeCandidate,
     RuntimeConfig,
+    active_momentum_seeds,
     build_gate_messages,
     compute_window_weights,
     evaluate_candidates,
@@ -40,6 +41,7 @@ from .runtime_core import (
     format_recent_context_block,
     format_room_context_block,
     fuse_window_candidates,
+    merge_activated_candidates,
     merge_current_user_message,
     parse_gate_response,
     parse_runtime_config,
@@ -58,7 +60,9 @@ __all__ = [
     "call_gate_api",
     "default_muted_cards_path",
     "fetch_cluster_member_ids",
+    "fetch_cluster_top_salience_cards",
     "fetch_recent_context_cards",
+    "fetch_session_siblings",
     "load_ledger",
     "load_muted_card_ids",
     "load_structure_text",
@@ -162,6 +166,154 @@ def fetch_cluster_member_ids(
         return {}
     for r in rows:
         out.setdefault(str(r["cluster_id"]), []).append(str(r["card_id"]))
+    return out
+
+
+def fetch_session_siblings(
+    conn: sqlite3.Connection,
+    view: policy.View,
+    seed_card_ids: Sequence[str],
+    *,
+    radius: int = 1,
+) -> dict[str, list[RuntimeCandidate]]:
+    """Return visible neighboring cards in the same session for each seed card."""
+    if not seed_card_ids or radius <= 0:
+        return {}
+    seed_ids = list(dict.fromkeys(cid for cid in seed_card_ids if cid))
+    if not seed_ids:
+        return {}
+    placeholders = ", ".join("?" for _ in seed_ids)
+    try:
+        seed_rows = conn.execute(
+            f"""
+            SELECT card_id, session_id
+            FROM cards
+            WHERE card_id IN ({placeholders})
+            """,
+            seed_ids,
+        ).fetchall()
+        session_by_seed = {
+            str(r["card_id"]): str(r["session_id"])
+            for r in seed_rows
+            if r["session_id"]
+        }
+        session_ids = sorted(set(session_by_seed.values()))
+        if not session_ids:
+            return {}
+        sess_placeholders = ", ".join("?" for _ in session_ids)
+        visible_clause, visible_params = policy.where(view, policy.Field.CARD_ROW, "cards")
+        rows = conn.execute(
+            f"""
+            SELECT card_id, session_id, timestamp, headline, room
+            FROM cards
+            WHERE session_id IN ({sess_placeholders}) AND {visible_clause}
+            ORDER BY session_id, COALESCE(turn_start, 0), timestamp, card_id
+            """,
+            (*session_ids, *visible_params),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+
+    cards_by_session: dict[str, list[RuntimeCandidate]] = {}
+    for r in rows:
+        sid = str(r["session_id"])
+        cards_by_session.setdefault(sid, []).append(
+            RuntimeCandidate(
+                card_id=str(r["card_id"]),
+                timestamp=str(r["timestamp"] or ""),
+                headline=str(r["headline"] or ""),
+                room=str(r["room"] or ""),
+            )
+        )
+
+    out: dict[str, list[RuntimeCandidate]] = {}
+    for seed_id in seed_ids:
+        sid = session_by_seed.get(seed_id)
+        if not sid:
+            continue
+        seq = cards_by_session.get(sid, [])
+        idx = next((i for i, c in enumerate(seq) if c.card_id == seed_id), None)
+        if idx is None:
+            continue
+        lo = max(0, idx - radius)
+        hi = min(len(seq), idx + radius + 1)
+        neighbors = [seq[i] for i in range(lo, hi) if i != idx]
+        if neighbors:
+            out[seed_id] = neighbors
+    return out
+
+
+def fetch_cluster_top_salience_cards(
+    conn: sqlite3.Connection,
+    view: policy.View,
+    seed_card_ids: Sequence[str],
+    *,
+    per_cluster_limit: int = 2,
+) -> dict[str, list[RuntimeCandidate]]:
+    """Return top-salience visible anchor cards sharing a seed card's primary cluster."""
+    if not seed_card_ids or per_cluster_limit <= 0:
+        return {}
+    seed_ids = list(dict.fromkeys(cid for cid in seed_card_ids if cid))
+    if not seed_ids:
+        return {}
+    placeholders = ", ".join("?" for _ in seed_ids)
+    try:
+        cm_rows = conn.execute(
+            f"""
+            SELECT card_id, cluster_id
+            FROM cluster_members
+            WHERE role = 'primary' AND card_id IN ({placeholders})
+            ORDER BY card_id, cluster_id
+            """,
+            seed_ids,
+        ).fetchall()
+        cluster_by_seed: dict[str, str] = {}
+        for r in cm_rows:
+            cid = str(r["card_id"])
+            if cid not in cluster_by_seed and r["cluster_id"]:
+                cluster_by_seed[cid] = str(r["cluster_id"])
+        cluster_ids = sorted(set(cluster_by_seed.values()))
+        if not cluster_ids:
+            return {}
+        c_placeholders = ", ".join("?" for _ in cluster_ids)
+        visible_clause, visible_params = policy.where(view, policy.Field.CARD_ROW, "cards")
+        rows = conn.execute(
+            f"""
+            SELECT cm.cluster_id, cards.card_id, cards.timestamp, cards.headline, cards.room
+            FROM cluster_members cm
+            JOIN cards ON cards.card_id = cm.card_id
+            LEFT JOIN card_salience cs ON cs.card_id = cards.card_id
+            WHERE cm.role = 'primary' AND cm.cluster_id IN ({c_placeholders}) AND {visible_clause}
+            ORDER BY cm.cluster_id, COALESCE(cs.is_key, 0) DESC, COALESCE(cs.salience, -1e9) DESC, cards.timestamp DESC, cards.card_id ASC
+            """,
+            (*cluster_ids, *visible_params),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+
+    cards_by_cluster: dict[str, list[RuntimeCandidate]] = {}
+    for r in rows:
+        cl_id = str(r["cluster_id"])
+        cards_by_cluster.setdefault(cl_id, []).append(
+            RuntimeCandidate(
+                card_id=str(r["card_id"]),
+                timestamp=str(r["timestamp"] or ""),
+                headline=str(r["headline"] or ""),
+                room=str(r["room"] or ""),
+                cluster_id=cl_id,
+            )
+        )
+
+    out: dict[str, list[RuntimeCandidate]] = {}
+    for seed_id in seed_ids:
+        cl_id = cluster_by_seed.get(seed_id)
+        if not cl_id:
+            continue
+        anchors = [
+            c for c in cards_by_cluster.get(cl_id, []) if c.card_id != seed_id
+        ][:per_cluster_limit]
+        if anchors:
+            out[seed_id] = anchors
     return out
 
 
@@ -692,6 +844,75 @@ def run_runtime_inject(
         candidates = filter_recent_candidates(
             raw_candidates, now, exclude_recent_hours=rt_cfg.exclude_recent_hours
         )
+        extra_candidates: list[RuntimeCandidate] = []
+        # Layer 1: same-session sibling expansion for top keyword seeds.
+        if candidates and rt_cfg.sibling_expand_top_k > 0 and rt_cfg.sibling_weight_decay > 0:
+            kw_seeds = candidates[: rt_cfg.sibling_expand_top_k]
+            sib_map = fetch_session_siblings(
+                conn,
+                view,
+                [c.card_id for c in kw_seeds],
+                radius=1,
+            )
+            for seed in kw_seeds:
+                sib_score = round(seed.score * rt_cfg.sibling_weight_decay, 6)
+                for sib in sib_map.get(seed.card_id, ()):
+                    extra_candidates.append(
+                        RuntimeCandidate(
+                            card_id=sib.card_id,
+                            timestamp=sib.timestamp,
+                            headline=sib.headline,
+                            room=sib.room,
+                            cluster_id=sib.cluster_id,
+                            score=sib_score,
+                        )
+                    )
+        # Layer 2: session momentum from recently injected cards.
+        momentum_seeds = active_momentum_seeds(ledger, rt_cfg, step_count=step_count)
+        if momentum_seeds:
+            m_ids = [cid for cid, _ in momentum_seeds]
+            m_sib_map = fetch_session_siblings(conn, view, m_ids, radius=1)
+            m_cluster_map = (
+                fetch_cluster_top_salience_cards(
+                    conn,
+                    view,
+                    m_ids,
+                    per_cluster_limit=rt_cfg.momentum_cluster_anchors,
+                )
+                if rt_cfg.momentum_cluster_anchors > 0
+                else {}
+            )
+            for cid, weight in momentum_seeds:
+                for sib in m_sib_map.get(cid, ()):
+                    extra_candidates.append(
+                        RuntimeCandidate(
+                            card_id=sib.card_id,
+                            timestamp=sib.timestamp,
+                            headline=sib.headline,
+                            room=sib.room,
+                            cluster_id=sib.cluster_id,
+                            score=round(weight, 6),
+                        )
+                    )
+                anc_score = round(weight * 0.85, 6)
+                for anc in m_cluster_map.get(cid, ()):
+                    extra_candidates.append(
+                        RuntimeCandidate(
+                            card_id=anc.card_id,
+                            timestamp=anc.timestamp,
+                            headline=anc.headline,
+                            room=anc.room,
+                            cluster_id=anc.cluster_id,
+                            score=anc_score,
+                        )
+                    )
+        if extra_candidates:
+            extra_candidates = filter_recent_candidates(
+                extra_candidates, now, exclude_recent_hours=rt_cfg.exclude_recent_hours
+            )
+            candidates = merge_activated_candidates(
+                candidates, extra_candidates, limit=fetch_limit
+            )
         if candidates:
             candidates = _hydrate_clusters(conn, candidates)
         if muted_ids and candidates:

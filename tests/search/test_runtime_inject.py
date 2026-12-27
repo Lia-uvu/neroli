@@ -34,6 +34,7 @@ from retrieval.runtime_core import (  # noqa: E402
     ConversationLedger,
     RuntimeCandidate,
     RuntimeConfig,
+    active_momentum_seeds,
     build_gate_messages,
     build_jev_card_messages,
     compute_window_weights,
@@ -45,6 +46,7 @@ from retrieval.runtime_core import (  # noqa: E402
     format_recent_context_block,
     format_room_context_block,
     fuse_window_candidates,
+    merge_activated_candidates,
     merge_current_user_message,
     parse_gate_response,
     parse_runtime_config,
@@ -1842,6 +1844,461 @@ class RuntimeIntegrationTests(unittest.TestCase):
         self.assertTrue(lines[0].endswith(" scores=c_old_a:+2.40,c_share_b:-1.75"))
         self.assertTrue(lines[1].endswith(" scores=-"))
         self.assertTrue(lines[2].endswith(" scores=-"))
+
+
+class TestSpreadingActivationCore(unittest.TestCase):
+    def test_parse_runtime_config_spreading_activation_bounds(self):
+        defaults = parse_runtime_config({})
+        self.assertEqual(defaults.sibling_expand_top_k, 3)
+        self.assertAlmostEqual(defaults.sibling_weight_decay, 0.7)
+        self.assertEqual(defaults.momentum_turns, 3)
+        self.assertAlmostEqual(defaults.momentum_decay, 0.65)
+        self.assertAlmostEqual(defaults.momentum_base_score, 0.65)
+        self.assertEqual(defaults.momentum_cluster_anchors, 2)
+
+        custom = parse_runtime_config(
+            {
+                "runtime_inject": {
+                    "sibling_expand_top_k": 0,
+                    "sibling_weight_decay": 0.4,
+                    "momentum_turns": 2,
+                    "momentum_decay": 0.5,
+                    "momentum_base_score": 0.8,
+                    "momentum_cluster_anchors": 0,
+                }
+            }
+        )
+        self.assertEqual(custom.sibling_expand_top_k, 0)
+        self.assertAlmostEqual(custom.sibling_weight_decay, 0.4)
+        self.assertEqual(custom.momentum_turns, 2)
+        self.assertAlmostEqual(custom.momentum_decay, 0.5)
+        self.assertAlmostEqual(custom.momentum_base_score, 0.8)
+        self.assertEqual(custom.momentum_cluster_anchors, 0)
+
+        invalid = parse_runtime_config(
+            {
+                "runtime_inject": {
+                    "sibling_expand_top_k": -1,
+                    "sibling_weight_decay": 1.5,
+                    "momentum_turns": -2,
+                    "momentum_decay": 0.0,  # exclusive_min=True
+                    "momentum_base_score": -0.1,
+                    "momentum_cluster_anchors": True,
+                }
+            }
+        )
+        self.assertEqual(invalid.sibling_expand_top_k, 3)
+        self.assertAlmostEqual(invalid.sibling_weight_decay, 0.7)
+        self.assertEqual(invalid.momentum_turns, 3)
+        self.assertAlmostEqual(invalid.momentum_decay, 0.65)
+        self.assertAlmostEqual(invalid.momentum_base_score, 0.65)
+        self.assertEqual(invalid.momentum_cluster_anchors, 2)
+
+    def test_active_momentum_seeds_decay_expiry_and_compaction(self):
+        cfg = RuntimeConfig(momentum_turns=3, momentum_decay=0.5, momentum_base_score=0.8)
+        ledger = ConversationLedger(
+            turn=3,
+            last_step_count=10,
+            cooldown={"a": 3, "b": 2, "c": 1, "expired": 0},
+        )
+        # next_turn = 4 -> ages: a=1 (0.8), b=2 (0.4), c=3 (0.2), expired=4 (dropped)
+        seeds = active_momentum_seeds(ledger, cfg, step_count=12)
+        self.assertEqual(seeds, [("a", 0.8), ("b", 0.4), ("c", 0.2)])
+
+        # Compaction resets momentum.
+        self.assertEqual(active_momentum_seeds(ledger, cfg, step_count=5), [])
+
+        # Zero turns or zero base score disables momentum.
+        self.assertEqual(
+            active_momentum_seeds(ledger, RuntimeConfig(momentum_turns=0), step_count=12),
+            [],
+        )
+        self.assertEqual(
+            active_momentum_seeds(ledger, RuntimeConfig(momentum_base_score=0.0), step_count=12),
+            [],
+        )
+
+    def test_merge_activated_candidates_dedup_max_score_and_limit(self):
+        base = [
+            _cand("c1", score=1.0, cluster_id="cl1"),
+            _cand("c2", score=0.5, cluster_id=""),
+        ]
+        extra = [
+            _cand("c1", score=0.7, cluster_id="cl_other"),  # lower score, keep 1.0 & cl1
+            _cand("c2", score=0.9, cluster_id="cl2"),       # higher score, keep 0.9 & fill cl2
+            _cand("c3", score=0.8, cluster_id="cl3"),       # new card
+            _cand("c4", score=0.0, cluster_id="cl4"),       # non-positive ignored
+        ]
+        merged = merge_activated_candidates(base, extra, limit=2)
+        self.assertEqual([c.card_id for c in merged], ["c1", "c2"])
+        self.assertAlmostEqual(merged[0].score, 1.0)
+        self.assertEqual(merged[0].cluster_id, "cl1")
+        self.assertAlmostEqual(merged[1].score, 0.9)
+        self.assertEqual(merged[1].cluster_id, "cl2")
+
+        merged_all = merge_activated_candidates(base, extra, limit=5)
+        self.assertEqual([c.card_id for c in merged_all], ["c1", "c2", "c3"])
+        self.assertEqual(merge_activated_candidates(base, extra, limit=0), [])
+
+
+class TestSpreadingActivationIntegration(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+        self.db_path = self.tmp / "memory.db"
+        self.muted_path = self.tmp / "muted.json"
+        self._build_db()
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def _insert_card(
+        self,
+        conn: sqlite3.Connection,
+        card_id: str,
+        session_id: str,
+        turn_start: int,
+        ts: str,
+        room: str,
+        headline: str,
+        share: str,
+        private: str = "",
+        cluster_id: str | None = None,
+        salience: float | None = None,
+        is_key: int = 0,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO cards (card_id, session_id, turn_start, timestamp, room, headline, share, private)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (card_id, session_id, turn_start, ts, room, headline, share, private),
+        )
+        conn.execute(
+            """
+            INSERT INTO cards_fts (card_id, headline, share, private)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                card_id,
+                db._jieba_seg(headline),
+                db._jieba_seg(share),
+                db._jieba_seg(private),
+            ),
+        )
+        if cluster_id:
+            conn.execute(
+                "INSERT OR IGNORE INTO clusters (cluster_id, summary, level) VALUES (?, ?, 0)",
+                (cluster_id, cluster_id),
+            )
+            conn.execute(
+                "INSERT INTO cluster_members (card_id, cluster_id, role) VALUES (?, ?, 'primary')",
+                (card_id, cluster_id),
+            )
+        if salience is not None:
+            conn.execute(
+                """
+                INSERT INTO card_salience (card_id, salience, is_key, key_scope)
+                VALUES (?, ?, ?, 'share')
+                """,
+                (card_id, salience, is_key),
+            )
+
+    def _build_db(self) -> None:
+        conn = db.connect(self.db_path)
+        try:
+            old_ts = "2026-10-10T10:00:00Z"
+            recent_ts = (
+                (datetime.now(timezone.utc) - timedelta(hours=2))
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            # Same session: plan (#1), emotion (#2), muted (#3), recent (#4), cross-room private (#5).
+            self._insert_card(
+                conn,
+                "sessA#1",
+                "sessA",
+                1,
+                old_ts,
+                "room-a",
+                "Tello白卡加GCP俄勒冈方案",
+                "总账月租三十美元左右",
+                cluster_id="cl_risk",
+                salience=5.0,
+            )
+            self._insert_card(
+                conn,
+                "sessA#2",
+                "sessA",
+                2,
+                old_ts,
+                "room-a",
+                "为了省钱克制少找小克觉得委屈",
+                "情绪低落怕二月结束",
+                cluster_id="cl_emotion",
+                salience=3.0,
+            )
+            self._insert_card(
+                conn,
+                "sessA#3",
+                "sessA",
+                3,
+                old_ts,
+                "room-a",
+                "已静音的邻居卡",
+                "静音内容",
+                cluster_id="cl_muted",
+                salience=1.0,
+            )
+            self._insert_card(
+                conn,
+                "sessA#4",
+                "sessA",
+                4,
+                recent_ts,
+                "room-a",
+                "两小时前刚聊过的邻居卡",
+                "最近内容",
+                cluster_id="cl_recent",
+                salience=1.0,
+            )
+            # Cross-room private-only sibling card (share='' -> invisible to room-a).
+            self._insert_card(
+                conn,
+                "sessA#5",
+                "sessA",
+                0,
+                old_ts,
+                "room-b",
+                "B房绝密邻居标题",
+                "",
+                private="B房绝对不能泄漏的私密",
+                cluster_id="cl_secret",
+            )
+            # High-salience anchor in cl_emotion (different session).
+            self._insert_card(
+                conn,
+                "sessB#1",
+                "sessB",
+                1,
+                old_ts,
+                "room-a",
+                "情绪锚点关键卡",
+                "长期预算与情绪死结锚点",
+                cluster_id="cl_emotion",
+                salience=10.0,
+                is_key=1,
+            )
+            # Low-salience card in cl_emotion (should lose to sessB#1 when anchor limit=1).
+            self._insert_card(
+                conn,
+                "sessC#1",
+                "sessC",
+                1,
+                old_ts,
+                "room-a",
+                "普通情绪卡片",
+                "日常碎片",
+                cluster_id="cl_emotion",
+                salience=0.5,
+                is_key=0,
+            )
+            # Cross-room private-only card in cl_emotion (must never leak as anchor).
+            self._insert_card(
+                conn,
+                "sessD#1",
+                "sessD",
+                1,
+                old_ts,
+                "room-b",
+                "B房情绪绝密",
+                "",
+                private="绝对保密",
+                cluster_id="cl_emotion",
+                salience=99.0,
+                is_key=1,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _make_cfg(self, **rt_overrides):
+        base_rt = {
+            "enabled": True,
+            "model_profile": "test-api",
+            "gate_mode": "jev",
+            "timeout_seconds": 2.0,
+            "max_inject": 2,
+            "candidate_limit": 6,
+            "muted_cards_file": str(self.muted_path),
+            "sibling_expand_top_k": 3,
+            "sibling_weight_decay": 0.7,
+            "momentum_turns": 3,
+            "momentum_decay": 0.65,
+            "momentum_base_score": 0.65,
+            "momentum_cluster_anchors": 1,
+        }
+        base_rt.update(rt_overrides)
+        return config.from_dicts(
+            {"rooms": [{"name": "room-a", "outputs": {"runtime_inject": True}}], "sources": []},
+            {
+                "model_profiles": {
+                    "test-api": {
+                        "provider": "api",
+                        "api_type": "openai",
+                        "base_url": "https://example.invalid/v1",
+                        "api_key_env": "TEST_NEROLI_RUNTIME_KEY",
+                        "model": "deepseek-chat",
+                    }
+                },
+                "runtime_inject": base_rt,
+            },
+            base_dir=self.tmp,
+            validate=False,
+        )
+
+    def test_sibling_expansion_respects_policy_recency_and_mute(self):
+        self.muted_path.write_text(
+            json.dumps({"muted_card_ids": ["sessA#3"]}),
+            encoding="utf-8",
+        )
+        seen_ids: list[str] = []
+
+        def fake_jev(req, timeout=0):
+            payload = json.loads(req.data.decode("utf-8"))
+            tail = payload["messages"][-1]["content"]
+            for cid in ("sessA#1", "sessA#2", "sessA#3", "sessA#4", "sessA#5"):
+                if cid in tail:
+                    seen_ids.append(cid)
+            if "sessA#2" in tail:
+                return _fake_jev_response(-0.1, -3.0)
+            return _fake_jev_response(-3.0, -0.1)
+
+        cfg = self._make_cfg()
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_jev),
+        ):
+            res = run_runtime_inject(
+                "克制少找小克觉得委屈",
+                "room-a",
+                db_path=self.db_path,
+                state_file=self.tmp / "state-sib.json",
+                conversation_id="conv-sib",
+                cfg_override=cfg,
+                log_path=self.tmp / "sib.log",
+            )
+
+        self.assertEqual(res.reason, "injected")
+        self.assertIn("sessA#2", seen_ids)
+        # Adjacent visible plan card (#1) is pulled in via sibling expansion.
+        self.assertIn("sessA#1", seen_ids)
+        # Muted (#3), recent <24h (#4), and cross-room private-only (#5) are excluded.
+        self.assertNotIn("sessA#3", seen_ids)
+        self.assertNotIn("sessA#4", seen_ids)
+        self.assertNotIn("sessA#5", seen_ids)
+
+    def test_session_momentum_pulls_sibling_and_cluster_anchor_on_zero_hit_turn(self):
+        state_file = self.tmp / "state-mom.json"
+        # Disable Layer 1 sibling expansion so Turn 1 evaluates only sessA#2 and
+        # Turn 2 cleanly proves Layer 2 momentum pulls both sessA#1 and sessB#1.
+        cfg = self._make_cfg(
+            sibling_expand_top_k=0,
+            momentum_cluster_anchors=1,
+            rejected_cooldown_turns=4,
+        )
+        evaluated_per_turn: list[list[str]] = []
+
+        def make_fake_jev(turn_bucket: list[str], accept_ids: set[str]):
+            def _handler(req, timeout=0):
+                payload = json.loads(req.data.decode("utf-8"))
+                tail = payload["messages"][-1]["content"]
+                for cid in ("sessA#1", "sessA#2", "sessA#3", "sessA#4", "sessA#5", "sessB#1", "sessC#1", "sessD#1"):
+                    if cid in tail:
+                        turn_bucket.append(cid)
+                        if cid in accept_ids:
+                            return _fake_jev_response(-0.1, -3.0)
+                        break
+                return _fake_jev_response(-3.0, -0.1)
+
+            return _handler
+
+        # Turn 1: matches sessA#2 directly and injects it.
+        t1_ids: list[str] = []
+        evaluated_per_turn.append(t1_ids)
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch(
+                "retrieval.runtime_gate.urllib.request.urlopen",
+                side_effect=make_fake_jev(t1_ids, {"sessA#2"}),
+            ),
+        ):
+            r1 = run_runtime_inject(
+                "克制少找小克觉得委屈",
+                "room-a",
+                db_path=self.db_path,
+                state_file=state_file,
+                conversation_id="conv-mom",
+                step_count=10,
+                cfg_override=cfg,
+                log_path=self.tmp / "mom.log",
+            )
+        self.assertEqual(r1.selected_ids, ["sessA#2"])
+
+        # Turn 2: zero keyword hits, yet momentum pulls sibling sessA#1 and top-salience anchor sessB#1.
+        t2_ids: list[str] = []
+        evaluated_per_turn.append(t2_ids)
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch(
+                "retrieval.runtime_gate.urllib.request.urlopen",
+                side_effect=make_fake_jev(t2_ids, set()),
+            ),
+        ):
+            r2 = run_runtime_inject(
+                "并非只想花二十块",
+                "room-a",
+                db_path=self.db_path,
+                state_file=state_file,
+                conversation_id="conv-mom",
+                step_count=14,
+                cfg_override=cfg,
+                log_path=self.tmp / "mom.log",
+            )
+        self.assertEqual(r2.reason, "llm_rejected")
+        self.assertIn("sessA#1", t2_ids)
+        self.assertIn("sessB#1", t2_ids)
+        self.assertNotIn("sessC#1", t2_ids)
+        self.assertNotIn("sessD#1", t2_ids)
+        self.assertNotIn("sessA#5", t2_ids)
+
+        # Turn 3: same zero-hit query does not re-trigger because evaluated cards are in rejected_cooldown.
+        r3 = run_runtime_inject(
+            "唉真的太纠结了",
+            "room-a",
+            db_path=self.db_path,
+            state_file=state_file,
+            conversation_id="conv-mom",
+            step_count=18,
+            cfg_override=cfg,
+            no_llm=True,
+            log_path=self.tmp / "mom.log",
+        )
+        self.assertEqual(r3.reason, "debounced")
+
+        # Compaction (step_count drops below last_step_count=18) resets momentum -> no_candidates.
+        r4 = run_runtime_inject(
+            "唉真的太纠结了",
+            "room-a",
+            db_path=self.db_path,
+            state_file=state_file,
+            conversation_id="conv-mom",
+            step_count=2,
+            cfg_override=cfg,
+            no_llm=True,
+            log_path=self.tmp / "mom.log",
+        )
+        self.assertEqual(r4.reason, "no_candidates")
 
 
 if __name__ == "__main__":
