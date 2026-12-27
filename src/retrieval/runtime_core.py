@@ -137,6 +137,7 @@ class ConversationLedger:
     recent_context_snapshot: str = ""
     cooldown: dict[str, int] = field(default_factory=dict)
     rejected_cooldown: dict[str, int] = field(default_factory=dict)
+    pruned_momentum: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -148,6 +149,7 @@ class ConversationLedger:
             "recent_context_snapshot": self.recent_context_snapshot,
             "cooldown": dict(self.cooldown),
             "rejected_cooldown": dict(self.rejected_cooldown),
+            "pruned_momentum": list(self.pruned_momentum),
         }
 
     @classmethod
@@ -173,6 +175,12 @@ class ConversationLedger:
             for k, v in rejected_raw.items():
                 if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool):
                     rejected_cooldown[k] = v
+        pruned_raw = raw.get("pruned_momentum", [])
+        pruned_momentum = (
+            [str(x) for x in pruned_raw if isinstance(x, str) and x]
+            if isinstance(pruned_raw, list)
+            else []
+        )
         return cls(
             turn=turn if isinstance(turn, int) and not isinstance(turn, bool) and turn >= 0 else 0,
             last_step_count=(
@@ -196,6 +204,7 @@ class ConversationLedger:
             recent_context_snapshot=recent_context_snapshot,
             cooldown=cooldown,
             rejected_cooldown=rejected_cooldown,
+            pruned_momentum=pruned_momentum,
         )
 
 
@@ -497,9 +506,10 @@ def active_momentum_seeds(
     if compacted or cfg.momentum_turns <= 0 or cfg.momentum_base_score <= 0:
         return []
     next_turn = ledger.turn + 1
+    pruned_set = set(ledger.pruned_momentum)
     out: list[tuple[str, float]] = []
     for cid, inj_turn in ledger.cooldown.items():
-        if not cid:
+        if not cid or cid in pruned_set:
             continue
         age = next_turn - inj_turn
         if 1 <= age <= cfg.momentum_turns:
@@ -508,6 +518,36 @@ def active_momentum_seeds(
                 out.append((cid, weight))
     out.sort(key=lambda item: (-item[1], item[0]))
     return out
+
+
+def prune_momentum_seeds(
+    ledger: ConversationLedger,
+    seed_to_evaluated_neighbors: Mapping[str, Collection[str]],
+    selected_ids: Collection[str],
+) -> ConversationLedger:
+    """Prune momentum seeds whose evaluated neighbors were all rejected by the gate."""
+    selected_set = set(selected_ids)
+    pruned = list(ledger.pruned_momentum)
+    pruned_set = set(pruned)
+    for seed_id, eval_neighbors in seed_to_evaluated_neighbors.items():
+        if not seed_id or seed_id in pruned_set or not eval_neighbors:
+            continue
+        if not any(nid in selected_set for nid in eval_neighbors):
+            pruned.append(seed_id)
+            pruned_set.add(seed_id)
+    if len(pruned) == len(ledger.pruned_momentum):
+        return ledger
+    return ConversationLedger(
+        turn=ledger.turn,
+        last_step_count=ledger.last_step_count,
+        context_anchor_step=ledger.context_anchor_step,
+        last_top_ids=list(ledger.last_top_ids),
+        last_top_clusters=list(ledger.last_top_clusters),
+        recent_context_snapshot=ledger.recent_context_snapshot,
+        cooldown=dict(ledger.cooldown),
+        rejected_cooldown=dict(ledger.rejected_cooldown),
+        pruned_momentum=pruned,
+    )
 
 
 def merge_activated_candidates(
@@ -676,6 +716,7 @@ def evaluate_candidates(
     next_step = step_count if step_count is not None else ledger.last_step_count
     next_anchor = -1 if compacted else ledger.context_anchor_step
     next_recent_snapshot = "" if compacted else ledger.recent_context_snapshot
+    next_pruned_momentum = [] if compacted else list(ledger.pruned_momentum)
     eligible = [c for c in candidates if c.card_id not in active_cooldown]
 
     if not eligible:
@@ -688,6 +729,7 @@ def evaluate_candidates(
             recent_context_snapshot=next_recent_snapshot,
             cooldown=active_cooldown,
             rejected_cooldown=active_rejected,
+            pruned_momentum=next_pruned_momentum,
         )
         return [], updated, "empty_after_cooldown"
 
@@ -722,6 +764,7 @@ def evaluate_candidates(
                 recent_context_snapshot=next_recent_snapshot,
                 cooldown=active_cooldown,
                 rejected_cooldown=active_rejected,
+                pruned_momentum=next_pruned_momentum,
             )
             return [], updated, "debounced"
         updated = ConversationLedger(
@@ -733,6 +776,7 @@ def evaluate_candidates(
             recent_context_snapshot=next_recent_snapshot,
             cooldown=active_cooldown,
             rejected_cooldown=active_rejected,
+            pruned_momentum=next_pruned_momentum,
         )
         return to_eval, updated, "trigger"
 
@@ -746,6 +790,7 @@ def evaluate_candidates(
             recent_context_snapshot=next_recent_snapshot,
             cooldown=active_cooldown,
             rejected_cooldown=active_rejected,
+            pruned_momentum=next_pruned_momentum,
         )
         return fresh_peak[: cfg.candidate_limit], updated, "trigger"
 
@@ -758,6 +803,7 @@ def evaluate_candidates(
         recent_context_snapshot=next_recent_snapshot,
         cooldown=active_cooldown,
         rejected_cooldown=active_rejected,
+        pruned_momentum=next_pruned_momentum,
     )
     return [], updated, "debounced"
 
@@ -768,10 +814,11 @@ def record_injected(ledger: ConversationLedger, card_ids: list[str]) -> Conversa
         return ledger
     updated_cooldown = dict(ledger.cooldown)
     updated_rejected = dict(ledger.rejected_cooldown)
-    for cid in card_ids:
-        if cid:
-            updated_cooldown[cid] = ledger.turn
-            updated_rejected.pop(cid, None)
+    injected_set = {cid for cid in card_ids if cid}
+    for cid in injected_set:
+        updated_cooldown[cid] = ledger.turn
+        updated_rejected.pop(cid, None)
+    updated_pruned = [cid for cid in ledger.pruned_momentum if cid not in injected_set]
     return ConversationLedger(
         turn=ledger.turn,
         last_step_count=ledger.last_step_count,
@@ -781,6 +828,7 @@ def record_injected(ledger: ConversationLedger, card_ids: list[str]) -> Conversa
         recent_context_snapshot=ledger.recent_context_snapshot,
         cooldown=updated_cooldown,
         rejected_cooldown=updated_rejected,
+        pruned_momentum=updated_pruned,
     )
 
 
@@ -805,6 +853,7 @@ def record_rejected(ledger: ConversationLedger, card_ids: Collection[str]) -> Co
         recent_context_snapshot=ledger.recent_context_snapshot,
         cooldown=dict(ledger.cooldown),
         rejected_cooldown=updated_rejected,
+        pruned_momentum=list(ledger.pruned_momentum),
     )
 
 

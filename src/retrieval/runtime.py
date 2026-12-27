@@ -45,6 +45,7 @@ from .runtime_core import (
     merge_current_user_message,
     parse_gate_response,
     parse_runtime_config,
+    prune_momentum_seeds,
     record_injected,
     record_rejected,
     select_by_log_odds,
@@ -826,6 +827,7 @@ def run_runtime_inject(
     fetch_limit = max(rt_cfg.candidate_limit * 2, 24)
     all_muted = False
     to_eval: list[RuntimeCandidate] = []
+    momentum_neighbors_by_seed: dict[str, set[str]] = {}
     ledger = load_ledger(state_file, conversation_id)
     updated_ledger = ledger
     gate_context: list[ContextMessage] = []
@@ -883,7 +885,9 @@ def run_runtime_inject(
                 else {}
             )
             for cid, weight in momentum_seeds:
+                seed_nbrs = momentum_neighbors_by_seed.setdefault(cid, set())
                 for sib in m_sib_map.get(cid, ()):
+                    seed_nbrs.add(sib.card_id)
                     extra_candidates.append(
                         RuntimeCandidate(
                             card_id=sib.card_id,
@@ -896,6 +900,7 @@ def run_runtime_inject(
                     )
                 anc_score = round(weight * 0.85, 6)
                 for anc in m_cluster_map.get(cid, ()):
+                    seed_nbrs.add(anc.card_id)
                     extra_candidates.append(
                         RuntimeCandidate(
                             card_id=anc.card_id,
@@ -1040,6 +1045,16 @@ def run_runtime_inject(
             selected_id_set = {c.card_id for c in selected}
             rejected_ids = [c.card_id for c, _ in scored if c.card_id not in selected_id_set]
             updated_ledger = record_rejected(updated_ledger, rejected_ids)
+            evaluated_ids = {c.card_id for c, _ in scored}
+            eval_neighbors_by_seed = {
+                sid: (nbrs & evaluated_ids)
+                for sid, nbrs in momentum_neighbors_by_seed.items()
+                if (nbrs & evaluated_ids)
+            }
+            if eval_neighbors_by_seed:
+                updated_ledger = prune_momentum_seeds(
+                    updated_ledger, eval_neighbors_by_seed, selected_id_set
+                )
         else:
             messages = build_gate_messages(
                 gate_context,
@@ -1078,6 +1093,16 @@ def run_runtime_inject(
             selected_id_set = set(chosen_ids)
             rejected_ids = [c.card_id for c in to_eval if c.card_id not in selected_id_set]
             updated_ledger = record_rejected(updated_ledger, rejected_ids)
+            evaluated_ids = {c.card_id for c in to_eval}
+            eval_neighbors_by_seed = {
+                sid: (nbrs & evaluated_ids)
+                for sid, nbrs in momentum_neighbors_by_seed.items()
+                if (nbrs & evaluated_ids)
+            }
+            if eval_neighbors_by_seed:
+                updated_ledger = prune_momentum_seeds(
+                    updated_ledger, eval_neighbors_by_seed, selected_id_set
+                )
 
     if selected:
         updated_ledger = record_injected(updated_ledger, [c.card_id for c in selected])

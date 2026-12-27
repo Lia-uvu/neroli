@@ -50,6 +50,7 @@ from retrieval.runtime_core import (  # noqa: E402
     merge_current_user_message,
     parse_gate_response,
     parse_runtime_config,
+    prune_momentum_seeds,
     record_injected,
     record_rejected,
     select_by_log_odds,
@@ -1940,6 +1941,47 @@ class TestSpreadingActivationCore(unittest.TestCase):
         self.assertEqual([c.card_id for c in merged_all], ["c1", "c2", "c3"])
         self.assertEqual(merge_activated_candidates(base, extra, limit=0), [])
 
+    def test_prune_momentum_seeds_ledger_roundtrip_and_reset(self):
+        cfg = RuntimeConfig(momentum_turns=3, momentum_decay=0.5, momentum_base_score=0.8)
+        ledger = ConversationLedger(
+            turn=2,
+            last_step_count=10,
+            cooldown={"seed_bad": 2, "seed_good": 2, "seed_idle": 2},
+        )
+        pruned = prune_momentum_seeds(
+            ledger,
+            {
+                "seed_bad": {"n1", "n2"},
+                "seed_good": {"n3", "n4"},
+                "seed_idle": set(),
+            },
+            selected_ids={"n3"},
+        )
+        self.assertEqual(pruned.pruned_momentum, ["seed_bad"])
+        # active_momentum_seeds skips pruned seed_bad.
+        seeds = active_momentum_seeds(pruned, cfg, step_count=12)
+        self.assertEqual([cid for cid, _ in seeds], ["seed_good", "seed_idle"])
+
+        # Round-trip preserves pruned_momentum; missing field defaults to [].
+        restored = ConversationLedger.from_dict(pruned.to_dict())
+        self.assertEqual(restored.pruned_momentum, ["seed_bad"])
+        legacy_raw = pruned.to_dict()
+        legacy_raw.pop("pruned_momentum", None)
+        self.assertEqual(ConversationLedger.from_dict(legacy_raw).pruned_momentum, [])
+
+        # Re-injecting a pruned seed un-prunes it.
+        reinjected = record_injected(pruned, ["seed_bad"])
+        self.assertEqual(reinjected.pruned_momentum, [])
+
+        # Compaction clears pruned_momentum.
+        _, compacted, _ = evaluate_candidates(
+            [_cand("x1")],
+            pruned,
+            cfg,
+            step_count=2,
+        )
+        self.assertEqual(compacted.pruned_momentum, [])
+
 
 class TestSpreadingActivationIntegration(unittest.TestCase):
     def setUp(self):
@@ -2272,7 +2314,8 @@ class TestSpreadingActivationIntegration(unittest.TestCase):
         self.assertNotIn("sessD#1", t2_ids)
         self.assertNotIn("sessA#5", t2_ids)
 
-        # Turn 3: same zero-hit query does not re-trigger because evaluated cards are in rejected_cooldown.
+        # Turn 3: seed was pruned after Turn 2 rejected all its evaluated neighbors,
+        # so the zero-hit turn yields no_candidates directly.
         r3 = run_runtime_inject(
             "唉真的太纠结了",
             "room-a",
@@ -2284,7 +2327,7 @@ class TestSpreadingActivationIntegration(unittest.TestCase):
             no_llm=True,
             log_path=self.tmp / "mom.log",
         )
-        self.assertEqual(r3.reason, "debounced")
+        self.assertEqual(r3.reason, "no_candidates")
 
         # Compaction (step_count drops below last_step_count=18) resets momentum -> no_candidates.
         r4 = run_runtime_inject(
@@ -2299,6 +2342,74 @@ class TestSpreadingActivationIntegration(unittest.TestCase):
             log_path=self.tmp / "mom.log",
         )
         self.assertEqual(r4.reason, "no_candidates")
+
+    def test_momentum_seed_pruned_when_all_evaluated_neighbors_rejected(self):
+        state_file = self.tmp / "state-prune.json"
+        # rejected_cooldown_turns=0 isolates pruning: Turn 3 returns no_candidates
+        # only if sessA#2 was actually pruned after Turn 2 rejected its neighbors.
+        cfg = self._make_cfg(
+            sibling_expand_top_k=0,
+            momentum_turns=3,
+            momentum_cluster_anchors=1,
+            rejected_cooldown_turns=0,
+        )
+
+        def accept_only_seed(req, timeout=0):
+            payload = json.loads(req.data.decode("utf-8"))
+            tail = payload["messages"][-1]["content"]
+            if "sessA#2" in tail:
+                return _fake_jev_response(-0.1, -3.0)
+            return _fake_jev_response(-3.0, -0.1)
+
+        def reject_all(req, timeout=0):
+            return _fake_jev_response(-3.0, -0.1)
+
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=accept_only_seed),
+        ):
+            r1 = run_runtime_inject(
+                "克制少找小克觉得委屈",
+                "room-a",
+                db_path=self.db_path,
+                state_file=state_file,
+                conversation_id="conv-prune",
+                step_count=10,
+                cfg_override=cfg,
+                log_path=self.tmp / "prune.log",
+            )
+        self.assertEqual(r1.selected_ids, ["sessA#2"])
+
+        with (
+            patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
+            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=reject_all),
+        ):
+            r2 = run_runtime_inject(
+                "并非只想花二十块",
+                "room-a",
+                db_path=self.db_path,
+                state_file=state_file,
+                conversation_id="conv-prune",
+                step_count=14,
+                cfg_override=cfg,
+                log_path=self.tmp / "prune.log",
+            )
+        self.assertEqual(r2.reason, "llm_rejected")
+        self.assertIn("sessA#2", load_ledger(state_file, "conv-prune").pruned_momentum)
+
+        # Turn 3: seed is pruned so zero-keyword turn yields no_candidates.
+        r3 = run_runtime_inject(
+            "唉真的太纠结了",
+            "room-a",
+            db_path=self.db_path,
+            state_file=state_file,
+            conversation_id="conv-prune",
+            step_count=18,
+            cfg_override=cfg,
+            no_llm=True,
+            log_path=self.tmp / "prune.log",
+        )
+        self.assertEqual(r3.reason, "no_candidates")
 
 
 if __name__ == "__main__":
