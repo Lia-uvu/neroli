@@ -70,8 +70,20 @@ def _cache_key(backend: str, model: str, text: str) -> Path:
     return CACHE_DIR / f"{backend}_{h}.json"
 
 
+_EMBED_API_TIMEOUT = 30.0
+_EMBED_OLLAMA_TIMEOUT = 120.0
+_EMBED_API_TRANSPORT_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+_EMBED_API_RETRYABLE_STATUS = frozenset({400}) | _EMBED_API_TRANSPORT_STATUS
+_EMBED_API_MAX_RETRIES = 2
+_EMBED_API_BACKOFF_BASE = 1.0
+
+
+class EmbeddingTransportError(RuntimeError):
+    """Raised when the embedding API fails due to timeout, network, rate-limit, or 5xx errors."""
+
+
 def _embed_ollama(
-    text: str, model: str = "nomic-embed-text", *, timeout: float = 120.0
+    text: str, model: str = "nomic-embed-text", *, timeout: float = _EMBED_OLLAMA_TIMEOUT
 ) -> list[float]:
     base = load_settings().get("embedding", {}).get("ollama_url", "http://localhost:11434").rstrip("/")
     payload = text if ":" in text[:20] else f"search_document: {text}"
@@ -82,11 +94,6 @@ def _embed_ollama(
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())["embedding"]
-
-
-_EMBED_API_RETRYABLE_STATUS = frozenset({400, 408, 429, 500, 502, 503, 504})
-_EMBED_API_MAX_RETRIES = 2
-_EMBED_API_BACKOFF_BASE = 1.0
 
 
 def _read_http_error_detail(exc: urllib.error.HTTPError, limit: int = 500) -> str:
@@ -105,7 +112,7 @@ def _embed_api(
     text: str,
     model: str = "BAAI/bge-m3",
     *,
-    timeout: float = 120.0,
+    timeout: float = _EMBED_API_TIMEOUT,
     max_retries: int = _EMBED_API_MAX_RETRIES,
     backoff_base: float = _EMBED_API_BACKOFF_BASE,
 ) -> list[float]:
@@ -126,7 +133,12 @@ def _embed_api(
             if exc.code in _EMBED_API_RETRYABLE_STATUS and attempt < max_retries:
                 time.sleep(backoff_base * (2**attempt))
                 continue
-            raise RuntimeError(
+            err_cls = (
+                EmbeddingTransportError
+                if exc.code in _EMBED_API_TRANSPORT_STATUS
+                else RuntimeError
+            )
+            raise err_cls(
                 f"embedding API failed with HTTP {exc.code} "
                 f"(model={model}, chars={len(text)}): {detail or exc.reason}"
             ) from exc
@@ -134,7 +146,7 @@ def _embed_api(
             if attempt < max_retries:
                 time.sleep(backoff_base * (2**attempt))
                 continue
-            raise RuntimeError(
+            raise EmbeddingTransportError(
                 f"embedding API request failed (model={model}, chars={len(text)}): {exc}"
             ) from exc
     raise AssertionError("unreachable")
@@ -144,7 +156,7 @@ def _embed_api_batch(
     texts: list[str],
     model: str = "BAAI/bge-m3",
     *,
-    timeout: float = 120.0,
+    timeout: float = _EMBED_API_TIMEOUT,
     max_retries: int = _EMBED_API_MAX_RETRIES,
     backoff_base: float = _EMBED_API_BACKOFF_BASE,
 ) -> list[list[float]]:
@@ -174,7 +186,12 @@ def _embed_api_batch(
             if exc.code in _EMBED_API_RETRYABLE_STATUS and attempt < max_retries:
                 time.sleep(backoff_base * (2**attempt))
                 continue
-            raise RuntimeError(
+            err_cls = (
+                EmbeddingTransportError
+                if exc.code in _EMBED_API_TRANSPORT_STATUS
+                else RuntimeError
+            )
+            raise err_cls(
                 f"embedding batch API failed with HTTP {exc.code} "
                 f"(model={model}, count={len(texts)}): {detail or exc.reason}"
             ) from exc
@@ -182,7 +199,7 @@ def _embed_api_batch(
             if attempt < max_retries:
                 time.sleep(backoff_base * (2**attempt))
                 continue
-            raise RuntimeError(
+            raise EmbeddingTransportError(
                 f"embedding batch API request failed (model={model}, count={len(texts)}): {exc}"
             ) from exc
     raise AssertionError("unreachable")
@@ -193,22 +210,27 @@ def get_embedding(
     backend: str = "ollama",
     model: str = "",
     *,
-    timeout: float = 120.0,
+    timeout: float | None = None,
 ) -> list[float]:
     if not model:
         model = "nomic-embed-text" if backend == "ollama" else "BAAI/bge-m3"
+    effective_timeout = (
+        (_EMBED_OLLAMA_TIMEOUT if backend == "ollama" else _EMBED_API_TIMEOUT)
+        if timeout is None
+        else timeout
+    )
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     ck = _cache_key(backend, model, text)
     if ck.exists():
         return json.loads(ck.read_text())
     vec = (
-        _embed_ollama(text, model, timeout=timeout)
+        _embed_ollama(text, model, timeout=effective_timeout)
         if backend == "ollama"
         else _embed_api(
             text,
             model,
-            timeout=timeout,
-            max_retries=0 if timeout <= 10.0 else _EMBED_API_MAX_RETRIES,
+            timeout=effective_timeout,
+            max_retries=0 if effective_timeout <= 10.0 else _EMBED_API_MAX_RETRIES,
         )
     )
     ck.write_text(json.dumps(vec))
@@ -221,11 +243,16 @@ def get_embeddings_batch(
     model: str = "",
     *,
     batch_size: int = 32,
-    timeout: float = 120.0,
+    timeout: float | None = None,
 ) -> dict[str, list[float]]:
     """Fetch embeddings for multiple texts with disk cache and batch API fallback."""
     if not model:
         model = "nomic-embed-text" if backend == "ollama" else "BAAI/bge-m3"
+    effective_timeout = (
+        (_EMBED_OLLAMA_TIMEOUT if backend == "ollama" else _EMBED_API_TIMEOUT)
+        if timeout is None
+        else timeout
+    )
     unique_texts = list(dict.fromkeys(texts))
     if not unique_texts:
         return {}
@@ -251,21 +278,23 @@ def get_embeddings_batch(
                 vecs = _embed_api_batch(
                     chunk,
                     model,
-                    timeout=timeout,
-                    max_retries=0 if timeout <= 10.0 else _EMBED_API_MAX_RETRIES,
+                    timeout=effective_timeout,
+                    max_retries=0 if effective_timeout <= 10.0 else _EMBED_API_MAX_RETRIES,
                 )
                 for text, vec in zip(chunk, vecs):
                     _cache_key(backend, model, text).write_text(json.dumps(vec))
                     result[text] = vec
+            except EmbeddingTransportError:
+                raise
             except Exception:
                 for text in chunk:
                     result[text] = get_embedding(
-                        text, backend=backend, model=model, timeout=timeout
+                        text, backend=backend, model=model, timeout=effective_timeout
                     )
     else:
         for text in missing:
             result[text] = get_embedding(
-                text, backend=backend, model=model, timeout=timeout
+                text, backend=backend, model=model, timeout=effective_timeout
             )
     return result
 

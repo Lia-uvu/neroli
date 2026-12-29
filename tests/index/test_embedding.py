@@ -216,6 +216,37 @@ class EmbedApiTest(unittest.TestCase):
         self.assertEqual(vecs, [[1.0, 0.0], [0.0, 1.0]])
         self.assertEqual(calls, 2)
 
+    def test_get_embeddings_batch_does_not_fallback_on_timeout(self) -> None:
+        calls = 0
+
+        def fake_urlopen(_req, timeout=30.0):
+            nonlocal calls
+            calls += 1
+            raise TimeoutError("timed out")
+
+        with patch.object(embedding.urllib.request, "urlopen", side_effect=fake_urlopen), patch.object(
+            embedding.time, "sleep"
+        ):
+            with self.assertRaises(embedding.EmbeddingTransportError):
+                embedding.get_embeddings_batch(["a", "b"], backend="api", model="BAAI/bge-m3")
+
+        self.assertEqual(calls, 3)
+
+    def test_get_embeddings_batch_falls_back_on_http_400(self) -> None:
+        def fake_urlopen(req, timeout=30.0):
+            payload = json.loads(req.data.decode("utf-8"))
+            if isinstance(payload["input"], list):
+                raise _http_error(400, "bad batch")
+            vec = [1.0, 0.0] if payload["input"] == "a" else [0.0, 1.0]
+            return _FakeResponse({"data": [{"embedding": vec}]})
+
+        with patch.object(embedding.urllib.request, "urlopen", side_effect=fake_urlopen), patch.object(
+            embedding.time, "sleep"
+        ):
+            vecs = embedding.get_embeddings_batch(["a", "b"], backend="api", model="BAAI/bge-m3")
+
+        self.assertEqual(vecs, {"a": [1.0, 0.0], "b": [0.0, 1.0]})
+
 
 if __name__ == "__main__":
     unittest.main()
