@@ -19,8 +19,11 @@ sys.path.insert(0, str(SRC))
 
 import config  # noqa: E402
 import db  # noqa: E402
+import policy  # noqa: E402
 from retrieval.runtime import (  # noqa: E402
+    CooccurrenceCache,
     call_gate_api,
+    load_cooccurrence_index,
     load_ledger,
     load_muted_card_ids,
     main as runtime_main,
@@ -35,10 +38,12 @@ from retrieval.runtime_core import (  # noqa: E402
     RuntimeCandidate,
     RuntimeConfig,
     active_momentum_seeds,
+    build_cooccurrence_index,
     build_gate_messages,
     build_jev_card_messages,
     compute_window_weights,
     evaluate_candidates,
+    expand_cooccurrence_terms,
     extract_user_request_text,
     filter_muted_candidates,
     filter_recent_candidates,
@@ -2410,6 +2415,304 @@ class TestSpreadingActivationIntegration(unittest.TestCase):
             log_path=self.tmp / "prune.log",
         )
         self.assertEqual(r3.reason, "no_candidates")
+
+
+        self.assertEqual(r3.reason, "no_candidates")
+
+
+class TestCooccurrenceExpansion(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.db_path = self.tmp / "fragments.db"
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _insert_card(
+        self,
+        conn: sqlite3.Connection,
+        cid: str,
+        *,
+        room: str,
+        headline: str,
+        share: str,
+        private: str = "",
+        tags: list[str] = (),
+        ts: str = "2026-10-10T10:00:00Z",
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO cards (card_id, session_id, timestamp, room, headline, share, private)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (cid, f"s_{cid}", ts, room, headline, share, private),
+        )
+        conn.execute(
+            """
+            INSERT INTO cards_fts (card_id, headline, share, private)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                cid,
+                db._jieba_seg(headline),
+                db._jieba_seg(share),
+                db._jieba_seg(private),
+            ),
+        )
+        for tag in tags:
+            conn.execute(
+                "INSERT INTO card_tags (card_id, tag) VALUES (?, ?)",
+                (cid, tag),
+            )
+
+    def test_build_index_filters_noise_stop_and_generic_and_maps_aliases(self) -> None:
+        rows: list[tuple[str, str]] = [
+            ("c1", "黑魔"),
+            ("c1", "ff14"),
+            ("c1", "日常"),
+            ("c1", "偶发词"),
+            ("c2", "黑魔法师"),
+            ("c2", "ff14"),
+            ("c2", "日常"),
+        ]
+        # Make "泛用词" appear in >20 cards so it exceeds df_cap=max(20, int(0.15*n_cards))
+        for i in range(3, 28):
+            cid = f"c{i}"
+            rows.append((cid, "泛用词"))
+            rows.append((cid, "日常"))
+            if i == 3:
+                rows.append((cid, "黑魔"))
+        alias_rows = [("黑魔", "黑魔法师")]
+        idx = build_cooccurrence_index(
+            rows,
+            alias_rows,
+            n_cards=30,
+            stop_terms={"日常"},
+            min_count=2,
+            generic_frac=0.15,
+        )
+        self.assertEqual(idx.alias_to_canonical.get("黑魔"), "黑魔法师")
+        self.assertIn("黑魔法师", idx.neighbors)
+        nbr_names = [t for t, _ in idx.neighbors["黑魔法师"]]
+        self.assertIn("ff14", nbr_names)
+        self.assertNotIn("日常", nbr_names)
+        self.assertNotIn("偶发词", nbr_names)
+        self.assertNotIn("泛用词", nbr_names)
+
+    def test_expand_cooccurrence_terms_direct_bigram_and_disabled(self) -> None:
+        idx = build_cooccurrence_index(
+            [
+                ("c1", "冻疮"), ("c1", "喜辽妥"), ("c1", "暖宝宝"),
+                ("c2", "冻疮"), ("c2", "喜辽妥"),
+                ("c3", "黑魔法师"), ("c3", "轻锐小队"),
+                ("c4", "黑魔"), ("c4", "轻锐小队"),
+            ],
+            alias_rows=[("黑魔", "黑魔法师")],
+            n_cards=10,
+            min_count=2,
+        )
+        # Direct match excludes already-present term.
+        exp_direct = expand_cooccurrence_terms(
+            idx, ["冻疮", "喜辽妥", "好痒"], raw_text="冻疮涂了喜辽妥还是好痒", max_terms=3
+        )
+        self.assertEqual(exp_direct, [])
+
+        exp_single = expand_cooccurrence_terms(
+            idx, ["冻疮", "好痒"], raw_text="冻疮好痒", max_terms=3
+        )
+        self.assertEqual([t for t, _ in exp_single], ["喜辽妥"])
+
+        # Adjacent 2-gram fallback when tokenizer splits "黑魔" into ["黑", "魔"].
+        exp_bigram = expand_cooccurrence_terms(
+            idx, ["我", "玩", "黑", "魔"], raw_text="我玩黑魔", max_terms=3
+        )
+        exp_terms = [t for t, _ in exp_bigram]
+        self.assertIn("黑魔法师", exp_terms)
+        self.assertIn("轻锐小队", exp_terms)
+        self.assertEqual(exp_terms[0], "黑魔法师")
+
+        # max_terms=0 disables expansion.
+        self.assertEqual(
+            expand_cooccurrence_terms(idx, ["冻疮"], raw_text="冻疮", max_terms=0),
+            [],
+        )
+
+    def test_privacy_isolation_and_turn1_recall(self) -> None:
+        conn = db.connect(self.db_path)
+        try:
+            # Room A shared co-occurrence: 冻疮 <-> 喜辽妥 (2 cards)
+            self._insert_card(
+                conn, "a_co1", room="room-a", headline="冬天记录一", share="天气冷长了冻疮", tags=["冻疮", "喜辽妥"]
+            )
+            self._insert_card(
+                conn, "a_co2", room="room-a", headline="冬天记录二", share="去年也是冻疮", tags=["冻疮", "喜辽妥"]
+            )
+            # Target card mentions ONLY 喜辽妥 (no 冻疮 literal anywhere)
+            self._insert_card(
+                conn, "a_target", room="room-a", headline="药膏备忘", share="涂了 喜辽妥 确实有用", tags=["喜辽妥"]
+            )
+            # Room B PRIVATE cards (share='') create secret co-occurrence: 冻疮 <-> 秘密药膏
+            self._insert_card(
+                conn, "b_priv1", room="room-b", headline="B房私事一", share="", private="私密冻疮记录", tags=["冻疮", "秘密药膏"]
+            )
+            self._insert_card(
+                conn, "b_priv2", room="room-b", headline="B房私事二", share="", private="私密冻疮二", tags=["冻疮", "秘密药膏"]
+            )
+            # Even if room-a had a card with "秘密药膏", room-b private tags must NOT bridge it.
+            self._insert_card(
+                conn, "a_secret_target", room="room-a", headline="无关笔记", share="这里提到秘密药膏", tags=["杂项"]
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Verify load_cooccurrence_index isolates room-b private cards.
+        ro = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        try:
+            idx_a = load_cooccurrence_index(ro, policy.parse_view("room-a"), min_count=2)
+            idx_b = load_cooccurrence_index(ro, policy.parse_view("room-b"), min_count=2)
+        finally:
+            ro.close()
+
+        nbrs_a = [t for t, _ in idx_a.neighbors.get("冻疮", ())]
+        self.assertIn("喜辽妥", nbrs_a)
+        self.assertNotIn("秘密药膏", nbrs_a)
+        nbrs_b = [t for t, _ in idx_b.neighbors.get("冻疮", ())]
+        self.assertIn("秘密药膏", nbrs_b)
+
+        cfg_on = config.Config(
+            rooms=(config.RoomConfig(name="room-a", outputs=("runtime_inject",)),),
+            settings={
+                "runtime_inject": {
+                    "enabled": True,
+                    "candidate_limit": 6,
+                    "max_inject": 6,
+                    "cooc_expand_top_k": 3,
+                    "cooc_min_count": 2,
+                    "cooc_weight_decay": 0.45,
+                }
+            },
+        )
+        cfg_off = config.Config(
+            rooms=(config.RoomConfig(name="room-a", outputs=("runtime_inject",)),),
+            settings={
+                "runtime_inject": {
+                    "enabled": True,
+                    "candidate_limit": 6,
+                    "max_inject": 6,
+                    "cooc_expand_top_k": 0,
+                }
+            },
+        )
+
+        state_on = self.tmp / "state_on.json"
+        r_on = run_runtime_inject(
+            "冻疮好痒",
+            "room-a",
+            db_path=self.db_path,
+            state_file=state_on,
+            conversation_id="conv-cooc-on",
+            cfg_override=cfg_on,
+            no_llm=True,
+            log_path=self.tmp / "cooc.log",
+        )
+        self.assertIn("a_target", r_on.selected_ids)
+        self.assertNotIn("a_secret_target", r_on.selected_ids)
+
+        state_off = self.tmp / "state_off.json"
+        r_off = run_runtime_inject(
+            "冻疮好痒",
+            "room-a",
+            db_path=self.db_path,
+            state_file=state_off,
+            conversation_id="conv-cooc-off",
+            cfg_override=cfg_off,
+            no_llm=True,
+            log_path=self.tmp / "cooc.log",
+        )
+        self.assertNotIn("a_target", r_off.selected_ids)
+
+    def test_cooccurrence_cache_reuses_and_invalidates_on_db_change(self) -> None:
+        conn = db.connect(self.db_path)
+        try:
+            self._insert_card(conn, "c1", room="room-a", headline="h1", share="s1", tags=["甲词", "乙词"])
+            self._insert_card(conn, "c2", room="room-a", headline="h2", share="s2", tags=["甲词", "乙词"])
+            conn.commit()
+        finally:
+            conn.close()
+
+        cache = CooccurrenceCache()
+        view = policy.parse_view("room-a")
+        ro = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        try:
+            with patch("retrieval.runtime.load_cooccurrence_index", wraps=load_cooccurrence_index) as spy:
+                idx1 = cache.get(ro, self.db_path, view, min_count=2, generic_frac=0.15)
+                idx2 = cache.get(ro, self.db_path, view, min_count=2, generic_frac=0.15)
+                self.assertEqual(spy.call_count, 1)
+                self.assertIs(idx1, idx2)
+        finally:
+            ro.close()
+
+        # Modify DB to invalidate cache.
+        rw = db.connect(self.db_path)
+        try:
+            self._insert_card(rw, "c3", room="room-a", headline="h3", share="s3", tags=["甲词", "丙词"])
+            self._insert_card(rw, "c4", room="room-a", headline="h4", share="s4", tags=["甲词", "丙词"])
+            rw.commit()
+        finally:
+            rw.close()
+
+        ro = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        try:
+            with patch("retrieval.runtime.load_cooccurrence_index", wraps=load_cooccurrence_index) as spy:
+                idx3 = cache.get(ro, self.db_path, view, min_count=2, generic_frac=0.15)
+                self.assertEqual(spy.call_count, 1)
+                self.assertIn("丙词", [t for t, _ in idx3.neighbors.get("甲词", ())])
+        finally:
+            ro.close()
+
+    def test_daemon_server_wires_cooc_cache(self) -> None:
+        conn = db.connect(self.db_path)
+        try:
+            self._insert_card(conn, "d1", room="room-a", headline="h1", share="冻疮", tags=["冻疮", "喜辽妥"])
+            self._insert_card(conn, "d2", room="room-a", headline="h2", share="冻疮", tags=["冻疮", "喜辽妥"])
+            conn.commit()
+        finally:
+            conn.close()
+
+        sock_path = self.tmp / "rt.sock"
+        cfg = config.Config(
+            rooms=(config.RoomConfig(name="room-a", outputs=("runtime_inject",)),),
+            settings={"runtime_inject": {"enabled": True, "cooc_expand_top_k": 3}},
+        )
+        server = RuntimeDaemonServer(
+            socket_path=sock_path,
+            db_path=self.db_path,
+            cfg_override=cfg,
+            log_path=self.tmp / "daemon.log",
+        )
+        try:
+            self.assertIsInstance(server.cooc_cache, CooccurrenceCache)
+            server.cooc_cache.warm_up(
+                self.db_path,
+                [policy.parse_view("room-a")],
+                min_count=2,
+                generic_frac=0.15,
+            )
+            ro = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+            try:
+                with patch("retrieval.runtime.load_cooccurrence_index") as spy:
+                    idx = server.cooc_cache.get(
+                        ro, self.db_path, policy.parse_view("room-a"), min_count=2, generic_frac=0.15
+                    )
+                    spy.assert_not_called()
+                    self.assertIn("喜辽妥", [t for t, _ in idx.neighbors.get("冻疮", ())])
+            finally:
+                ro.close()
+        finally:
+            server.server_close()
+            server.cleanup_socket()
 
 
 if __name__ == "__main__":

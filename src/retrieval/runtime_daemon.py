@@ -17,8 +17,10 @@ from typing import Any
 
 import config
 from db import DB
+import policy
 
-from .runtime import run_runtime_inject
+from .runtime import CooccurrenceCache, run_runtime_inject
+from .runtime_core import parse_runtime_config
 
 DEFAULT_SOCKET_PATH = config.MEMORY / "data" / "runtime-inject.sock"
 
@@ -113,6 +115,7 @@ class _RuntimeRequestHandler(socketserver.StreamRequestHandler):
                 transcript_path=transcript_path,
                 muted_cards_file=muted_file,
                 cfg_override=server.cfg_override if server.cfg_override is not None else server.cfg_cache.get(),
+                cooc_cache=server.cooc_cache,
                 via="daemon",
                 log_path=server.log_path,
             )
@@ -147,6 +150,7 @@ class RuntimeDaemonServer(socketserver.ThreadingUnixStreamServer):
         self.cfg_override = cfg_override
         self.log_path = log_path
         self.cfg_cache = _ConfigCache()
+        self.cooc_cache = CooccurrenceCache()
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             if self.socket_path.exists() or self.socket_path.is_symlink():
@@ -184,8 +188,22 @@ def serve_forever(
 ) -> int:
     _warm_up()
     server = RuntimeDaemonServer(socket_path=socket_path, db_path=db_path)
-    # Prime config cache once before accepting connections.
-    server.cfg_cache.get()
+    # Prime config and co-occurrence caches once before accepting connections.
+    cfg = server.cfg_cache.get()
+    if cfg is not None:
+        rt_cfg = parse_runtime_config(cfg.settings)
+        if rt_cfg.cooc_expand_top_k > 0:
+            views = [
+                policy.parse_view(r.name)
+                for r in cfg.rooms
+                if r.has_output("runtime_inject")
+            ]
+            server.cooc_cache.warm_up(
+                server.db_path,
+                views,
+                min_count=rt_cfg.cooc_min_count,
+                generic_frac=rt_cfg.cooc_generic_frac,
+            )
 
     def _stop(signum: int, _frame: Any) -> None:
         print(f"[runtime-inject-daemon] received signal {signum}, shutting down", file=sys.stderr, flush=True)
