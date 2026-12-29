@@ -7,7 +7,7 @@ pointer formatting. Contains zero disk, SQLite, or network I/O.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import json
 import math
@@ -560,17 +560,7 @@ def prune_momentum_seeds(
             pruned_set.add(seed_id)
     if len(pruned) == len(ledger.pruned_momentum):
         return ledger
-    return ConversationLedger(
-        turn=ledger.turn,
-        last_step_count=ledger.last_step_count,
-        context_anchor_step=ledger.context_anchor_step,
-        last_top_ids=list(ledger.last_top_ids),
-        last_top_clusters=list(ledger.last_top_clusters),
-        recent_context_snapshot=ledger.recent_context_snapshot,
-        cooldown=dict(ledger.cooldown),
-        rejected_cooldown=dict(ledger.rejected_cooldown),
-        pruned_momentum=pruned,
-    )
+    return replace(ledger, pruned_momentum=pruned)
 
 
 def merge_activated_candidates(
@@ -743,7 +733,8 @@ def evaluate_candidates(
     eligible = [c for c in candidates if c.card_id not in active_cooldown]
 
     if not eligible:
-        updated = ConversationLedger(
+        updated = replace(
+            ledger,
             turn=next_turn,
             last_step_count=next_step,
             context_anchor_step=next_anchor,
@@ -778,7 +769,8 @@ def evaluate_candidates(
     if has_new_slot:
         to_eval = [c for c in eligible if c.card_id not in active_rejected][: cfg.candidate_limit]
         if not to_eval:
-            updated = ConversationLedger(
+            updated = replace(
+                ledger,
                 turn=next_turn,
                 last_step_count=next_step,
                 context_anchor_step=next_anchor,
@@ -790,7 +782,8 @@ def evaluate_candidates(
                 pruned_momentum=next_pruned_momentum,
             )
             return [], updated, "debounced"
-        updated = ConversationLedger(
+        updated = replace(
+            ledger,
             turn=next_turn,
             last_step_count=next_step,
             context_anchor_step=next_anchor,
@@ -804,7 +797,8 @@ def evaluate_candidates(
         return to_eval, updated, "trigger"
 
     if fresh_peak:
-        updated = ConversationLedger(
+        updated = replace(
+            ledger,
             turn=next_turn,
             last_step_count=next_step,
             context_anchor_step=next_anchor,
@@ -817,7 +811,8 @@ def evaluate_candidates(
         )
         return fresh_peak[: cfg.candidate_limit], updated, "trigger"
 
-    updated = ConversationLedger(
+    updated = replace(
+        ledger,
         turn=next_turn,
         last_step_count=next_step,
         context_anchor_step=next_anchor,
@@ -842,13 +837,8 @@ def record_injected(ledger: ConversationLedger, card_ids: list[str]) -> Conversa
         updated_cooldown[cid] = ledger.turn
         updated_rejected.pop(cid, None)
     updated_pruned = [cid for cid in ledger.pruned_momentum if cid not in injected_set]
-    return ConversationLedger(
-        turn=ledger.turn,
-        last_step_count=ledger.last_step_count,
-        context_anchor_step=ledger.context_anchor_step,
-        last_top_ids=list(ledger.last_top_ids),
-        last_top_clusters=list(ledger.last_top_clusters),
-        recent_context_snapshot=ledger.recent_context_snapshot,
+    return replace(
+        ledger,
         cooldown=updated_cooldown,
         rejected_cooldown=updated_rejected,
         pruned_momentum=updated_pruned,
@@ -867,16 +857,9 @@ def record_rejected(ledger: ConversationLedger, card_ids: Collection[str]) -> Co
             changed = True
     if not changed:
         return ledger
-    return ConversationLedger(
-        turn=ledger.turn,
-        last_step_count=ledger.last_step_count,
-        context_anchor_step=ledger.context_anchor_step,
-        last_top_ids=list(ledger.last_top_ids),
-        last_top_clusters=list(ledger.last_top_clusters),
-        recent_context_snapshot=ledger.recent_context_snapshot,
-        cooldown=dict(ledger.cooldown),
+    return replace(
+        ledger,
         rejected_cooldown=updated_rejected,
-        pruned_momentum=list(ledger.pruned_momentum),
     )
 
 

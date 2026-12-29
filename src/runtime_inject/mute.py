@@ -3,20 +3,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 import json
-import os
 from pathlib import Path
 import sqlite3
-import tempfile
 
 import config
 
-from .core import RuntimeConfig, filter_muted_candidates
+from .core import RuntimeConfig
+from .state_io import atomic_write_json
 
 __all__ = [
     "default_muted_cards_path",
-    "fetch_all_cluster_members",
-    "fetch_cluster_member_ids",
-    "filter_muted_candidates",
+    "fetch_cluster_members",
     "load_mute_state",
     "load_muted_card_ids",
     "propagate_hysteresis_mutes",
@@ -27,9 +24,13 @@ __all__ = [
 
 
 def _clean_id_set(raw: object) -> set[str]:
-    if not isinstance(raw, list):
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, (set, frozenset, tuple)):
+        items = raw
+    else:
         return set()
-    return {item.strip() for item in raw if isinstance(item, str) and item.strip()}
+    return {item.strip() for item in items if isinstance(item, str) and item.strip()}
 
 
 def default_muted_cards_path(rt_cfg: RuntimeConfig) -> Path:
@@ -70,38 +71,17 @@ def save_mute_state(
     auto_ids: Collection[str],
 ) -> None:
     """Atomically write ``seed_card_ids``, ``auto_muted_card_ids``, and their union."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    seed_clean = sorted({cid.strip() for cid in seed_ids if isinstance(cid, str) and cid.strip()})
-    seed_set = set(seed_clean)
-    auto_clean = sorted(
-        {cid.strip() for cid in auto_ids if isinstance(cid, str) and cid.strip()} - seed_set
+    seed_set = _clean_id_set(seed_ids)
+    auto_set = _clean_id_set(auto_ids) - seed_set
+    atomic_write_json(
+        path,
+        {
+            "muted_card_ids": sorted(seed_set | auto_set),
+            "seed_card_ids": sorted(seed_set),
+            "auto_muted_card_ids": sorted(auto_set),
+        },
+        trailing_newline=True,
     )
-    union_clean = sorted(seed_set | set(auto_clean))
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(
-                {
-                    "muted_card_ids": union_clean,
-                    "seed_card_ids": seed_clean,
-                    "auto_muted_card_ids": auto_clean,
-                },
-                fh,
-                ensure_ascii=False,
-                indent=2,
-            )
-            fh.write("\n")
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 
 def save_muted_card_ids(path: Path, card_ids: Collection[str]) -> None:
@@ -124,8 +104,8 @@ def propagate_hysteresis_mutes(
     - Clusters in ``[clear_ratio, infect_ratio)`` with a seed anchor keep existing auto members.
     - Manual ``seed_ids`` are never cleared. Orphan ``auto_ids`` are cleared.
     """
-    seeds = {cid.strip() for cid in seed_ids if isinstance(cid, str) and cid.strip()}
-    autos = {cid.strip() for cid in auto_ids if isinstance(cid, str) and cid.strip()} - seeds
+    seeds = _clean_id_set(seed_ids)
+    autos = _clean_id_set(auto_ids) - seeds
     effective = seeds | autos
     next_auto = set(autos)
     seeded_members: set[str] = set()
@@ -162,45 +142,27 @@ def propagate_hysteresis_mutes(
     return next_auto, stats
 
 
-def fetch_all_cluster_members(
+def fetch_cluster_members(
     conn: sqlite3.Connection,
+    cluster_ids: Collection[str] | None = None,
 ) -> dict[str, list[str]]:
-    """Return primary member card_ids for every leaf cluster."""
+    """Return primary member card_ids for all leaf clusters or a filtered subset."""
+    if cluster_ids is None:
+        sql = "SELECT cluster_id, card_id FROM cluster_members WHERE role = 'primary'"
+        params: list[str] = []
+    else:
+        ids = sorted({cid for cid in cluster_ids if cid})
+        if not ids:
+            return {}
+        placeholders = ", ".join("?" for _ in ids)
+        sql = (
+            "SELECT cluster_id, card_id FROM cluster_members "
+            f"WHERE role = 'primary' AND cluster_id IN ({placeholders})"
+        )
+        params = ids
     out: dict[str, list[str]] = {}
     try:
-        rows = conn.execute(
-            """
-            SELECT cluster_id, card_id
-            FROM cluster_members
-            WHERE role = 'primary'
-            """
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return {}
-    for r in rows:
-        out.setdefault(str(r["cluster_id"]), []).append(str(r["card_id"]))
-    return out
-
-
-def fetch_cluster_member_ids(
-    conn: sqlite3.Connection,
-    cluster_ids: Collection[str],
-) -> dict[str, list[str]]:
-    """Return primary member card_ids for each requested leaf cluster."""
-    ids = sorted({cid for cid in cluster_ids if cid})
-    if not ids:
-        return {}
-    placeholders = ", ".join("?" for _ in ids)
-    out: dict[str, list[str]] = {}
-    try:
-        rows = conn.execute(
-            f"""
-            SELECT cluster_id, card_id
-            FROM cluster_members
-            WHERE role = 'primary' AND cluster_id IN ({placeholders})
-            """,
-            ids,
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     except sqlite3.OperationalError:
         return {}
     for r in rows:
@@ -220,7 +182,7 @@ def sync_hysteresis_mutes(
     seeds, autos = load_mute_state(muted_path)
     conn = opener(db_path)
     try:
-        cluster_members = fetch_all_cluster_members(conn)
+        cluster_members = fetch_cluster_members(conn)
     finally:
         conn.close()
     next_auto, stats = propagate_hysteresis_mutes(
@@ -235,5 +197,3 @@ def sync_hysteresis_mutes(
     stats["seeds"] = len(seeds)
     stats["auto"] = len(next_auto)
     return stats
-
-

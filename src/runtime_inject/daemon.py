@@ -19,9 +19,11 @@ import config
 from db import DB
 import policy
 
+from .cli import build_agy_output, parse_agy_hook_payload
 from .cooc import CooccurrenceCache
 from .core import parse_runtime_config
-from .orchestrator import open_readonly_db, run_runtime_inject
+from .orchestrator import run_runtime_inject
+from .retrieval_io import open_readonly_db
 
 DEFAULT_SOCKET_PATH = config.MEMORY / "data" / "runtime-inject.sock"
 
@@ -59,12 +61,6 @@ class _ConfigCache:
             return cfg_obj
 
 
-def _build_agy_output(pointer_block: str) -> dict[str, Any]:
-    if pointer_block:
-        return {"injectSteps": [{"systemMessage": {"systemMessage": pointer_block}}]}
-    return {}
-
-
 class _RuntimeRequestHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         server: RuntimeDaemonServer = self.server  # type: ignore[assignment]
@@ -77,50 +73,36 @@ class _RuntimeRequestHandler(socketserver.StreamRequestHandler):
                 self._send({"output": {}})
                 return
 
-            payload = req.get("payload")
-            if not isinstance(payload, dict) or payload.get("invocationNum", 0) != 0:
-                self._send({"output": {}})
-                return
-
-            viewer = str(req.get("viewer") or "").strip() or "share-only"
-            if viewer == "share-only":
-                self._send({"output": {}})
-                return
-
-            query = str(payload.get("lastUserInput") or "")
-            conv_id = str(payload.get("conversationId") or req.get("conversation_id") or "default")
-            raw_steps = payload.get("initialNumSteps")
-            step_count = (
-                raw_steps if isinstance(raw_steps, int) and not isinstance(raw_steps, bool) else None
-            )
-
             raw_state = req.get("state_file")
             state_file: Path | None = Path(raw_state) if isinstance(raw_state, str) and raw_state else None
-            transcript_path: Path | None = None
-            art_dir = str(payload.get("artifactDirectoryPath") or "").strip()
-            if art_dir:
-                if state_file is None:
-                    state_file = Path(art_dir) / "scratch" / ".neroli_runtime_state.json"
-                transcript_path = Path(art_dir) / ".system_generated" / "logs" / "transcript.jsonl"
+            parsed = parse_agy_hook_payload(
+                req.get("payload"),
+                viewer=str(req.get("viewer") or ""),
+                conversation_id=str(req.get("conversation_id") or "default"),
+                state_file=state_file,
+            )
+            if parsed is None:
+                self._send({"output": {}})
+                return
 
             raw_muted = req.get("muted_file")
             muted_file = Path(raw_muted) if isinstance(raw_muted, str) and raw_muted else None
 
             res = run_runtime_inject(
-                query,
-                viewer,
+                parsed.query,
+                parsed.viewer,
                 db_path=server.db_path,
-                state_file=state_file,
-                conversation_id=conv_id,
-                step_count=step_count,
-                transcript_path=transcript_path,
+                state_file=parsed.state_file,
+                conversation_id=parsed.conversation_id,
+                step_count=parsed.step_count,
+                transcript_path=parsed.transcript_path,
                 muted_cards_file=muted_file,
                 cfg_override=server.cfg_override if server.cfg_override is not None else server.cfg_cache.get(),
                 cooc_cache=server.cooc_cache,
                 via="daemon",
                 log_path=server.log_path,
             )
-            self._send({"output": _build_agy_output(res.pointer_block)})
+            self._send({"output": build_agy_output(res.pointer_block)})
         except Exception as exc:  # noqa: BLE001 -- daemon must fail open
             print(f"[runtime-inject-daemon] request error={type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
             try:

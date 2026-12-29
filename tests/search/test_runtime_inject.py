@@ -21,24 +21,24 @@ import config  # noqa: E402
 import db  # noqa: E402
 import policy  # noqa: E402
 from runtime_inject import (  # noqa: E402
-    CooccurrenceCache,
-    RuntimeDaemonServer,
-    call_gate_api,
-    load_cooccurrence_index,
-    load_ledger,
-    load_mute_state,
-    load_muted_card_ids,
     main as runtime_main,
-    propagate_hysteresis_mutes,
     run_runtime_inject,
-    save_ledger,
-    save_mute_state,
-    score_candidates_jev,
 )
 from runtime_inject.cooc import (  # noqa: E402
+    CooccurrenceCache,
     build_cooccurrence_index,
     expand_cooccurrence_terms,
+    load_cooccurrence_index,
 )
+from runtime_inject.daemon import RuntimeDaemonServer  # noqa: E402
+from runtime_inject.gate import call_gate_api, score_candidates_jev  # noqa: E402
+from runtime_inject.mute import (  # noqa: E402
+    load_mute_state,
+    load_muted_card_ids,
+    propagate_hysteresis_mutes,
+    save_mute_state,
+)
+from runtime_inject.state_io import load_ledger, save_ledger  # noqa: E402
 from runtime_inject.core import (  # noqa: E402
     GATE_SYSTEM_PROMPT,
     JEV_SYSTEM_PROMPT,
@@ -861,7 +861,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         with (
             patch.object(sys, "stdin", io.StringIO(payload_followup)),
             patch.object(sys, "stdout", buf),
-            patch("runtime_inject.orchestrator.run_runtime_inject") as mock_run,
+            patch("runtime_inject.cli.run_runtime_inject") as mock_run,
         ):
             rc = runtime_main(["--stdin-agy", "--viewer", "room-a"])
         self.assertEqual(rc, 0)
