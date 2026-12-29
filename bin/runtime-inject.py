@@ -146,6 +146,6 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT / "src"))
     sys.path.insert(0, str(ROOT / "vendor"))
 
-    from retrieval.runtime import main  # noqa: E402
+    from runtime_inject import main  # noqa: E402
 
     raise SystemExit(main())

@@ -49,7 +49,7 @@ def _run_midlayer(conn: sqlite3.Connection, cfg: Config, *, model_factory: Calla
 def _run_runtime_inject(conn: sqlite3.Connection, cfg: Config, *, query: str = "", viewer: str | None = None, db_path: Any = None, **_kw: Any) -> Any:
     if not query or not viewer:
         raise ValueError("runtime_inject requires non-empty query and viewer")
-    from retrieval.runtime import run_runtime_inject
+    from runtime_inject import run_runtime_inject
     kwargs: dict[str, Any] = {"cfg_override": cfg}
     if db_path is not None:
         kwargs["db_path"] = db_path

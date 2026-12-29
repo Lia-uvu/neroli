@@ -2,13 +2,13 @@
 
 Public repository (`Lia-uvu/neroli`). Never commit local paths, secrets, `.env`, `config/rooms.json`, `config/settings.json`, `*.local.md`, `skills/design/`, or private persona files. Never touch live `data/` or launchd jobs during refactors or tests (restarting an affected daemon's launchd service *after* a verified change to load the new code is fine).
 
-## 1. Architecture Grid (6 Horizontal Domains × 3 Vertical Layers)
+## 1. Architecture Grid (7 Horizontal Domains × 3 Vertical Layers)
 
-Horizontal domains isolate pipeline stages (no cross-domain imports except `search -> embedding`, enforced by `tests/contracts/test_architecture_invariants.py`). Vertical layers isolate side effects so dependencies flow strictly downward:
+Horizontal domains isolate pipeline stages (no cross-domain imports except `search -> embedding` and `runtime_inject -> retrieval`, enforced by `tests/contracts/test_architecture_invariants.py`). Vertical layers isolate side effects so dependencies flow strictly downward:
 
 | Vertical Layer | Modules | Rule |
 |---|---|---|
-| **Green · `PURE_CORE` (black-box)** | `entity_resolve_core`, `memory_types`, `salience_core`, `submitcheck`, `summarycheck`, `timefmt`, `treesnap_core` · pure submodules: `retrieval/render.py`, `retrieval/types.py` | Pure computation/formatting. Forbidden to import `db`, `policy`, `model`, `workbench`, `tree_topology`, any domain/orchestrator, or `sqlite3`/`urllib`/`http`/`requests`/`httpx`/`socket`/`subprocess`. Safe to rewrite as a black box against I/O contracts. |
+| **Green · `PURE_CORE` (black-box)** | `entity_resolve_core`, `memory_types`, `salience_core`, `submitcheck`, `summarycheck`, `timefmt`, `treesnap_core` · pure submodules: `retrieval/render.py`, `retrieval/types.py`, `runtime_inject/core.py` | Pure computation/formatting. Forbidden to import `db`, `policy`, `model`, `workbench`, `tree_topology`, any domain/orchestrator, or `sqlite3`/`urllib`/`http`/`requests`/`httpx`/`socket`/`subprocess`. Safe to rewrite as a black box against I/O contracts. |
 | **Red · `INFRA_CORE` (high-risk I/O)** | `config`, `db`, `policy`, `model`, `workbench`, `tree_topology` | Single exits for configuration, SQLite/migrations, privacy visibility, LLM/network calls, sandboxed runs, and raw tree topology. Strictly forbidden to import any domain or orchestrator module. |
 | **Gray · `ORCHESTRATORS` & Domain Glue** | Orchestrators: `cli`, `pipeline`, `card_queue`, `outputs` | Wire `INFRA_CORE` and `PURE_CORE` together. Keep thin; extract pure logic into `PURE_CORE` when modifying fat modules. |
 
@@ -20,6 +20,7 @@ Horizontal business domains:
 4. **`context`** (`context`, `last24`, `summarycheck`) — Build `cards-last-24.md` and `summary-last-24.md`.
 5. **`midlayer`** (`treesnap`, `curator`, `submitcheck`, `tempo`, `pins`) — Render multi-scale tree snapshots, maintain pins, and rewrite `digest.md` from scratch.
 6. **`search`** (`retrieval`, `history`, `mcp_server`) — Hybrid recall, platter rendering, room-owned history lookup, and MCP tool server.
+7. **`runtime_inject`** (`runtime_inject`) — PreInvocation hook, UDS daemon, co-occurrence expansion, mute filtering, and Jev log-odds gating.
 
 ## 2. Two-Tier Tests
 

@@ -19,8 +19,9 @@ import config
 from db import DB
 import policy
 
-from .runtime import CooccurrenceCache, run_runtime_inject
-from .runtime_core import parse_runtime_config
+from .cooc import CooccurrenceCache
+from .core import parse_runtime_config
+from .orchestrator import open_readonly_db, run_runtime_inject
 
 DEFAULT_SOCKET_PATH = config.MEMORY / "data" / "runtime-inject.sock"
 
@@ -203,6 +204,7 @@ def serve_forever(
                 views,
                 min_count=rt_cfg.cooc_min_count,
                 generic_frac=rt_cfg.cooc_generic_frac,
+                opener=open_readonly_db,
             )
 
     def _stop(signum: int, _frame: Any) -> None:

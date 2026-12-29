@@ -20,8 +20,9 @@ sys.path.insert(0, str(SRC))
 import config  # noqa: E402
 import db  # noqa: E402
 import policy  # noqa: E402
-from retrieval.runtime import (  # noqa: E402
+from runtime_inject import (  # noqa: E402
     CooccurrenceCache,
+    RuntimeDaemonServer,
     call_gate_api,
     load_cooccurrence_index,
     load_ledger,
@@ -29,8 +30,13 @@ from retrieval.runtime import (  # noqa: E402
     main as runtime_main,
     run_runtime_inject,
     save_ledger,
+    score_candidates_jev,
 )
-from retrieval.runtime_core import (  # noqa: E402
+from runtime_inject.cooc import (  # noqa: E402
+    build_cooccurrence_index,
+    expand_cooccurrence_terms,
+)
+from runtime_inject.core import (  # noqa: E402
     GATE_SYSTEM_PROMPT,
     JEV_SYSTEM_PROMPT,
     ContextMessage,
@@ -38,12 +44,10 @@ from retrieval.runtime_core import (  # noqa: E402
     RuntimeCandidate,
     RuntimeConfig,
     active_momentum_seeds,
-    build_cooccurrence_index,
     build_gate_messages,
     build_jev_card_messages,
     compute_window_weights,
     evaluate_candidates,
-    expand_cooccurrence_terms,
     extract_user_request_text,
     filter_muted_candidates,
     filter_recent_candidates,
@@ -63,8 +67,6 @@ from retrieval.runtime_core import (  # noqa: E402
     should_skip_prompt,
     slice_recent_turns,
 )
-from retrieval.runtime_daemon import RuntimeDaemonServer  # noqa: E402
-from retrieval.runtime_gate import score_candidates_jev  # noqa: E402
 
 
 def _cand(
@@ -746,7 +748,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_urlopen),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_urlopen),
         ):
             res = run_runtime_inject(
                 "上次炖肉那把钝刀",
@@ -786,7 +788,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(led.cooldown.get("c_old_a"), 1)
 
     def test_room_toggle_disabled_skips_db_and_llm(self) -> None:
-        with patch("retrieval.runtime_gate.urllib.request.urlopen") as mock_open:
+        with patch("runtime_inject.gate.urllib.request.urlopen") as mock_open:
             res = run_runtime_inject(
                 "上次炖肉那把钝刀",
                 "room-b",
@@ -805,7 +807,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
             patch(
-                "retrieval.runtime_gate.urllib.request.urlopen",
+                "runtime_inject.gate.urllib.request.urlopen",
                 side_effect=urllib.error.URLError("timed out"),
             ),
         ):
@@ -822,7 +824,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
             patch(
-                "retrieval.runtime_gate.urllib.request.urlopen",
+                "runtime_inject.gate.urllib.request.urlopen",
                 side_effect=TimeoutError("deadline"),
             ),
         ):
@@ -856,7 +858,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         with (
             patch.object(sys, "stdin", io.StringIO(payload_followup)),
             patch.object(sys, "stdout", buf),
-            patch("retrieval.runtime.run_runtime_inject") as mock_run,
+            patch("runtime_inject.orchestrator.run_runtime_inject") as mock_run,
         ):
             rc = runtime_main(["--stdin-agy", "--viewer", "room-a"])
         self.assertEqual(rc, 0)
@@ -887,10 +889,10 @@ class RuntimeIntegrationTests(unittest.TestCase):
         with (
             patch.object(sys, "stdin", io.StringIO(payload_start)),
             patch.object(sys, "stdout", buf2),
-            patch("retrieval.runtime.config.load", return_value=self.cfg),
+            patch("runtime_inject.orchestrator.config.load", return_value=self.cfg),
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
             patch(
-                "retrieval.runtime_gate.urllib.request.urlopen",
+                "runtime_inject.gate.urllib.request.urlopen",
                 return_value=_fake_urlopen_response('{"ids": ["c_old_a"]}'),
             ),
         ):
@@ -953,9 +955,9 @@ class RuntimeIntegrationTests(unittest.TestCase):
         with (
             patch.object(sys, "stdin", io.StringIO(payload_followup)),
             patch.object(sys, "stdout", buf),
-            patch("retrieval.runtime.config.load", return_value=self.cfg),
+            patch("runtime_inject.orchestrator.config.load", return_value=self.cfg),
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_urlopen),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_urlopen),
         ):
             rc = runtime_main(["--stdin-agy", "--viewer", "room-a", "--db", str(self.db_path)])
 
@@ -1023,7 +1025,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_urlopen),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_urlopen),
         ):
             res = run_runtime_inject(
                 "上次炖肉那把钝刀",
@@ -1053,7 +1055,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         )
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_urlopen),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_urlopen),
         ):
             res_strict = run_runtime_inject(
                 "上次炖肉那把钝刀",
@@ -1089,7 +1091,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(load_muted_card_ids(muted_path), {"c_old_a", "c_share_b", "c_extra"})
 
         # Both c_old_a and c_share_b are in c0423 -> all_muted, LLM never called.
-        with patch("retrieval.runtime_gate.urllib.request.urlopen") as mock_open:
+        with patch("runtime_inject.gate.urllib.request.urlopen") as mock_open:
             res = run_runtime_inject(
                 "上次炖肉那把钝刀",
                 "room-a",
@@ -1192,7 +1194,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
             patch(
-                "retrieval.runtime_gate.urllib.request.urlopen",
+                "runtime_inject.gate.urllib.request.urlopen",
                 side_effect=TimeoutError("network down"),
             ),
         ):
@@ -1225,7 +1227,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         t0 = _time.monotonic()
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_urlopen),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_urlopen),
         ):
             scored = score_candidates_jev(
                 "hello world",
@@ -1403,7 +1405,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_jev),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_jev),
         ):
             res = run_runtime_inject(
                 "上次炖肉那把钝刀",
@@ -1478,7 +1480,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         ctx1 = [ContextMessage(role="user", text="炖肉钝刀第一轮", step_index=1)]
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_json),
         ):
             run_runtime_inject(
                 "炖肉钝刀第一轮",
@@ -1515,7 +1517,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         ]
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_json),
         ):
             run_runtime_inject(
                 "炖肉钝刀第二轮",
@@ -1540,7 +1542,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         ]
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_json),
         ):
             run_runtime_inject(
                 "炖肉钝刀第三轮",
@@ -1572,7 +1574,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_json),
         ):
             run_runtime_inject(
                 "炖肉钝刀压缩后",
@@ -1629,7 +1631,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_json),
         ):
             run_runtime_inject(
                 "上次炖肉那把钝刀",
@@ -1692,7 +1694,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_json),
         ):
             run_runtime_inject(
                 "上次炖肉那把钝刀",
@@ -1713,7 +1715,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         captured.clear()
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_json),
         ):
             run_runtime_inject(
                 "上次炖肉那把钝刀",
@@ -1730,7 +1732,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         captured.clear()
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_json),
         ):
             run_runtime_inject(
                 "上次炖肉那把钝刀",
@@ -1806,7 +1808,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_jev),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_jev),
         ):
             res_jev = run_runtime_inject(
                 "上次炖肉那把钝刀",
@@ -1829,7 +1831,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_json),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_json),
         ):
             res_json = run_runtime_inject(
                 "上次炖肉那把钝刀",
@@ -2224,7 +2226,7 @@ class TestSpreadingActivationIntegration(unittest.TestCase):
         cfg = self._make_cfg()
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=fake_jev),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=fake_jev),
         ):
             res = run_runtime_inject(
                 "克制少找小克觉得委屈",
@@ -2276,7 +2278,7 @@ class TestSpreadingActivationIntegration(unittest.TestCase):
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
             patch(
-                "retrieval.runtime_gate.urllib.request.urlopen",
+                "runtime_inject.gate.urllib.request.urlopen",
                 side_effect=make_fake_jev(t1_ids, {"sessA#2"}),
             ),
         ):
@@ -2298,7 +2300,7 @@ class TestSpreadingActivationIntegration(unittest.TestCase):
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
             patch(
-                "retrieval.runtime_gate.urllib.request.urlopen",
+                "runtime_inject.gate.urllib.request.urlopen",
                 side_effect=make_fake_jev(t2_ids, set()),
             ),
         ):
@@ -2371,7 +2373,7 @@ class TestSpreadingActivationIntegration(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=accept_only_seed),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=accept_only_seed),
         ):
             r1 = run_runtime_inject(
                 "克制少找小克觉得委屈",
@@ -2387,7 +2389,7 @@ class TestSpreadingActivationIntegration(unittest.TestCase):
 
         with (
             patch.dict("os.environ", {"TEST_NEROLI_RUNTIME_KEY": "sk-test"}, clear=False),
-            patch("retrieval.runtime_gate.urllib.request.urlopen", side_effect=reject_all),
+            patch("runtime_inject.gate.urllib.request.urlopen", side_effect=reject_all),
         ):
             r2 = run_runtime_inject(
                 "并非只想花二十块",
@@ -2646,7 +2648,7 @@ class TestCooccurrenceExpansion(unittest.TestCase):
         view = policy.parse_view("room-a")
         ro = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
         try:
-            with patch("retrieval.runtime.load_cooccurrence_index", wraps=load_cooccurrence_index) as spy:
+            with patch("runtime_inject.cooc.load_cooccurrence_index", wraps=load_cooccurrence_index) as spy:
                 idx1 = cache.get(ro, self.db_path, view, min_count=2, generic_frac=0.15)
                 idx2 = cache.get(ro, self.db_path, view, min_count=2, generic_frac=0.15)
                 self.assertEqual(spy.call_count, 1)
@@ -2665,7 +2667,7 @@ class TestCooccurrenceExpansion(unittest.TestCase):
 
         ro = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
         try:
-            with patch("retrieval.runtime.load_cooccurrence_index", wraps=load_cooccurrence_index) as spy:
+            with patch("runtime_inject.cooc.load_cooccurrence_index", wraps=load_cooccurrence_index) as spy:
                 idx3 = cache.get(ro, self.db_path, view, min_count=2, generic_frac=0.15)
                 self.assertEqual(spy.call_count, 1)
                 self.assertIn("丙词", [t for t, _ in idx3.neighbors.get("甲词", ())])
@@ -2697,12 +2699,13 @@ class TestCooccurrenceExpansion(unittest.TestCase):
             server.cooc_cache.warm_up(
                 self.db_path,
                 [policy.parse_view("room-a")],
+                opener=lambda p: sqlite3.connect(f"file:{p}?mode=ro", uri=True),
                 min_count=2,
                 generic_frac=0.15,
             )
             ro = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
             try:
-                with patch("retrieval.runtime.load_cooccurrence_index") as spy:
+                with patch("runtime_inject.cooc.load_cooccurrence_index") as spy:
                     idx = server.cooc_cache.get(
                         ro, self.db_path, policy.parse_view("room-a"), min_count=2, generic_frac=0.15
                     )

@@ -17,7 +17,6 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
-import threading
 import time
 from typing import Any
 from urllib.parse import quote
@@ -26,18 +25,22 @@ import config
 from db import DB, _jieba_query_exprs
 import policy
 
-from .runtime_core import (
+from retrieval.search import search
+
+from .cooc import (
+    CooccurrenceCache,
+    expand_cooccurrence_terms,
+    load_cooccurrence_index,
+)
+from .core import (
     ContextMessage,
     ConversationLedger,
-    CooccurrenceIndex,
     RuntimeCandidate,
     RuntimeConfig,
     active_momentum_seeds,
-    build_cooccurrence_index,
     build_gate_messages,
     compute_window_weights,
     evaluate_candidates,
-    expand_cooccurrence_terms,
     extract_user_request_text,
     filter_muted_candidates,
     filter_recent_candidates,
@@ -57,12 +60,18 @@ from .runtime_core import (
     should_skip_prompt,
     slice_recent_turns,
 )
-from .runtime_gate import call_gate_api, score_candidates_jev
-from .search import search
+from .gate import call_gate_api, score_candidates_jev
+from .mute import (
+    default_muted_cards_path,
+    fetch_cluster_member_ids,
+    load_muted_card_ids,
+    save_muted_card_ids,
+)
 
 __all__ = [
     "CooccurrenceCache",
     "RuntimeInjectResult",
+    "open_readonly_db",
     "call_gate_api",
     "default_muted_cards_path",
     "fetch_cluster_member_ids",
@@ -92,7 +101,7 @@ class RuntimeInjectResult:
     llm_called: bool
 
 
-def _open_readonly_db(db_path: Path) -> sqlite3.Connection:
+def open_readonly_db(db_path: Path) -> sqlite3.Connection:
     resolved = db_path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"database does not exist: {resolved}")
@@ -101,79 +110,6 @@ def _open_readonly_db(db_path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
     return conn
-
-
-def default_muted_cards_path(rt_cfg: RuntimeConfig) -> Path:
-    if rt_cfg.muted_cards_file:
-        return Path(rt_cfg.muted_cards_file).expanduser()
-    return config.MEMORY / "data" / "runtime_muted_cards.json"
-
-
-def load_muted_card_ids(path: Path | None) -> set[str]:
-    """Fail-open loader for card-level mute list JSON."""
-    if path is None or not path.is_file():
-        return set()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return set()
-    if isinstance(data, dict):
-        raw = data.get("muted_card_ids")
-    elif isinstance(data, list):
-        raw = data
-    else:
-        return set()
-    if not isinstance(raw, list):
-        return set()
-    return {item.strip() for item in raw if isinstance(item, str) and item.strip()}
-
-
-def save_muted_card_ids(path: Path, card_ids: Collection[str]) -> None:
-    """Atomically write sorted unique card IDs to the mute list JSON file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    cleaned = sorted({cid.strip() for cid in card_ids if isinstance(cid, str) and cid.strip()})
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"muted_card_ids": cleaned}, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-def fetch_cluster_member_ids(
-    conn: sqlite3.Connection,
-    cluster_ids: Collection[str],
-) -> dict[str, list[str]]:
-    """Return primary member card_ids for each requested leaf cluster."""
-    ids = sorted({cid for cid in cluster_ids if cid})
-    if not ids:
-        return {}
-    placeholders = ", ".join("?" for _ in ids)
-    out: dict[str, list[str]] = {}
-    try:
-        rows = conn.execute(
-            f"""
-            SELECT cluster_id, card_id
-            FROM cluster_members
-            WHERE role = 'primary' AND cluster_id IN ({placeholders})
-            """,
-            ids,
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return {}
-    for r in rows:
-        out.setdefault(str(r["cluster_id"]), []).append(str(r["card_id"]))
-    return out
 
 
 def fetch_session_siblings(
@@ -615,141 +551,6 @@ def read_recent_transcript_messages(
     return slice_recent_turns(parsed, max_turns)
 
 
-def load_cooccurrence_index(
-    conn: sqlite3.Connection,
-    view: policy.View,
-    *,
-    min_count: int = 2,
-    generic_frac: float = 0.15,
-) -> CooccurrenceIndex:
-    """Load a visibility-isolated tag/entity co-occurrence index from SQLite."""
-    vis_sql, vis_params = policy.where(view, policy.Field.CARD_ROW, "c")
-    count_row = conn.execute(
-        f"SELECT COUNT(*) FROM cards c WHERE {vis_sql}",
-        vis_params,
-    ).fetchone()
-    n_cards = int(count_row[0]) if count_row is not None else 0
-    if n_cards <= 0:
-        return CooccurrenceIndex(alias_to_canonical={}, neighbors={})
-
-    card_term_rows = conn.execute(
-        f"""
-        SELECT ct.card_id, COALESCE(e.canonical_name, ct.tag) AS term
-        FROM card_tags ct
-        JOIN cards c ON c.card_id = ct.card_id
-        LEFT JOIN tag_entity_map m ON m.tag = ct.tag
-        LEFT JOIN entities e ON e.entity_id = m.entity_id
-        WHERE {vis_sql}
-        """,
-        vis_params,
-    ).fetchall()
-    alias_rows = conn.execute(
-        """
-        SELECT m.tag, e.canonical_name
-        FROM tag_entity_map m
-        JOIN entities e ON e.entity_id = m.entity_id
-        """
-    ).fetchall()
-    return build_cooccurrence_index(
-        [(str(r[0]), str(r[1])) for r in card_term_rows if r[0] is not None and r[1] is not None],
-        [(str(r[0]), str(r[1])) for r in alias_rows if r[0] is not None and r[1] is not None],
-        n_cards=n_cards,
-        stop_terms=config.stop_tags(),
-        min_count=min_count,
-        generic_frac=generic_frac,
-    )
-
-
-class CooccurrenceCache:
-    """Thread-safe DB-stat-keyed cache of visibility-isolated ``CooccurrenceIndex`` objects."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._entries: dict[tuple[str, str], tuple[tuple[int, int, int, int, int, float], CooccurrenceIndex]] = {}
-
-    @staticmethod
-    def _viewer_key(view: policy.View) -> str:
-        return "*" if view.all_rooms else ",".join(sorted(view.rooms))
-
-    @staticmethod
-    def _db_sig(
-        db_path: Path,
-        *,
-        min_count: int,
-        generic_frac: float,
-    ) -> tuple[int, int, int, int, int, float]:
-        try:
-            st = db_path.stat()
-            db_mtime, db_size = st.st_mtime_ns, st.st_size
-        except OSError:
-            db_mtime, db_size = -1, -1
-        wal_path = db_path.with_name(db_path.name + "-wal")
-        try:
-            wst = wal_path.stat()
-            if wst.st_size > 0:
-                wal_mtime, wal_size = wst.st_mtime_ns, wst.st_size
-            else:
-                wal_mtime, wal_size = -1, 0
-        except OSError:
-            wal_mtime, wal_size = -1, 0
-        return (db_mtime, db_size, wal_mtime, wal_size, min_count, generic_frac)
-
-    def get(
-        self,
-        conn: sqlite3.Connection,
-        db_path: Path,
-        view: policy.View,
-        *,
-        min_count: int = 2,
-        generic_frac: float = 0.15,
-    ) -> CooccurrenceIndex:
-        resolved = db_path.resolve()
-        key = (str(resolved), self._viewer_key(view))
-        sig = self._db_sig(resolved, min_count=min_count, generic_frac=generic_frac)
-        with self._lock:
-            cached = self._entries.get(key)
-            if cached is not None and cached[0] == sig:
-                return cached[1]
-        index = load_cooccurrence_index(
-            conn,
-            view,
-            min_count=min_count,
-            generic_frac=generic_frac,
-        )
-        with self._lock:
-            self._entries[key] = (sig, index)
-        return index
-
-    def warm_up(
-        self,
-        db_path: Path,
-        views: Sequence[policy.View],
-        *,
-        min_count: int = 2,
-        generic_frac: float = 0.15,
-    ) -> None:
-        if not views:
-            return
-        try:
-            conn = _open_readonly_db(db_path)
-        except (FileNotFoundError, sqlite3.Error, OSError):
-            return
-        try:
-            for view in views:
-                try:
-                    self.get(
-                        conn,
-                        db_path,
-                        view,
-                        min_count=min_count,
-                        generic_frac=generic_frac,
-                    )
-                except (sqlite3.Error, OSError):
-                    continue
-        finally:
-            conn.close()
-
-
 def fetch_window_keyword_candidates(
     conn: sqlite3.Connection,
     view: policy.View,
@@ -1000,7 +801,7 @@ def run_runtime_inject(
     gate_context: list[ContextMessage] = []
     reason = "no_candidates"
     candidates: list[RuntimeCandidate] = []
-    conn = _open_readonly_db(db_path)
+    conn = open_readonly_db(db_path)
     try:
         extra_weighted_queries: list[tuple[str, float]] = []
         if rt_cfg.cooc_expand_top_k > 0 and rt_cfg.cooc_weight_decay > 0:
@@ -1366,7 +1167,7 @@ def _handle_mute_command(args: argparse.Namespace) -> int:
     existing = load_muted_card_ids(muted_path)
     to_add: set[str] = {cid.strip() for cid in (args.mute_card or []) if cid.strip()}
     if args.mute_cluster:
-        conn = _open_readonly_db(args.db)
+        conn = open_readonly_db(args.db)
         try:
             members_by_cluster = fetch_cluster_member_ids(conn, args.mute_cluster)
         finally:

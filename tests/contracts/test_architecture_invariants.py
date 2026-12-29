@@ -42,6 +42,7 @@ INFRA_CORE = frozenset({
 PURE_SUBMODULES: frozenset[str] = frozenset({
     "retrieval/render.py",
     "retrieval/types.py",
+    "runtime_inject/core.py",
 })
 
 FORBIDDEN_PURE_LOCAL_IMPORTS = INFRA_CORE - frozenset({"config"})
@@ -85,10 +86,12 @@ DOMAINS: dict[str, frozenset[str]] = {
     "context": frozenset({"context", "last24", "summarycheck"}),
     "midlayer": frozenset({"treesnap", "curator", "submitcheck", "tempo", "pins"}),
     "search": frozenset({"retrieval", "history", "mcp_server"}),
+    "runtime_inject": frozenset({"runtime_inject"}),
 }
 
 ALLOWED_CROSS_DOMAIN: frozenset[tuple[str, str]] = frozenset({
     ("search", "embedding"),
+    ("runtime_inject", "retrieval"),
 })
 
 MODULE_TO_DOMAIN: dict[str, str] = {
@@ -541,8 +544,37 @@ class ArchitectureInvariantsContractTest(unittest.TestCase):
             "Cross-domain import violations:\n" + "\n".join(violations),
         )
 
+    def test_runtime_inject_boundary_public_entrypoint_only(self) -> None:
+        """Code outside src/runtime_inject/ must import runtime_inject only, never submodules."""
+        ri_dir = (SRC_DIR / "runtime_inject").resolve()
+        violations: list[str] = []
+        scan_roots = [SRC_DIR, ROOT / "bin"]
+        for root in scan_roots:
+            for py_file in sorted(root.rglob("*.py")):
+                if ri_dir in py_file.resolve().parents:
+                    continue
+                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom) and node.level == 0:
+                        mod = node.module or ""
+                        if mod.startswith("runtime_inject."):
+                            violations.append(
+                                f"{py_file.relative_to(ROOT)}:{node.lineno} imports {mod}"
+                            )
+                    elif isinstance(node, ast.Import):
+                        for alias in node.names:
+                            if alias.name.startswith("runtime_inject."):
+                                violations.append(
+                                    f"{py_file.relative_to(ROOT)}:{node.lineno} imports {alias.name}"
+                                )
+        self.assertEqual(
+            violations,
+            [],
+            "runtime_inject internal submodule imports from outside:\n" + "\n".join(violations),
+        )
+
     def test_downstream_has_no_source_branches(self) -> None:
-        downstream = ("card_gen", "index", "context", "midlayer", "search")
+        downstream = ("card_gen", "index", "context", "midlayer", "search", "runtime_inject")
         sources = r"(claude_code|claude_ai|porch|agy|codex)"
         eq_pattern = re.compile(rf"\bsource\s*[!=]=\s*['\"]{sources}['\"]")
         in_pattern = re.compile(

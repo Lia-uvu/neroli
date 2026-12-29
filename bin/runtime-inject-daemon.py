@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "vendor"))
 
 from db import DB  # noqa: E402
-from retrieval.runtime_daemon import DEFAULT_SOCKET_PATH, serve_forever  # noqa: E402
+from runtime_inject import DEFAULT_SOCKET_PATH, serve_forever  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:

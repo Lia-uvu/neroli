@@ -24,7 +24,7 @@ import urllib.request
 import config
 from salience_core import extract_yes_no_log_odds
 
-from .runtime_core import (
+from .core import (
     ContextMessage,
     RuntimeCandidate,
     build_jev_card_messages,
