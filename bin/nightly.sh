@@ -65,6 +65,10 @@ INDEX_OUT="$(with_lock python3 cli.py --rebuild-index)"
 printf '%s\n' "$INDEX_OUT"
 neroli_check_index_degraded "$INDEX_OUT" "nightly-index-degraded" "nightly 实体裁判/索引重建软降级" "logs/nightly.log" "rebuilt index:"
 
+# 2b. 同步 runtime_inject 滞回自动静音（独立于 index 域，失败不挡后续）
+python3 "$PIPELINE/bin/runtime-inject.py" --sync-mutes \
+  || alert "runtime_inject 滞回静音同步失败（continuing）"
+
 # 3. 预热 share 向量（--sem 跨房间匹配用；幂等，只补缺的，失败不挡后续）
 echo "[3/7] backfill share vectors"
 python3 "$PIPELINE/scripts/backfill_share_vecs.py" \

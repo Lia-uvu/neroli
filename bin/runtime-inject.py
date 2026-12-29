@@ -25,6 +25,8 @@ _BYPASS_DAEMON_FLAGS = frozenset({
     "--db",
     "--mute-card",
     "--mute-cluster",
+    "--unmute-card",
+    "--sync-mutes",
     "-h",
     "--help",
 })

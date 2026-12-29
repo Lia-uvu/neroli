@@ -26,10 +26,13 @@ from runtime_inject import (  # noqa: E402
     call_gate_api,
     load_cooccurrence_index,
     load_ledger,
+    load_mute_state,
     load_muted_card_ids,
     main as runtime_main,
+    propagate_hysteresis_mutes,
     run_runtime_inject,
     save_ledger,
+    save_mute_state,
     score_candidates_jev,
 )
 from runtime_inject.cooc import (  # noqa: E402
@@ -2716,6 +2719,101 @@ class TestCooccurrenceExpansion(unittest.TestCase):
         finally:
             server.server_close()
             server.cleanup_socket()
+
+
+class TestHysteresisAutoMute(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.db_path = self.tmp / "fragments.db"
+        self.muted_path = self.tmp / "muted.json"
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_legacy_json_migration_and_three_key_save(self) -> None:
+        self.muted_path.write_text(
+            json.dumps({"muted_card_ids": ["s2", "s1"]}),
+            encoding="utf-8",
+        )
+        seeds, autos = load_mute_state(self.muted_path)
+        self.assertEqual(seeds, {"s1", "s2"})
+        self.assertEqual(autos, set())
+
+        save_mute_state(self.muted_path, seeds, {"a1", "s1"})
+        raw = json.loads(self.muted_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["seed_card_ids"], ["s1", "s2"])
+        self.assertEqual(raw["auto_muted_card_ids"], ["a1"])
+        self.assertEqual(raw["muted_card_ids"], ["a1", "s1", "s2"])
+        self.assertEqual(load_muted_card_ids(self.muted_path), {"a1", "s1", "s2"})
+
+    def test_hysteresis_infect_deadband_clear_and_anti_self_lock(self) -> None:
+        seeds = {"seed_inf1", "seed_inf2", "seed_inf3", "seed_db", "seed_clr"}
+        autos = {"auto_db", "auto_clr", "auto_lock1", "auto_lock2", "auto_orphan"}
+        clusters = {
+            # 3/4 = 0.75 >= 0.7 with seed -> infect new1
+            "c_infect": ["seed_inf1", "seed_inf2", "seed_inf3", "new1"],
+            # 2/4 = 0.50 in [0.3, 0.7) with seed -> keep auto_db, do NOT infect db_new1/2
+            "c_deadband": ["seed_db", "auto_db", "db_new1", "db_new2"],
+            # 2/10 = 0.20 < 0.3 with seed -> clear auto_clr, keep seed_clr untouched
+            "c_clear": ["seed_clr", "auto_clr"] + [f"clean_{i}" for i in range(8)],
+            # 2/2 = 1.00 BUT zero seed anchor -> anti-self-lock clears BOTH auto cards!
+            "c_noselflock": ["auto_lock1", "auto_lock2"],
+        }
+        next_auto, stats = propagate_hysteresis_mutes(
+            seeds, autos, clusters, infect_ratio=0.7, clear_ratio=0.3
+        )
+        self.assertEqual(next_auto, {"new1", "auto_db"})
+        self.assertEqual(stats["added"], 1)
+        self.assertEqual(stats["removed"], 4)  # auto_clr, auto_lock1, auto_lock2, auto_orphan
+        self.assertEqual(stats["infected_clusters"], 1)
+        self.assertEqual(stats["cleared_clusters"], 2)  # c_clear, c_noselflock
+
+    def test_cli_sync_mutes_and_unmute_card(self) -> None:
+        conn = db.connect(self.db_path)
+        try:
+            for cid in ("e1", "e2", "e3", "e_new", "l_auto"):
+                conn.execute(
+                    """
+                    INSERT INTO cards (card_id, session_id, timestamp, room, headline, share, private)
+                    VALUES (?, ?, '2026-10-10T10:00:00Z', 'room-a', ?, ?, '')
+                    """,
+                    (cid, f"s_{cid}", cid, cid),
+                )
+            conn.execute("INSERT INTO clusters (cluster_id, summary, level) VALUES ('c_eng', 'eng', 0)")
+            for cid in ("e1", "e2", "e3", "e_new"):
+                conn.execute(
+                    "INSERT INTO cluster_members (card_id, cluster_id, role) VALUES (?, 'c_eng', 'primary')",
+                    (cid,),
+                )
+            conn.execute("INSERT INTO clusters (cluster_id, summary, level) VALUES ('c_life', 'life', 0)")
+            conn.execute(
+                "INSERT INTO cluster_members (card_id, cluster_id, role) VALUES ('l_auto', 'c_life', 'primary')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # e1, e2, e3 are seeds (3/4=0.75 -> infect e_new); l_auto has no seed -> cleared.
+        save_mute_state(self.muted_path, {"e1", "e2", "e3"}, {"l_auto"})
+        rc = runtime_main([
+            "--sync-mutes",
+            "--db", str(self.db_path),
+            "--muted-file", str(self.muted_path),
+        ])
+        self.assertEqual(rc, 0)
+        seeds, autos = load_mute_state(self.muted_path)
+        self.assertEqual(seeds, {"e1", "e2", "e3"})
+        self.assertEqual(autos, {"e_new"})
+
+        rc2 = runtime_main([
+            "--unmute-card", "e_new", "e3",
+            "--muted-file", str(self.muted_path),
+        ])
+        self.assertEqual(rc2, 0)
+        seeds2, autos2 = load_mute_state(self.muted_path)
+        self.assertEqual(seeds2, {"e1", "e2"})
+        self.assertEqual(autos2, set())
 
 
 if __name__ == "__main__":

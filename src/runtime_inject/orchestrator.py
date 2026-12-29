@@ -64,8 +64,11 @@ from .gate import call_gate_api, score_candidates_jev
 from .mute import (
     default_muted_cards_path,
     fetch_cluster_member_ids,
+    load_mute_state,
     load_muted_card_ids,
+    save_mute_state,
     save_muted_card_ids,
+    sync_hysteresis_mutes,
 )
 
 __all__ = [
@@ -1140,6 +1143,18 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="CLUSTER_ID",
         help="Add primary member card_id(s) from cluster_id(s) to mute list and exit",
     )
+    ap.add_argument(
+        "--unmute-card",
+        nargs="+",
+        default=None,
+        metavar="CARD_ID",
+        help="Remove card_id(s) from both seed and auto mute lists and exit",
+    )
+    ap.add_argument(
+        "--sync-mutes",
+        action="store_true",
+        help="Run hysteresis auto-mute propagation across primary clusters and exit",
+    )
     ap.add_argument("--muted-file", type=Path, default=None, help="Override muted cards JSON path")
     ap.add_argument("--debug", action="store_true", help="Log diagnostic info to stderr")
     return ap
@@ -1164,7 +1179,28 @@ def _handle_mute_command(args: argparse.Namespace) -> int:
         settings = {}
     rt_cfg = parse_runtime_config(settings)
     muted_path = args.muted_file if args.muted_file is not None else default_muted_cards_path(rt_cfg)
-    existing = load_muted_card_ids(muted_path)
+    if args.sync_mutes:
+        stats = sync_hysteresis_mutes(
+            args.db,
+            muted_path,
+            opener=open_readonly_db,
+        )
+        print(
+            f"[runtime-inject] sync-mutes: seeds={stats['seeds']} auto={stats['auto']} "
+            f"(+{stats['added']}/-{stats['removed']}, infected={stats['infected_clusters']}, "
+            f"cleared={stats['cleared_clusters']}) -> {muted_path}"
+        )
+        return 0
+    seeds, autos = load_mute_state(muted_path)
+    prev_total = len(seeds | autos)
+    if args.unmute_card:
+        to_remove = {cid.strip() for cid in args.unmute_card if cid.strip()}
+        seeds -= to_remove
+        autos -= to_remove
+        save_mute_state(muted_path, seeds, autos)
+        new_total = len(seeds | autos)
+        print(f"unmuted -{prev_total - new_total} card(s) (total={new_total}) -> {muted_path}")
+        return 0
     to_add: set[str] = {cid.strip() for cid in (args.mute_card or []) if cid.strip()}
     if args.mute_cluster:
         conn = open_readonly_db(args.db)
@@ -1174,10 +1210,11 @@ def _handle_mute_command(args: argparse.Namespace) -> int:
             conn.close()
         for members in members_by_cluster.values():
             to_add.update(members)
-    merged = existing | to_add
-    save_muted_card_ids(muted_path, merged)
-    added = len(merged - existing)
-    print(f"muted +{added} card(s) (total={len(merged)}) -> {muted_path}")
+    seeds |= to_add
+    autos -= seeds
+    save_mute_state(muted_path, seeds, autos)
+    new_total = len(seeds | autos)
+    print(f"muted +{new_total - prev_total} card(s) (total={new_total}) -> {muted_path}")
     return 0
 
 
@@ -1185,7 +1222,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = _build_parser()
     args = ap.parse_args(argv)
 
-    if args.mute_card or args.mute_cluster:
+    if args.mute_card or args.mute_cluster or args.unmute_card or args.sync_mutes:
         return _handle_mute_command(args)
 
     if args.stdin_agy:
