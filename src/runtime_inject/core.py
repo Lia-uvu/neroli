@@ -543,6 +543,18 @@ def active_momentum_seeds(
     return out
 
 
+def _copy_ledger(ledger: ConversationLedger, **changes: Any) -> ConversationLedger:
+    base: dict[str, Any] = {
+        "last_top_ids": list(ledger.last_top_ids),
+        "last_top_clusters": list(ledger.last_top_clusters),
+        "cooldown": dict(ledger.cooldown),
+        "rejected_cooldown": dict(ledger.rejected_cooldown),
+        "pruned_momentum": list(ledger.pruned_momentum),
+    }
+    base.update(changes)
+    return replace(ledger, **base)
+
+
 def prune_momentum_seeds(
     ledger: ConversationLedger,
     seed_to_evaluated_neighbors: Mapping[str, Collection[str]],
@@ -560,7 +572,7 @@ def prune_momentum_seeds(
             pruned_set.add(seed_id)
     if len(pruned) == len(ledger.pruned_momentum):
         return ledger
-    return replace(ledger, pruned_momentum=pruned)
+    return _copy_ledger(ledger, pruned_momentum=pruned)
 
 
 def merge_activated_candidates(
@@ -837,7 +849,7 @@ def record_injected(ledger: ConversationLedger, card_ids: list[str]) -> Conversa
         updated_cooldown[cid] = ledger.turn
         updated_rejected.pop(cid, None)
     updated_pruned = [cid for cid in ledger.pruned_momentum if cid not in injected_set]
-    return replace(
+    return _copy_ledger(
         ledger,
         cooldown=updated_cooldown,
         rejected_cooldown=updated_rejected,
@@ -857,7 +869,7 @@ def record_rejected(ledger: ConversationLedger, card_ids: Collection[str]) -> Co
             changed = True
     if not changed:
         return ledger
-    return replace(
+    return _copy_ledger(
         ledger,
         rejected_cooldown=updated_rejected,
     )

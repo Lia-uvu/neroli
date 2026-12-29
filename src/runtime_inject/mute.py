@@ -24,13 +24,9 @@ __all__ = [
 
 
 def _clean_id_set(raw: object) -> set[str]:
-    if isinstance(raw, list):
-        items = raw
-    elif isinstance(raw, (set, frozenset, tuple)):
-        items = raw
-    else:
+    if isinstance(raw, (str, bytes, bytearray, Mapping)) or not isinstance(raw, Collection):
         return set()
-    return {item.strip() for item in items if isinstance(item, str) and item.strip()}
+    return {item.strip() for item in raw if isinstance(item, str) and item.strip()}
 
 
 def default_muted_cards_path(rt_cfg: RuntimeConfig) -> Path:

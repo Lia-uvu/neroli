@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import importlib
+import inspect
 import io
 import json
 from pathlib import Path
+import pkgutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import typing
 import unittest
 from unittest.mock import MagicMock, patch
 import urllib.error
@@ -20,6 +24,7 @@ sys.path.insert(0, str(SRC))
 import config  # noqa: E402
 import db  # noqa: E402
 import policy  # noqa: E402
+import runtime_inject  # noqa: E402
 from runtime_inject import (  # noqa: E402
     main as runtime_main,
     run_runtime_inject,
@@ -37,6 +42,7 @@ from runtime_inject.mute import (  # noqa: E402
     load_muted_card_ids,
     propagate_hysteresis_mutes,
     save_mute_state,
+    save_muted_card_ids,
 )
 from runtime_inject.state_io import load_ledger, save_ledger  # noqa: E402
 from runtime_inject.core import (  # noqa: E402
@@ -2814,6 +2820,81 @@ class TestHysteresisAutoMute(unittest.TestCase):
         seeds2, autos2 = load_mute_state(self.muted_path)
         self.assertEqual(seeds2, {"e1", "e2"})
         self.assertEqual(autos2, set())
+
+
+class TestRuntimeInjectRefactorRegressions(unittest.TestCase):
+    def test_all_submodule_type_hints_resolve(self) -> None:
+        for info in pkgutil.iter_modules(runtime_inject.__path__, "runtime_inject."):
+            mod = importlib.import_module(info.name)
+            for name, obj in inspect.getmembers(mod):
+                if getattr(obj, "__module__", None) != mod.__name__:
+                    continue
+                if inspect.isfunction(obj):
+                    typing.get_type_hints(obj)
+                elif inspect.isclass(obj):
+                    typing.get_type_hints(obj)
+                    for mname, mobj in inspect.getmembers(obj, predicate=inspect.isfunction):
+                        with self.subTest(module=mod.__name__, cls=name, method=mname):
+                            typing.get_type_hints(mobj)
+
+    def test_mute_collection_inputs_and_malformed_json_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            muted_path = Path(td) / "muted.json"
+            save_mute_state(muted_path, {"a": 1, "b": 2}.keys(), {"c": 3}.keys())
+            self.assertEqual(load_mute_state(muted_path), ({"a", "b"}, {"c"}))
+
+            save_muted_card_ids(muted_path, {"x": 1}.keys())
+            self.assertEqual(load_mute_state(muted_path), ({"x"}, set()))
+
+            for bad_val in ("not-a-list", {"a": 1}):
+                muted_path.write_text(
+                    json.dumps({"seed_card_ids": bad_val, "auto_muted_card_ids": bad_val}),
+                    encoding="utf-8",
+                )
+                with self.subTest(bad_val=bad_val):
+                    self.assertEqual(load_mute_state(muted_path), (set(), set()))
+
+            for bad_raw in ("not-a-list", {"a": 1}, b"bytes", bytearray(b"buf")):
+                save_mute_state(muted_path, bad_raw, bad_raw)  # type: ignore[arg-type]
+                with self.subTest(bad_raw=bad_raw):
+                    self.assertEqual(load_mute_state(muted_path), (set(), set()))
+
+        next_auto, _ = propagate_hysteresis_mutes(
+            {"s1": 1, "s2": 1, "s3": 1}.keys(),
+            {"a1": 1}.keys(),
+            {"cl": ["s1", "s2", "s3", "new1"]},
+        )
+        self.assertEqual(next_auto, {"new1"})
+
+    def test_ledger_transitions_copy_all_mutable_fields(self) -> None:
+        orig = ConversationLedger(
+            turn=3,
+            last_step_count=10,
+            context_anchor_step=2,
+            last_top_ids=["c1"],
+            last_top_clusters=["cl1"],
+            recent_context_snapshot="snap",
+            cooldown={"s1": 2},
+            rejected_cooldown={"r1": 1},
+            pruned_momentum=["p1"],
+        )
+        cases = [
+            prune_momentum_seeds(orig, {"s1": {"n1"}}, set()),
+            record_injected(orig, ["c2"]),
+            record_rejected(orig, ["r2"]),
+        ]
+        for updated in cases:
+            self.assertIsNot(updated, orig)
+            updated.last_top_ids.append("mut")
+            updated.last_top_clusters.append("mut")
+            updated.cooldown["mut"] = 99
+            updated.rejected_cooldown["mut"] = 99
+            updated.pruned_momentum.append("mut")
+            self.assertEqual(orig.last_top_ids, ["c1"])
+            self.assertEqual(orig.last_top_clusters, ["cl1"])
+            self.assertEqual(orig.cooldown, {"s1": 2})
+            self.assertEqual(orig.rejected_cooldown, {"r1": 1})
+            self.assertEqual(orig.pruned_momentum, ["p1"])
 
 
 if __name__ == "__main__":

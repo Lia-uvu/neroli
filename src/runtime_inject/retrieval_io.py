@@ -1,7 +1,7 @@
 """Read-only SQLite retrieval and hydration helpers for runtime_inject."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
