@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+if [ -f "$ROOT/scripts/check_gate.py" ]; then
+  python3 "$ROOT/scripts/check_gate.py" --check-ready
+fi

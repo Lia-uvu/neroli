@@ -58,6 +58,7 @@ RED_ZONE_PREFIXES: tuple[str, ...] = (
     "migrations/",
     "tests/contracts/",
     ".github/workflows/",
+    ".githooks/",
 )
 
 # Domain-to-test-directory mapping for targeted test routing.
@@ -458,16 +459,6 @@ def main() -> int:
             print(f"  - {rel} (test_defs delta={td:+d}, asserts delta={ad:+d})")
         if args.strict_contracts:
             return 1
-
-    for rel in sorted(changed):
-        if not (rel.startswith("src/") and rel.endswith(".py")):
-            continue
-        full = ROOT / rel
-        if not full.is_file():
-            continue
-        line_count = len(full.read_text(encoding="utf-8", errors="replace").splitlines())
-        if line_count > 700:
-            print(f"[note] {rel} has {line_count} lines (>700); consider structure review")
 
     return 0
 

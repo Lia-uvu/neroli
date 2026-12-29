@@ -49,5 +49,5 @@ else
 fi
 
 echo "[gate] 3/3 Running diff-risk & locked-test gate..."
-python3 scripts/check_gate.py "${PASS_ARGS[@]+"${PASS_ARGS[@]}"}"
+python3 scripts/check_gate.py --strict-contracts "${PASS_ARGS[@]+"${PASS_ARGS[@]}"}"
 python3 scripts/check_gate.py --stamp-gate --gate-mode "$MODE" "${PASS_ARGS[@]+"${PASS_ARGS[@]}"}"

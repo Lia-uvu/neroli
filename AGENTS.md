@@ -33,7 +33,7 @@ Red-zone paths (require independent read-only Verify review of `git diff` before
 - `src/db.py`, `src/policy.py`, `src/config.py`, `src/model.py`, `src/workbench.py`, `src/tree_topology.py`
 - `migrations/`
 - `tests/contracts/`
-- `.gitignore`, `bin/gate.sh`, `scripts/check_gate.py`, `.github/workflows/`
+- `.gitignore`, `bin/gate.sh`, `scripts/check_gate.py`, `.github/workflows/`, `.githooks/`
 
 Always run the local gate before pushing or merging (hard-enforced by local hooks):
 
@@ -73,3 +73,5 @@ Refactoring taste (for both working agent and independent structure reviewer):
 - Keep pure logic strictly separated from I/O glue.
 - Prefer clean structural splits over minimal-diff glue patches.
 - Inside an isolated domain whose external contract stays unchanged, make local refactoring decisions autonomously; pause to discuss with Lia when a new feature grows an independent business surface or a module starts mixing unrelated responsibilities.
+- Do not pursue structural symmetry across domains or split cohesive files by line count; only promote a domain into a multi-file package when it holds genuinely independent subsystems — small domains should stay 1–2 flat files.
+- In tests, prefer parameter injection or mocking at true external I/O boundaries (e.g. `urllib.request.urlopen`, `config.load`) rather than hardcoding `patch(...)` paths through internal domain submodules.

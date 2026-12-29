@@ -476,6 +476,7 @@ class ArchitectureInvariantsContractTest(unittest.TestCase):
     def test_pure_core_has_no_io_or_infra_imports(self) -> None:
         local_mods = _top_level_src_modules()
         forbidden_local = FORBIDDEN_PURE_LOCAL_IMPORTS | ORCHESTRATORS | set(MODULE_TO_DOMAIN)
+        allowed_pure_files = PURE_SUBMODULES | {f"{m}.py" for m in PURE_CORE} | {"config.py"}
         targets: list[Path] = []
         for mod in sorted(PURE_CORE):
             p = SRC_DIR / f"{mod}.py"
@@ -485,6 +486,16 @@ class ArchitectureInvariantsContractTest(unittest.TestCase):
             p = SRC_DIR / rel_sub
             if p.exists():
                 targets.append(p)
+
+        def _is_allowed_rel_target(target_base: Path) -> bool:
+            for candidate in (target_base.with_suffix(".py"), target_base / "__init__.py"):
+                try:
+                    rel_posix = candidate.resolve().relative_to(SRC_DIR.resolve()).as_posix()
+                except ValueError:
+                    continue
+                if rel_posix in allowed_pure_files:
+                    return True
+            return False
 
         violations: list[str] = []
         for py_file in targets:
@@ -496,6 +507,23 @@ class ArchitectureInvariantsContractTest(unittest.TestCase):
                     tops = [alias.name.split(".")[0] for alias in node.names]
                 elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
                     tops = [node.module.split(".")[0]]
+                elif isinstance(node, ast.ImportFrom) and node.level > 0:
+                    base_dir = py_file.parent
+                    for _ in range(node.level - 1):
+                        base_dir = base_dir.parent
+                    dots = "." * node.level
+                    if node.module:
+                        target_base = base_dir.joinpath(*node.module.split("."))
+                        if not _is_allowed_rel_target(target_base):
+                            violations.append(
+                                f"{rel} (PURE) relative-imports non-pure module {dots}{node.module}"
+                            )
+                    else:
+                        for alias in node.names:
+                            if not _is_allowed_rel_target(base_dir / alias.name):
+                                violations.append(
+                                    f"{rel} (PURE) relative-imports non-pure module {dots}{alias.name}"
+                                )
                 for top in tops:
                     if top in FORBIDDEN_PURE_IO_IMPORTS:
                         violations.append(f"{rel} (PURE) imports forbidden I/O module {top}")
@@ -548,7 +576,7 @@ class ArchitectureInvariantsContractTest(unittest.TestCase):
         """Code outside src/runtime_inject/ must import runtime_inject only, never submodules."""
         ri_dir = (SRC_DIR / "runtime_inject").resolve()
         violations: list[str] = []
-        scan_roots = [SRC_DIR, ROOT / "bin"]
+        scan_roots = [SRC_DIR, ROOT / "bin", ROOT / "scripts"]
         for root in scan_roots:
             for py_file in sorted(root.rglob("*.py")):
                 if ri_dir in py_file.resolve().parents:
@@ -677,12 +705,12 @@ class ArchitectureInvariantsContractTest(unittest.TestCase):
             self.skipTest("not a git checkout")
 
         proc = subprocess.run(
-            ["git", "-C", str(ROOT), "ls-files"],
+            ["git", "-C", str(ROOT), "ls-files", "--cached", "--others", "--exclude-standard"],
             capture_output=True,
             text=True,
             check=True,
         )
-        tracked = [line for line in proc.stdout.splitlines() if line.strip()]
+        tracked = sorted({line for line in proc.stdout.splitlines() if line.strip()})
 
         forbidden_exact = {
             ".env",
