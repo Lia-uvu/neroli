@@ -48,3 +48,27 @@ python3 scripts/check_gate.py --stamp-verify --note "<summary>"
 ```
 
 `scripts/check_gate.py --check-ready` verifies both the gate pass stamp and (when red-zone files changed) the independent Verify stamp.
+
+## 4. Base Capabilities Index
+
+Pointing only — inspect each module's `__all__` and top signatures directly rather than copying APIs here:
+
+| Need | Module | Key constraint |
+|---|---|---|
+| SQLite connection & jieba query tokenization | `src/db.py` | Read-only consumers open `mode=ro` + `PRAGMA query_only=ON` |
+| Room visibility SQL / card redaction | `src/policy.py` | Never hand-write visibility SQL |
+| Settings & room config | `src/config.py` | Never commit local config or secrets |
+| LLM API calls & model profiles | `src/model.py` | Keep all calls audited |
+| Keyword / hybrid card search | `src/retrieval/search.py` | Always pass `policy.View` |
+| Yes/No log-odds scoring | `src/salience_core.py` | Pure function, zero I/O |
+
+## 5. Isolated Business Domains & Refactoring Taste
+
+Business domains are the isolation boundaries (max 2 levels: top-level domain package + flat internal modules). External callers import only the domain's `__init__.py` public surface; cross-domain boundaries are enforced by `tests/contracts/test_architecture_invariants.py`.
+
+Refactoring taste (for both working agent and independent structure reviewer):
+- Trade off persistence vs on-the-fly computation by long-term total cost and evolution consequences, not rigid dogma.
+- New concepts with independent state, algorithms, or dataflow get their own module instead of appending to an already-large file.
+- Keep pure logic strictly separated from I/O glue.
+- Prefer clean structural splits over minimal-diff glue patches.
+- Inside an isolated domain whose external contract stays unchanged, make local refactoring decisions autonomously; pause to discuss with Lia when a new feature grows an independent business surface or a module starts mixing unrelated responsibilities.

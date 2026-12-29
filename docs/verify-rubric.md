@@ -27,3 +27,14 @@ This read-only Verify pass exists solely to catch the **4 orthogonal blind spots
 - **REAL ISSUES** *(blocks `--stamp-verify`)*: concise bullets with `file:line` and concrete evidence
 - **MINOR NOTES** *(non-blocking)*: optional observations worth knowing
 - **Blind-Spot Status**: one short line per item 1–4
+
+## Isolated Domain Structure Review
+
+Used by an independent read-only Reviewer inspecting a single domain/isolated package (e.g. `src/runtime_inject/`). Check 4 things:
+
+1. **Responsibility purity**: no unrelated concerns piled into one file; independent state/algorithms/dataflow live in their own modules.
+2. **Reuse over duplication**: no copy-pasted helpers or reinvented base capabilities listed in `AGENTS.md`.
+3. **Refactoring taste**: matches `AGENTS.md` §5 (cost/evolution trade-off, pure logic separated from I/O glue, clean splits over glue patches).
+4. **Boundary integrity**: no stealth coupling bypassing the domain's `__init__.py` public surface.
+
+Output: `PASS` or `REFACTOR NEEDED`, followed by concise `file`-level prescriptions.
