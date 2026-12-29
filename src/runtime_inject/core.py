@@ -58,13 +58,15 @@ GATE_SYSTEM_PROMPT = (
 )
 
 JEV_SYSTEM_PROMPT = (
-    "You are a strict relevance gate for implicit historical memory recall "
-    "(unknown unknowns). The preceding chat turns provide the recent ongoing "
-    "conversation context (both user and assistant messages). The final user "
-    "turn appends ONE candidate historical memory card.\n"
-    "Judge whether this card contains a concrete forgotten precedent, prior "
-    "decision, or non-obvious blind spot directly relevant to the ongoing "
-    "conversation as a whole (not just a passing keyword match).\n"
+    "You are a relevance gate for implicit historical memory recall. "
+    "The preceding chat turns provide the recent ongoing conversation "
+    "context (both user and assistant messages). The final user turn "
+    "appends a candidate historical memory card.\n"
+    "Judge whether this card provides useful background context for the "
+    "ongoing conversation as a whole that would meaningfully inform the "
+    "response or save the user from re-explaining.\n"
+    "Reply No if it is merely a passing keyword match, generic small "
+    "talk, or only tangentially related.\n"
     "Reply with ONLY Yes or No."
 )
 
@@ -1136,9 +1138,9 @@ def build_jev_card_messages(
     """Build shared-prefix single-card Yes/No prompt for Jev log-odds gating."""
     card_block = (
         f"---\nCandidate memory card:\n{_format_candidate_card(candidate)}\n\n"
-        "Does this historical memory card contain a concrete forgotten precedent, "
-        "prior decision, or non-obvious blind spot directly relevant to the "
-        "ongoing conversation above? Reply with ONLY Yes or No."
+        "Does this historical memory card provide useful background context for "
+        "the ongoing conversation above that would meaningfully inform the "
+        "response or save the user from re-explaining? Reply with ONLY Yes or No."
     )
     chat_turns = _append_to_last_user_turn(
         _normalize_chat_turns(context_messages, msg_max_chars),
