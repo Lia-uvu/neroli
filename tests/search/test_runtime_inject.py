@@ -29,11 +29,11 @@ from runtime_inject import (  # noqa: E402
     main as runtime_main,
     run_runtime_inject,
 )
-from runtime_inject.cooc import (  # noqa: E402
-    CooccurrenceCache,
-    build_cooccurrence_index,
-    expand_cooccurrence_terms,
-    load_cooccurrence_index,
+from runtime_inject.tree_index import (  # noqa: E402
+    LeafClusterCache,
+    build_leaf_cluster_index,
+    load_leaf_cluster_index,
+    score_leaf_clusters,
 )
 from runtime_inject.daemon import RuntimeDaemonServer  # noqa: E402
 from runtime_inject.gate import call_gate_api, score_candidates_jev  # noqa: E402
@@ -63,6 +63,7 @@ from runtime_inject.core import (  # noqa: E402
     format_pointer_block,
     format_recent_context_block,
     format_room_context_block,
+    fuse_rrf_candidates,
     fuse_window_candidates,
     merge_activated_candidates,
     merge_current_user_message,
@@ -2431,7 +2432,7 @@ class TestSpreadingActivationIntegration(unittest.TestCase):
         self.assertEqual(r3.reason, "no_candidates")
 
 
-class TestCooccurrenceExpansion(unittest.TestCase):
+class TestLeafClusterTreeIndex(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
         self.tmp = Path(self._td.name)
@@ -2449,7 +2450,10 @@ class TestCooccurrenceExpansion(unittest.TestCase):
         headline: str,
         share: str,
         private: str = "",
-        tags: list[str] = (),
+        tags: Sequence[str] = (),
+        cluster_id: str | None = None,
+        is_key: int = 0,
+        salience: float = 0.0,
         ts: str = "2026-10-10T10:00:00Z",
     ) -> None:
         conn.execute(
@@ -2476,218 +2480,318 @@ class TestCooccurrenceExpansion(unittest.TestCase):
                 "INSERT INTO card_tags (card_id, tag) VALUES (?, ?)",
                 (cid, tag),
             )
+        if cluster_id is not None:
+            conn.execute(
+                "INSERT INTO cluster_members (card_id, cluster_id, role) VALUES (?, ?, 'primary')",
+                (cid, cluster_id),
+            )
+            conn.execute(
+                "INSERT INTO card_salience (card_id, salience, is_key) VALUES (?, ?, ?)",
+                (cid, salience, is_key),
+            )
 
-    def test_build_index_filters_noise_stop_and_generic_and_maps_aliases(self) -> None:
-        rows: list[tuple[str, str]] = [
-            ("c1", "黑魔"),
-            ("c1", "ff14"),
-            ("c1", "日常"),
-            ("c1", "偶发词"),
-            ("c2", "黑魔法师"),
-            ("c2", "ff14"),
-            ("c2", "日常"),
+    def _insert_cluster(
+        self,
+        conn: sqlite3.Connection,
+        cluster_id: str,
+        parent_cluster_id: str | None,
+        level: int,
+        summary: str = "",
+    ) -> None:
+        conn.execute(
+            "INSERT INTO clusters (cluster_id, summary, parent_cluster_id, level) VALUES (?, ?, ?, ?)",
+            (cluster_id, summary, parent_cluster_id, level),
+        )
+
+    def test_build_index_gates_dedups_filters_generic_and_blocks_l1(self) -> None:
+        # Hierarchy:
+        #   root (L1) -> branch (L2) -> sub (L3) -> leaf_a (L4), leaf_b (L4)
+        #   root (L1) -> leaf_l2 (L2)
+        meta = [
+            ("root", None, 1),
+            ("branch", "root", 2),
+            ("sub", "branch", 3),
+            ("leaf_a", "sub", 4),
+            ("leaf_b", "sub", 4),
+            ("leaf_l2", "root", 2),
         ]
-        # Make "泛用词" appear in >20 cards so it exceeds df_cap=max(20, int(0.15*n_cards))
-        for i in range(3, 28):
-            cid = f"c{i}"
-            rows.append((cid, "泛用词"))
-            rows.append((cid, "日常"))
-            if i == 3:
-                rows.append((cid, "黑魔"))
-        alias_rows = [("黑魔", "黑魔法师")]
-        idx = build_cooccurrence_index(
-            rows,
-            alias_rows,
-            n_cards=30,
-            stop_terms={"日常"},
-            min_count=2,
-            generic_frac=0.15,
-        )
-        self.assertEqual(idx.alias_to_canonical.get("黑魔"), "黑魔法师")
-        self.assertIn("黑魔法师", idx.neighbors)
-        nbr_names = [t for t, _ in idx.neighbors["黑魔法师"]]
-        self.assertIn("ff14", nbr_names)
-        self.assertNotIn("日常", nbr_names)
-        self.assertNotIn("偶发词", nbr_names)
-        self.assertNotIn("泛用词", nbr_names)
+        # leaf_a has 2 cards: card c1 has BOTH alias "黑魔" and canon "黑魔法师" -> dedups to cnt=1, ratio=0.5 >= 0.25 (kept!)
+        # leaf_big has 10 cards: "偶发词" appears in 1 card -> cnt=1 < 2 and ratio=0.1 < 0.25 (dropped!)
+        # "日常" is stop term (dropped!)
+        # "泛用词" appears in 25 leaves (> max(20, 0.25*N)) -> generic (dropped!)
+        meta.extend((f"g{i}", "root", 2) for i in range(25))
+        meta.append(("leaf_big", "branch", 3))
 
-    def test_expand_cooccurrence_terms_direct_bigram_and_disabled(self) -> None:
-        idx = build_cooccurrence_index(
-            [
-                ("c1", "冻疮"), ("c1", "喜辽妥"), ("c1", "暖宝宝"),
-                ("c2", "冻疮"), ("c2", "喜辽妥"),
-                ("c3", "黑魔法师"), ("c3", "轻锐小队"),
-                ("c4", "黑魔"), ("c4", "轻锐小队"),
-            ],
+        cluster_cards: list[tuple[str, str]] = [
+            ("leaf_a", "c1"),
+            ("leaf_a", "c2"),
+            ("leaf_b", "c3"),
+            ("leaf_l2", "c4"),
+        ]
+        cluster_terms: list[tuple[str, str, str]] = [
+            ("leaf_a", "c1", "黑魔"),
+            ("leaf_a", "c1", "黑魔法师"),
+            ("leaf_a", "c1", "日常"),
+            ("leaf_a", "c2", "ff14"),
+            ("leaf_a", "c1", "ff14"),
+            ("leaf_b", "c3", "ff14"),
+            ("leaf_l2", "c4", "单独词"),
+        ]
+        for i in range(10):
+            cid = f"big_{i}"
+            cluster_cards.append(("leaf_big", cid))
+            cluster_terms.append(("leaf_big", cid, "泛用词"))
+            if i == 0:
+                cluster_terms.append(("leaf_big", cid, "偶发词"))
+            if i < 2:
+                cluster_terms.append(("leaf_big", cid, "够次数"))
+        for i in range(25):
+            cl = f"g{i}"
+            cluster_cards.append((cl, f"gc{i}"))
+            cluster_terms.append((cl, f"gc{i}", "泛用词"))
+
+        idx = build_leaf_cluster_index(
+            cluster_cards,
+            cluster_terms,
+            meta,
             alias_rows=[("黑魔", "黑魔法师")],
-            n_cards=10,
-            min_count=2,
+            stop_terms={"日常"},
+            min_term_count=2,
+            min_term_ratio=0.25,
+            generic_frac=0.25,
         )
-        # Direct match excludes already-present term.
-        exp_direct = expand_cooccurrence_terms(
-            idx, ["冻疮", "喜辽妥", "好痒"], raw_text="冻疮涂了喜辽妥还是好痒", max_terms=3
-        )
-        self.assertEqual(exp_direct, [])
+        # Dedup check: 黑魔法师 count in leaf_a must be 1, not 2.
+        la_entry = [e for e in idx.postings["黑魔法师"] if e[0] == "leaf_a"]
+        self.assertEqual(len(la_entry), 1)
+        self.assertEqual(la_entry[0][1], 1)
 
-        exp_single = expand_cooccurrence_terms(
-            idx, ["冻疮", "好痒"], raw_text="冻疮好痒", max_terms=3
-        )
-        self.assertEqual([t for t, _ in exp_single], ["喜辽妥"])
+        # Gate check: 够次数 (cnt=2 in 10 cards, ratio=0.2) kept; 偶发词 (cnt=1, ratio=0.1) dropped.
+        self.assertIn("够次数", idx.postings)
+        self.assertNotIn("偶发词", idx.postings)
+        self.assertNotIn("日常", idx.postings)
+        self.assertNotIn("泛用词", idx.postings)
 
-        # Adjacent 2-gram fallback when tokenizer splits "黑魔" into ["黑", "魔"].
-        exp_bigram = expand_cooccurrence_terms(
-            idx, ["我", "玩", "黑", "魔"], raw_text="我玩黑魔", max_terms=3
-        )
-        exp_terms = [t for t, _ in exp_bigram]
-        self.assertIn("黑魔法师", exp_terms)
-        self.assertIn("轻锐小队", exp_terms)
-        self.assertEqual(exp_terms[0], "黑魔法师")
+        # Level-1 cluster MUST NEVER be in parent_children.
+        self.assertNotIn("root", idx.parent_children)
+        self.assertIn("sub", idx.parent_children)
+        self.assertEqual(idx.parent_children["sub"], ("leaf_a", "leaf_b"))
+        self.assertIn("branch", idx.parent_children)
+        self.assertEqual(idx.parent_children["branch"], ("leaf_a", "leaf_b", "leaf_big"))
+        self.assertIsNone(idx.leaves["leaf_l2"].l2_ancestor_id)
 
-        # max_terms=0 disables expansion.
+    def test_score_leaf_clusters_resonance_mute_and_l2_sibling_expansion(self) -> None:
+        # Build hierarchy:
+        #   root (L1) -> b_eval (L2) -> l_f1 (L3), l_f2 (L3), l_piv (L3)
+        #   root (L1) -> b_life (L2) -> l_bath (L3)
+        meta = [
+            ("root", None, 1),
+            ("b_eval", "root", 2),
+            ("l_f1", "b_eval", 3),
+            ("l_f2", "b_eval", 3),
+            ("l_piv", "b_eval", 3),
+            ("b_life", "root", 2),
+            ("l_bath", "b_life", 3),
+            ("l_muted", "b_eval", 3),
+        ]
+        # Add filler clusters so IDF is meaningfully > 1.
+        meta.extend((f"fill_{i}", "root", 2) for i in range(12))
+
+        cards: list[tuple[str, str]] = []
+        terms: list[tuple[str, str, str]] = []
+        for cl, tags, n in [
+            ("l_f1", ["fellowship", "英语", "考试"], 4),
+            ("l_f2", ["fellowship", "申请"], 4),
+            ("l_piv", ["pivotal", "rl"], 3),
+            ("l_muted", ["fellowship", "英语"], 3),
+            ("l_bath", ["洗澡", "热水器"], 4),
+        ]:
+            for i in range(n):
+                cid = f"{cl}_{i}"
+                cards.append((cl, cid))
+                for t in tags:
+                    terms.append((cl, cid, t))
+        for i in range(12):
+            cl = f"fill_{i}"
+            cards.append((cl, f"{cl}_0"))
+            terms.append((cl, f"{cl}_0", f"topic_{i}"))
+
+        idx = build_leaf_cluster_index(cards, terms, meta, min_term_count=2, min_term_ratio=0.25)
+
+        # Multi-term resonance + sibling expansion: fellowship hits l_f1 and l_f2 under b_eval (L2)
+        # -> l_piv (sibling under b_eval) gets expanded with decay, while l_muted is excluded.
+        scored = score_leaf_clusters(
+            idx,
+            [(["洗澡", "fellowship", "英语", "考试"], 1.0)],
+            muted_cluster_ids={"l_muted"},
+            min_score=1.5,
+            top_clusters=4,
+            sibling_decay=0.5,
+        )
+        scored_ids = [cid for cid, _ in scored]
+        self.assertEqual(scored_ids[0], "l_f1")
+        self.assertNotIn("l_muted", scored_ids)
+        self.assertIn("l_piv", scored_ids)
+        # l_f1 (3 matched terms) must strictly outrank l_bath (1 matched term).
+        score_map = dict(scored)
+        self.assertGreater(score_map["l_f1"], score_map.get("l_bath", 0.0))
+
+        # High min_score filters weak hits cleanly.
         self.assertEqual(
-            expand_cooccurrence_terms(idx, ["冻疮"], raw_text="冻疮", max_terms=0),
+            score_leaf_clusters(idx, [(["洗澡"], 1.0)], min_score=999.0, top_clusters=4),
             [],
         )
 
-    def test_privacy_isolation_and_turn1_recall(self) -> None:
+    def test_fuse_rrf_candidates_dual_fallback_resonance_and_scale(self) -> None:
+        a = _cand("a", cluster_id="", score=10.0)
+        b = _cand("b", cluster_id="c2", score=9.0)
+        c = _cand("c", cluster_id="c3", score=8.0)
+        d = _cand("d", cluster_id="c4", score=7.0)
+        a_tree = RuntimeCandidate(
+            card_id="a", timestamp=a.timestamp, headline=a.headline, room=a.room,
+            cluster_id="c1", score=5.0, tags="t1",
+        )
+        # Card 'a' appears in both lists -> resonance beats rank-0 of single list.
+        fused = fuse_rrf_candidates(
+            [(1.2, [c, a_tree]), (1.0, [a, b, d])],
+            k=10,
+            limit=3,
+        )
+        self.assertEqual([x.card_id for x in fused], ["a", "c", "b"])
+        self.assertEqual(fused[0].cluster_id, "c1")
+        self.assertEqual(fused[0].tags, "t1")
+        # Scale check: rank-0 single-list weight (1.2) exceeds momentum_base_score (0.65).
+        single = fuse_rrf_candidates([(1.2, [c]), (1.0, [])], k=10, limit=5)
+        self.assertEqual([x.card_id for x in single], ["c"])
+        self.assertAlmostEqual(single[0].score, 1.2, places=6)
+        self.assertGreater(single[0].score, RuntimeConfig().momentum_base_score)
+
+    def test_privacy_isolation_and_turn1_tree_rrf_recall(self) -> None:
         conn = db.connect(self.db_path)
         try:
-            # Room A shared co-occurrence: 冻疮 <-> 喜辽妥 (2 cards)
+            self._insert_cluster(conn, "root", None, 1, "root")
+            self._insert_cluster(conn, "b_eval", "root", 2, "eval")
+            self._insert_cluster(conn, "l_fellow", "b_eval", 3, "fellowship")
+            self._insert_cluster(conn, "l_lasr", "b_eval", 3, "lasr")
+            self._insert_cluster(conn, "l_b_priv", "root", 2, "b_priv")
+
+            # Room A fellowship cluster (two cards with 'fellowship' + '英语')
             self._insert_card(
-                conn, "a_co1", room="room-a", headline="冬天记录一", share="天气冷长了冻疮", tags=["冻疮", "喜辽妥"]
+                conn, "a_f1", room="room-a", headline="申请记录", share="讨论了申请节奏",
+                tags=["fellowship", "英语"], cluster_id="l_fellow", is_key=1, salience=5.0,
             )
             self._insert_card(
-                conn, "a_co2", room="room-a", headline="冬天记录二", share="去年也是冻疮", tags=["冻疮", "喜辽妥"]
+                conn, "a_f2", room="room-a", headline="口语复盘", share="准备面试材料",
+                tags=["fellowship", "英语"], cluster_id="l_fellow", is_key=0, salience=1.0,
             )
-            # Target card mentions ONLY 喜辽妥 (no 冻疮 literal anywhere)
+            # Room A lasr sibling cluster under same L2 b_eval (NO literal 'fellowship'!)
             self._insert_card(
-                conn, "a_target", room="room-a", headline="药膏备忘", share="涂了 喜辽妥 确实有用", tags=["喜辽妥"]
-            )
-            # Room B PRIVATE cards (share='') create secret co-occurrence: 冻疮 <-> 秘密药膏
-            self._insert_card(
-                conn, "b_priv1", room="room-b", headline="B房私事一", share="", private="私密冻疮记录", tags=["冻疮", "秘密药膏"]
+                conn, "a_lasr_key", room="room-a", headline="LASR考场", share="当时题太紧没写完",
+                tags=["fellowship", "lasr"], cluster_id="l_lasr", is_key=1, salience=6.0,
             )
             self._insert_card(
-                conn, "b_priv2", room="room-b", headline="B房私事二", share="", private="私密冻疮二", tags=["冻疮", "秘密药膏"]
+                conn, "a_lasr_2", room="room-a", headline="LASR复盘", share="复盘时间分配",
+                tags=["fellowship", "lasr"], cluster_id="l_lasr", is_key=0, salience=2.0,
             )
-            # Even if room-a had a card with "秘密药膏", room-b private tags must NOT bridge it.
+            # Room B private cards must NOT leak into room-a's index.
             self._insert_card(
-                conn, "a_secret_target", room="room-a", headline="无关笔记", share="这里提到秘密药膏", tags=["杂项"]
+                conn, "b_p1", room="room-b", headline="B私事1", share="",
+                private="私密", tags=["fellowship", "秘密词"], cluster_id="l_b_priv", is_key=1,
+            )
+            self._insert_card(
+                conn, "b_p2", room="room-b", headline="B私事2", share="",
+                private="私密", tags=["fellowship", "秘密词"], cluster_id="l_b_priv", is_key=1,
             )
             conn.commit()
         finally:
             conn.close()
 
-        # Verify load_cooccurrence_index isolates room-b private cards.
         ro = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
         try:
-            idx_a = load_cooccurrence_index(ro, policy.parse_view("room-a"), min_count=2)
-            idx_b = load_cooccurrence_index(ro, policy.parse_view("room-b"), min_count=2)
+            idx_a = load_leaf_cluster_index(ro, policy.parse_view("room-a"))
+            idx_b = load_leaf_cluster_index(ro, policy.parse_view("room-b"))
         finally:
             ro.close()
 
-        nbrs_a = [t for t, _ in idx_a.neighbors.get("冻疮", ())]
-        self.assertIn("喜辽妥", nbrs_a)
-        self.assertNotIn("秘密药膏", nbrs_a)
-        nbrs_b = [t for t, _ in idx_b.neighbors.get("冻疮", ())]
-        self.assertIn("秘密药膏", nbrs_b)
+        self.assertIn("l_fellow", idx_a.leaves)
+        self.assertNotIn("l_b_priv", idx_a.leaves)
+        self.assertNotIn("秘密词", idx_a.postings)
+        self.assertIn("秘密词", idx_b.postings)
 
-        cfg_on = config.Config(
+        self.assertEqual(RuntimeConfig().candidate_limit, 8)
+
+        cfg_tree = config.Config(
             rooms=(config.RoomConfig(name="room-a", outputs=("runtime_inject",)),),
             settings={
                 "runtime_inject": {
                     "enabled": True,
-                    "candidate_limit": 6,
-                    "max_inject": 6,
-                    "cooc_expand_top_k": 3,
-                    "cooc_min_count": 2,
-                    "cooc_weight_decay": 0.45,
+                    "candidate_limit": 8,
+                    "max_inject": 4,
+                    "tree_enabled": True,
+                    "tree_min_score": 0.5,
                 }
             },
         )
-        cfg_off = config.Config(
-            rooms=(config.RoomConfig(name="room-a", outputs=("runtime_inject",)),),
-            settings={
-                "runtime_inject": {
-                    "enabled": True,
-                    "candidate_limit": 6,
-                    "max_inject": 6,
-                    "cooc_expand_top_k": 0,
-                }
-            },
-        )
-
-        state_on = self.tmp / "state_on.json"
-        r_on = run_runtime_inject(
-            "冻疮好痒",
+        res = run_runtime_inject(
+            "英语好差fellowship考伤了",
             "room-a",
             db_path=self.db_path,
-            state_file=state_on,
-            conversation_id="conv-cooc-on",
-            cfg_override=cfg_on,
+            state_file=self.tmp / "state_tree.json",
+            conversation_id="conv-tree-on",
+            cfg_override=cfg_tree,
             no_llm=True,
-            log_path=self.tmp / "cooc.log",
+            log_path=self.tmp / "tree.log",
         )
-        self.assertIn("a_target", r_on.selected_ids)
-        self.assertNotIn("a_secret_target", r_on.selected_ids)
+        self.assertIn("a_f1", res.selected_ids)
+        self.assertIn("a_lasr_key", res.selected_ids)
+        self.assertNotIn("b_p1", res.selected_ids)
 
-        state_off = self.tmp / "state_off.json"
-        r_off = run_runtime_inject(
-            "冻疮好痒",
-            "room-a",
-            db_path=self.db_path,
-            state_file=state_off,
-            conversation_id="conv-cooc-off",
-            cfg_override=cfg_off,
-            no_llm=True,
-            log_path=self.tmp / "cooc.log",
-        )
-        self.assertNotIn("a_target", r_off.selected_ids)
-
-    def test_cooccurrence_cache_reuses_and_invalidates_on_db_change(self) -> None:
+    def test_leaf_cluster_cache_reuses_and_invalidates_on_db_change(self) -> None:
         conn = db.connect(self.db_path)
         try:
-            self._insert_card(conn, "c1", room="room-a", headline="h1", share="s1", tags=["甲词", "乙词"])
-            self._insert_card(conn, "c2", room="room-a", headline="h2", share="s2", tags=["甲词", "乙词"])
+            self._insert_cluster(conn, "root", None, 1, "root")
+            self._insert_cluster(conn, "l1", "root", 2, "l1")
+            self._insert_card(conn, "c1", room="room-a", headline="h1", share="s1", tags=["甲词", "乙词"], cluster_id="l1")
+            self._insert_card(conn, "c2", room="room-a", headline="h2", share="s2", tags=["甲词", "乙词"], cluster_id="l1")
             conn.commit()
         finally:
             conn.close()
 
-        cache = CooccurrenceCache()
+        cache = LeafClusterCache()
         view = policy.parse_view("room-a")
         ro = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
         try:
-            with patch("runtime_inject.cooc.load_cooccurrence_index", wraps=load_cooccurrence_index) as spy:
-                idx1 = cache.get(ro, self.db_path, view, min_count=2, generic_frac=0.15)
-                idx2 = cache.get(ro, self.db_path, view, min_count=2, generic_frac=0.15)
+            with patch("runtime_inject.tree_index.load_leaf_cluster_index", wraps=load_leaf_cluster_index) as spy:
+                idx1 = cache.get(ro, self.db_path, view)
+                idx2 = cache.get(ro, self.db_path, view)
                 self.assertEqual(spy.call_count, 1)
                 self.assertIs(idx1, idx2)
         finally:
             ro.close()
 
-        # Modify DB to invalidate cache.
         rw = db.connect(self.db_path)
         try:
-            self._insert_card(rw, "c3", room="room-a", headline="h3", share="s3", tags=["甲词", "丙词"])
-            self._insert_card(rw, "c4", room="room-a", headline="h4", share="s4", tags=["甲词", "丙词"])
+            self._insert_card(rw, "c3", room="room-a", headline="h3", share="s3", tags=["丙词"], cluster_id="l1")
+            self._insert_card(rw, "c4", room="room-a", headline="h4", share="s4", tags=["丙词"], cluster_id="l1")
             rw.commit()
         finally:
             rw.close()
 
         ro = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
         try:
-            with patch("runtime_inject.cooc.load_cooccurrence_index", wraps=load_cooccurrence_index) as spy:
-                idx3 = cache.get(ro, self.db_path, view, min_count=2, generic_frac=0.15)
+            with patch("runtime_inject.tree_index.load_leaf_cluster_index", wraps=load_leaf_cluster_index) as spy:
+                idx3 = cache.get(ro, self.db_path, view)
                 self.assertEqual(spy.call_count, 1)
-                self.assertIn("丙词", [t for t, _ in idx3.neighbors.get("甲词", ())])
+                self.assertIn("丙词", idx3.postings)
         finally:
             ro.close()
 
-    def test_daemon_server_wires_cooc_cache(self) -> None:
+    def test_daemon_server_wires_tree_cache(self) -> None:
         conn = db.connect(self.db_path)
         try:
-            self._insert_card(conn, "d1", room="room-a", headline="h1", share="冻疮", tags=["冻疮", "喜辽妥"])
-            self._insert_card(conn, "d2", room="room-a", headline="h2", share="冻疮", tags=["冻疮", "喜辽妥"])
+            self._insert_cluster(conn, "root", None, 1, "root")
+            self._insert_cluster(conn, "l1", "root", 2, "l1")
+            self._insert_card(conn, "d1", room="room-a", headline="h1", share="冻疮", tags=["冻疮", "喜辽妥"], cluster_id="l1")
+            self._insert_card(conn, "d2", room="room-a", headline="h2", share="冻疮", tags=["冻疮", "喜辽妥"], cluster_id="l1")
             conn.commit()
         finally:
             conn.close()
@@ -2695,7 +2799,7 @@ class TestCooccurrenceExpansion(unittest.TestCase):
         sock_path = self.tmp / "rt.sock"
         cfg = config.Config(
             rooms=(config.RoomConfig(name="room-a", outputs=("runtime_inject",)),),
-            settings={"runtime_inject": {"enabled": True, "cooc_expand_top_k": 3}},
+            settings={"runtime_inject": {"enabled": True, "tree_enabled": True}},
         )
         server = RuntimeDaemonServer(
             socket_path=sock_path,
@@ -2704,22 +2808,18 @@ class TestCooccurrenceExpansion(unittest.TestCase):
             log_path=self.tmp / "daemon.log",
         )
         try:
-            self.assertIsInstance(server.cooc_cache, CooccurrenceCache)
-            server.cooc_cache.warm_up(
+            self.assertIsInstance(server.tree_cache, LeafClusterCache)
+            server.tree_cache.warm_up(
                 self.db_path,
                 [policy.parse_view("room-a")],
                 opener=lambda p: sqlite3.connect(f"file:{p}?mode=ro", uri=True),
-                min_count=2,
-                generic_frac=0.15,
             )
             ro = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
             try:
-                with patch("runtime_inject.cooc.load_cooccurrence_index") as spy:
-                    idx = server.cooc_cache.get(
-                        ro, self.db_path, policy.parse_view("room-a"), min_count=2, generic_frac=0.15
-                    )
+                with patch("runtime_inject.tree_index.load_leaf_cluster_index") as spy:
+                    idx = server.tree_cache.get(ro, self.db_path, policy.parse_view("room-a"))
                     spy.assert_not_called()
-                    self.assertIn("喜辽妥", [t for t, _ in idx.neighbors.get("冻疮", ())])
+                    self.assertIn("喜辽妥", idx.postings)
             finally:
                 ro.close()
         finally:

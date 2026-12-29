@@ -95,7 +95,7 @@ class RuntimeConfig:
     timeout_seconds: float = 2.5
     max_tokens: int = 80
     max_inject: int = 2
-    candidate_limit: int = 6
+    candidate_limit: int = 8
     debounce_top_k: int = 5
     debounce_top_slots: int = 2
     cooldown_turns: int = 0
@@ -123,10 +123,17 @@ class RuntimeConfig:
     momentum_decay: float = 0.65
     momentum_base_score: float = 0.65
     momentum_cluster_anchors: int = 2
-    cooc_expand_top_k: int = 3
-    cooc_min_count: int = 2
-    cooc_generic_frac: float = 0.15
-    cooc_weight_decay: float = 0.45
+    tree_enabled: bool = True
+    tree_top_clusters: int = 4
+    tree_cards_per_cluster: int = 2
+    tree_min_term_count: int = 2
+    tree_min_term_ratio: float = 0.25
+    tree_generic_frac: float = 0.25
+    tree_min_score: float = 1.5
+    tree_sibling_decay: float = 0.5
+    tree_rrf_weight: float = 1.2
+    fts_rrf_weight: float = 1.0
+    rrf_k: int = 10
     muted_cards_file: str = ""
     structure_file: str = ""
 
@@ -361,25 +368,45 @@ def parse_runtime_config(settings: dict[str, Any]) -> RuntimeConfig:
         momentum_cluster_anchors=_int(
             "momentum_cluster_anchors", defaults.momentum_cluster_anchors, minimum=0
         ),
-        cooc_expand_top_k=_int(
-            "cooc_expand_top_k", defaults.cooc_expand_top_k, minimum=0
+        tree_enabled=_bool("tree_enabled", defaults.tree_enabled),
+        tree_top_clusters=_int(
+            "tree_top_clusters", defaults.tree_top_clusters, minimum=0
         ),
-        cooc_min_count=_int(
-            "cooc_min_count", defaults.cooc_min_count, minimum=1
+        tree_cards_per_cluster=_int(
+            "tree_cards_per_cluster", defaults.tree_cards_per_cluster, minimum=1
         ),
-        cooc_generic_frac=_float(
-            "cooc_generic_frac",
-            defaults.cooc_generic_frac,
+        tree_min_term_count=_int(
+            "tree_min_term_count", defaults.tree_min_term_count, minimum=1
+        ),
+        tree_min_term_ratio=_float(
+            "tree_min_term_ratio",
+            defaults.tree_min_term_ratio,
+            minimum=0.0,
+            maximum=1.0,
+        ),
+        tree_generic_frac=_float(
+            "tree_generic_frac",
+            defaults.tree_generic_frac,
             minimum=0.0,
             maximum=1.0,
             exclusive_min=True,
         ),
-        cooc_weight_decay=_float(
-            "cooc_weight_decay",
-            defaults.cooc_weight_decay,
+        tree_min_score=_float(
+            "tree_min_score", defaults.tree_min_score, minimum=0.0
+        ),
+        tree_sibling_decay=_float(
+            "tree_sibling_decay",
+            defaults.tree_sibling_decay,
             minimum=0.0,
             maximum=1.0,
         ),
+        tree_rrf_weight=_float(
+            "tree_rrf_weight", defaults.tree_rrf_weight, minimum=0.0
+        ),
+        fts_rrf_weight=_float(
+            "fts_rrf_weight", defaults.fts_rrf_weight, minimum=0.0
+        ),
+        rrf_k=_int("rrf_k", defaults.rrf_k, minimum=1),
         muted_cards_file=muted_cards_file,
         structure_file=structure_file,
     )
@@ -509,6 +536,77 @@ def fuse_window_candidates(
             score=round(scores[cid], 6),
             body=best_meta[cid].body,
             tags=best_meta[cid].tags,
+        )
+        for cid in ranked
+    ]
+
+
+def fuse_rrf_candidates(
+    ranked_lists: Sequence[tuple[float, Sequence[RuntimeCandidate]]],
+    *,
+    k: int = 10,
+    limit: int,
+) -> list[RuntimeCandidate]:
+    """Fuse ranked candidate lists via scaled Reciprocal Rank Fusion.
+
+    Multiplying by ``(k + 1)`` keeps the exact RRF ordering while placing rank-0
+    contributions at ``weight`` (preserving scale compatibility with spreading
+    activation weights like ``momentum_base_score``).
+    """
+    if limit <= 0 or k < 1:
+        return []
+    scores: dict[str, float] = {}
+    meta: dict[str, RuntimeCandidate] = {}
+
+    scale = float(k + 1)
+    for weight, candidates in ranked_lists:
+        if weight <= 0 or not candidates:
+            continue
+        seen_in_list: set[str] = set()
+        rank = 0
+        for cand in candidates:
+            cid = cand.card_id
+            if not cid or cid in seen_in_list:
+                continue
+            seen_in_list.add(cid)
+            scores[cid] = scores.get(cid, 0.0) + weight * (scale / (k + rank + 1.0))
+            rank += 1
+            existing = meta.get(cid)
+            if existing is None:
+                meta[cid] = cand
+            else:
+                merged_cluster = existing.cluster_id or cand.cluster_id
+                merged_body = existing.body or cand.body
+                merged_tags = existing.tags or cand.tags
+                if (
+                    merged_cluster != existing.cluster_id
+                    or merged_body != existing.body
+                    or merged_tags != existing.tags
+                ):
+                    meta[cid] = RuntimeCandidate(
+                        card_id=existing.card_id,
+                        timestamp=existing.timestamp or cand.timestamp,
+                        headline=existing.headline or cand.headline,
+                        room=existing.room or cand.room,
+                        cluster_id=merged_cluster,
+                        score=existing.score,
+                        body=merged_body,
+                        tags=merged_tags,
+                    )
+
+    if not scores:
+        return []
+    ranked = sorted(scores, key=lambda cid: (-round(scores[cid], 9), cid))[:limit]
+    return [
+        RuntimeCandidate(
+            card_id=meta[cid].card_id,
+            timestamp=meta[cid].timestamp,
+            headline=meta[cid].headline,
+            room=meta[cid].room,
+            cluster_id=meta[cid].cluster_id,
+            score=round(scores[cid], 6),
+            body=meta[cid].body,
+            tags=meta[cid].tags,
         )
         for cid in ranked
     ]

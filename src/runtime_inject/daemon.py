@@ -20,10 +20,10 @@ from db import DB
 import policy
 
 from .cli import build_agy_output, parse_agy_hook_payload
-from .cooc import CooccurrenceCache
 from .core import parse_runtime_config
 from .orchestrator import run_runtime_inject
 from .retrieval_io import open_readonly_db
+from .tree_index import LeafClusterCache
 
 DEFAULT_SOCKET_PATH = config.MEMORY / "data" / "runtime-inject.sock"
 
@@ -98,7 +98,7 @@ class _RuntimeRequestHandler(socketserver.StreamRequestHandler):
                 transcript_path=parsed.transcript_path,
                 muted_cards_file=muted_file,
                 cfg_override=server.cfg_override if server.cfg_override is not None else server.cfg_cache.get(),
-                cooc_cache=server.cooc_cache,
+                tree_cache=server.tree_cache,
                 via="daemon",
                 log_path=server.log_path,
             )
@@ -133,7 +133,7 @@ class RuntimeDaemonServer(socketserver.ThreadingUnixStreamServer):
         self.cfg_override = cfg_override
         self.log_path = log_path
         self.cfg_cache = _ConfigCache()
-        self.cooc_cache = CooccurrenceCache()
+        self.tree_cache = LeafClusterCache()
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             if self.socket_path.exists() or self.socket_path.is_symlink():
@@ -171,21 +171,22 @@ def serve_forever(
 ) -> int:
     _warm_up()
     server = RuntimeDaemonServer(socket_path=socket_path, db_path=db_path)
-    # Prime config and co-occurrence caches once before accepting connections.
+    # Prime config and leaf-cluster tree index caches once before accepting connections.
     cfg = server.cfg_cache.get()
     if cfg is not None:
         rt_cfg = parse_runtime_config(cfg.settings)
-        if rt_cfg.cooc_expand_top_k > 0:
+        if rt_cfg.tree_enabled and rt_cfg.tree_top_clusters > 0:
             views = [
                 policy.parse_view(r.name)
                 for r in cfg.rooms
                 if r.has_output("runtime_inject")
             ]
-            server.cooc_cache.warm_up(
+            server.tree_cache.warm_up(
                 server.db_path,
                 views,
-                min_count=rt_cfg.cooc_min_count,
-                generic_frac=rt_cfg.cooc_generic_frac,
+                min_term_count=rt_cfg.tree_min_term_count,
+                min_term_ratio=rt_cfg.tree_min_term_ratio,
+                generic_frac=rt_cfg.tree_generic_frac,
                 opener=open_readonly_db,
             )
 

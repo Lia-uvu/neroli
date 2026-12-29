@@ -1,8 +1,8 @@
 """Runtime pointer-injection pipeline orchestrator for Neroli.
 
-Wires read-only retrieval, co-occurrence expansion, mute filtering, debounce/
-cooldown state transitions, and zero-retry gate API scoring (Jev Yes/No log-odds
-or JSON list) into ``run_runtime_inject``.
+Wires read-only retrieval, in-memory leaf-cluster tree matching, dual-path RRF
+fusion, mute filtering, debounce/cooldown state transitions, and zero-retry gate
+API scoring (Jev Yes/No log-odds or JSON list) into ``run_runtime_inject``.
 """
 from __future__ import annotations
 
@@ -18,11 +18,6 @@ import config
 from db import DB, _jieba_query_exprs
 import policy
 
-from .cooc import (
-    CooccurrenceCache,
-    expand_cooccurrence_terms,
-    load_cooccurrence_index,
-)
 from .core import (
     ContextMessage,
     ConversationLedger,
@@ -37,6 +32,7 @@ from .core import (
     format_pointer_block,
     format_recent_context_block,
     format_room_context_block,
+    fuse_rrf_candidates,
     merge_activated_candidates,
     merge_current_user_message,
     parse_gate_response,
@@ -55,6 +51,7 @@ from .retrieval_io import (
     _hydrate_bodies_and_tags,
     _hydrate_clusters,
     fetch_cluster_top_salience_cards,
+    fetch_leaf_cluster_candidates,
     fetch_recent_context_cards,
     fetch_session_siblings,
     fetch_window_keyword_candidates,
@@ -66,6 +63,11 @@ from .state_io import (
     load_structure_text,
     read_recent_transcript_messages,
     save_ledger,
+)
+from .tree_index import (
+    LeafClusterCache,
+    load_leaf_cluster_index,
+    score_leaf_clusters,
 )
 
 __all__ = [
@@ -131,7 +133,7 @@ def run_runtime_inject(
     now_ts: datetime | None = None,
     settings_override: dict[str, Any] | None = None,
     cfg_override: config.Config | None = None,
-    cooc_cache: CooccurrenceCache | None = None,
+    tree_cache: LeafClusterCache | None = None,
     via: str = "direct",
     log_path: Path | None = None,
 ) -> RuntimeInjectResult:
@@ -242,52 +244,108 @@ def run_runtime_inject(
     candidates: list[RuntimeCandidate] = []
     conn = open_readonly_db(db_path)
     try:
-        extra_weighted_queries: list[tuple[str, float]] = []
-        if rt_cfg.cooc_expand_top_k > 0 and rt_cfg.cooc_weight_decay > 0:
+        all_cluster_members: dict[str, list[str]] = {}
+        muted_cluster_ids: set[str] = set()
+        if muted_ids:
+            all_cluster_members = fetch_cluster_members(conn, None)
+            for cl_id, members in all_cluster_members.items():
+                if not members:
+                    continue
+                muted_cnt = sum(1 for m in members if m in muted_ids)
+                if muted_cnt / len(members) >= rt_cfg.cluster_mute_ratio:
+                    muted_cluster_ids.add(cl_id)
+
+        # Path 1: in-memory leaf-cluster inverted index + sibling expansion.
+        tree_candidates: list[RuntimeCandidate] = []
+        if rt_cfg.tree_enabled and rt_cfg.tree_top_clusters > 0:
             try:
-                cooc_index = (
-                    cooc_cache.get(
+                tree_index = (
+                    tree_cache.get(
                         conn,
                         db_path,
                         view,
-                        min_count=rt_cfg.cooc_min_count,
-                        generic_frac=rt_cfg.cooc_generic_frac,
+                        min_term_count=rt_cfg.tree_min_term_count,
+                        min_term_ratio=rt_cfg.tree_min_term_ratio,
+                        generic_frac=rt_cfg.tree_generic_frac,
                     )
-                    if cooc_cache is not None
-                    else load_cooccurrence_index(
+                    if tree_cache is not None
+                    else load_leaf_cluster_index(
                         conn,
                         view,
-                        min_count=rt_cfg.cooc_min_count,
-                        generic_frac=rt_cfg.cooc_generic_frac,
+                        min_term_count=rt_cfg.tree_min_term_count,
+                        min_term_ratio=rt_cfg.tree_min_term_ratio,
+                        generic_frac=rt_cfg.tree_generic_frac,
                     )
                 )
-                _, query_tokens = _jieba_query_exprs(query)
-                expanded_terms = expand_cooccurrence_terms(
-                    cooc_index,
-                    query_tokens,
-                    raw_text=query,
-                    max_terms=rt_cfg.cooc_expand_top_k,
+                weighted_tokens: list[tuple[list[str], float]] = []
+                for msg, msg_weight in weighted:
+                    if msg_weight <= 0:
+                        continue
+                    text = (msg.text or "").strip()[: rt_cfg.msg_max_chars]
+                    if not text:
+                        continue
+                    _, toks = _jieba_query_exprs(text)
+                    if toks:
+                        weighted_tokens.append((toks, msg_weight))
+                scored_clusters = score_leaf_clusters(
+                    tree_index,
+                    weighted_tokens,
+                    muted_cluster_ids=muted_cluster_ids,
+                    min_score=rt_cfg.tree_min_score,
+                    top_clusters=rt_cfg.tree_top_clusters,
+                    sibling_decay=rt_cfg.tree_sibling_decay,
                 )
-                for idx, (term, _score) in enumerate(expanded_terms):
-                    term_weight = round(rt_cfg.cooc_weight_decay * (0.85 ** idx), 6)
-                    if term_weight > 0:
-                        extra_weighted_queries.append((term, term_weight))
+                if scored_clusters:
+                    tree_candidates = fetch_leaf_cluster_candidates(
+                        conn,
+                        view,
+                        scored_clusters,
+                        per_cluster_limit=rt_cfg.tree_cards_per_cluster,
+                        exclude_recent_hours=rt_cfg.exclude_recent_hours,
+                        now_ts=now,
+                        muted_ids=muted_ids,
+                        limit=fetch_limit,
+                    )
             except (sqlite3.Error, OSError):
-                extra_weighted_queries = []
-        raw_candidates = fetch_window_keyword_candidates(
+                tree_candidates = []
+
+        # Path 2: minimal literal FTS retrieval (no co-occurrence expansion).
+        raw_fts_candidates = fetch_window_keyword_candidates(
             conn,
             view,
             weighted,
             per_msg_limit=fetch_limit,
             final_limit=fetch_limit,
             msg_max_chars=rt_cfg.msg_max_chars,
-            extra_weighted_queries=extra_weighted_queries,
         )
-        candidates = filter_recent_candidates(
-            raw_candidates, now, exclude_recent_hours=rt_cfg.exclude_recent_hours
+        fts_candidates = filter_recent_candidates(
+            raw_fts_candidates, now, exclude_recent_hours=rt_cfg.exclude_recent_hours
+        )
+        had_raw_hits = bool(tree_candidates or fts_candidates)
+        if muted_ids and fts_candidates:
+            fts_candidates = _hydrate_clusters(conn, fts_candidates)
+            fts_members = {
+                c.cluster_id: all_cluster_members.get(c.cluster_id, [])
+                for c in fts_candidates
+                if c.cluster_id
+            }
+            fts_candidates = filter_muted_candidates(
+                fts_candidates,
+                muted_ids,
+                fts_members,
+                cluster_mute_ratio=rt_cfg.cluster_mute_ratio,
+            )
+
+        candidates = fuse_rrf_candidates(
+            [
+                (rt_cfg.tree_rrf_weight, tree_candidates),
+                (rt_cfg.fts_rrf_weight, fts_candidates),
+            ],
+            k=rt_cfg.rrf_k,
+            limit=fetch_limit,
         )
         extra_candidates: list[RuntimeCandidate] = []
-        # Layer 1: same-session sibling expansion for top keyword seeds.
+        # Layer 1: same-session sibling expansion for top primary seeds.
         if candidates and rt_cfg.sibling_expand_top_k > 0 and rt_cfg.sibling_weight_decay > 0:
             kw_seeds = candidates[: rt_cfg.sibling_expand_top_k]
             sib_map = fetch_session_siblings(
@@ -355,23 +413,25 @@ def run_runtime_inject(
             extra_candidates = filter_recent_candidates(
                 extra_candidates, now, exclude_recent_hours=rt_cfg.exclude_recent_hours
             )
+            had_raw_hits = had_raw_hits or bool(extra_candidates)
             candidates = merge_activated_candidates(
                 candidates, extra_candidates, limit=fetch_limit
             )
         if candidates:
             candidates = _hydrate_clusters(conn, candidates)
         if muted_ids and candidates:
-            cluster_members = fetch_cluster_members(
-                conn,
-                {c.cluster_id for c in candidates if c.cluster_id},
-            )
+            cluster_members = {
+                c.cluster_id: all_cluster_members.get(c.cluster_id, [])
+                for c in candidates
+                if c.cluster_id
+            }
             candidates = filter_muted_candidates(
                 candidates,
                 muted_ids,
                 cluster_members,
                 cluster_mute_ratio=rt_cfg.cluster_mute_ratio,
             )
-            all_muted = not candidates
+        all_muted = bool(muted_ids and had_raw_hits and not candidates)
         if candidates:
             to_eval, updated_ledger, reason = evaluate_candidates(
                 candidates, ledger, rt_cfg, step_count=step_count

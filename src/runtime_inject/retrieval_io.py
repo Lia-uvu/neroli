@@ -10,11 +10,18 @@ from urllib.parse import quote
 import policy
 from retrieval.search import search
 
-from .core import ContextMessage, RuntimeCandidate, filter_muted_candidates, fuse_window_candidates
+from .core import (
+    ContextMessage,
+    RuntimeCandidate,
+    filter_muted_candidates,
+    filter_recent_candidates,
+    fuse_window_candidates,
+)
 from .mute import fetch_cluster_members
 
 __all__ = [
     "fetch_cluster_top_salience_cards",
+    "fetch_leaf_cluster_candidates",
     "fetch_recent_context_cards",
     "fetch_session_siblings",
     "fetch_window_keyword_candidates",
@@ -346,6 +353,88 @@ def _hydrate_bodies_and_tags(
     ]
 
 
+def fetch_leaf_cluster_candidates(
+    conn: sqlite3.Connection,
+    view: policy.View,
+    scored_clusters: Sequence[tuple[str, float]],
+    *,
+    per_cluster_limit: int = 2,
+    exclude_recent_hours: float = 24.0,
+    now_ts: datetime,
+    muted_ids: Collection[str] = (),
+    limit: int = 16,
+) -> list[RuntimeCandidate]:
+    """Fetch top-salience visible primary cards from scored leaf clusters."""
+    if not scored_clusters or per_cluster_limit <= 0 or limit <= 0:
+        return []
+    ordered_clusters = [(cid, float(score)) for cid, score in scored_clusters if cid and score > 0]
+    if not ordered_clusters:
+        return []
+    cluster_ids = list(dict.fromkeys(cid for cid, _ in ordered_clusters))
+    c_placeholders = ", ".join("?" for _ in cluster_ids)
+    visible_clause, visible_params = policy.where(view, policy.Field.CARD_ROW, "cards")
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT cm.cluster_id, cards.card_id, cards.timestamp, cards.headline, cards.room
+            FROM cluster_members cm
+            JOIN cards ON cards.card_id = cm.card_id
+            LEFT JOIN card_salience cs ON cs.card_id = cards.card_id
+            WHERE cm.role = 'primary' AND cm.cluster_id IN ({c_placeholders}) AND {visible_clause}
+            ORDER BY cm.cluster_id, COALESCE(cs.is_key, 0) DESC, COALESCE(cs.salience, -1e9) DESC, cards.timestamp DESC, cards.card_id ASC
+            """,
+            (*cluster_ids, *visible_params),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+    muted_set = {m for m in muted_ids if m}
+    by_cluster: dict[str, list[RuntimeCandidate]] = {}
+    for r in rows:
+        cid = str(r["card_id"])
+        if cid in muted_set:
+            continue
+        cl_id = str(r["cluster_id"])
+        by_cluster.setdefault(cl_id, []).append(
+            RuntimeCandidate(
+                card_id=cid,
+                timestamp=str(r["timestamp"] or ""),
+                headline=str(r["headline"] or ""),
+                room=str(r["room"] or ""),
+                cluster_id=cl_id,
+            )
+        )
+
+    out: list[RuntimeCandidate] = []
+    seen_cards: set[str] = set()
+    for cl_id, cl_score in ordered_clusters:
+        cands = by_cluster.get(cl_id, [])
+        if exclude_recent_hours > 0 and cands:
+            cands = filter_recent_candidates(cands, now_ts, exclude_recent_hours=exclude_recent_hours)
+        picked = 0
+        for cand in cands:
+            if cand.card_id in seen_cards:
+                continue
+            seen_cards.add(cand.card_id)
+            out.append(
+                RuntimeCandidate(
+                    card_id=cand.card_id,
+                    timestamp=cand.timestamp,
+                    headline=cand.headline,
+                    room=cand.room,
+                    cluster_id=cl_id,
+                    score=round(cl_score * (0.95 ** picked), 6),
+                )
+            )
+            picked += 1
+            if picked >= per_cluster_limit or len(out) >= limit:
+                break
+        if len(out) >= limit:
+            break
+    out.sort(key=lambda c: (-round(c.score, 9), c.card_id))
+    return out[:limit]
+
+
 def fetch_window_keyword_candidates(
     conn: sqlite3.Connection,
     view: policy.View,
@@ -354,7 +443,6 @@ def fetch_window_keyword_candidates(
     per_msg_limit: int,
     final_limit: int,
     msg_max_chars: int,
-    extra_weighted_queries: Sequence[tuple[str, float]] = (),
 ) -> list[RuntimeCandidate]:
     """Run lightweight keyword retrieval per weighted message and fuse into one ranked list."""
     per_msg_hits: list[tuple[float, list[RuntimeCandidate]]] = []
@@ -365,30 +453,6 @@ def fetch_window_keyword_candidates(
         if not text:
             continue
         hits = search(conn, view, text, mode="keyword", limit=per_msg_limit)
-        if hits:
-            per_msg_hits.append(
-                (
-                    weight,
-                    [
-                        RuntimeCandidate(
-                            card_id=h.card_id,
-                            timestamp=h.timestamp or "",
-                            headline=h.headline or "",
-                            room=h.room or "",
-                            score=h.score,
-                        )
-                        for h in hits
-                    ],
-                )
-            )
-    extra_limit = min(per_msg_limit, 8)
-    for term, weight in extra_weighted_queries:
-        if weight <= 0:
-            continue
-        cleaned = (term or "").strip()
-        if not cleaned:
-            continue
-        hits = search(conn, view, cleaned, mode="keyword", limit=extra_limit)
         if hits:
             per_msg_hits.append(
                 (
