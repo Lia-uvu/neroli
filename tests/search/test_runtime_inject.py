@@ -275,7 +275,7 @@ class RuntimeCoreTests(unittest.TestCase):
         self.assertEqual(default_cfg.cooldown_turns, 0)
         self.assertEqual(default_cfg.rejected_cooldown_turns, 4)
         self.assertEqual(default_cfg.same_cluster_breakthrough_rank, 2)
-        self.assertEqual(default_cfg.window_turns, 4)
+        self.assertEqual(default_cfg.window_turns, 3)
         self.assertEqual(default_cfg.cache_max_turns, 8)
         self.assertAlmostEqual(default_cfg.turn_decay, 0.65)
         self.assertAlmostEqual(default_cfg.assistant_weight, 0.7)
@@ -294,7 +294,7 @@ class RuntimeCoreTests(unittest.TestCase):
                 "max_inject": 1,
                 "timeout_seconds": 1.5,
                 "cooldown_turns": 8,
-                "window_turns": 3,
+                "window_turns": 5,
                 "cache_max_turns": 6,
                 "turn_decay": 0.5,
                 "assistant_weight": 0.4,
@@ -311,7 +311,7 @@ class RuntimeCoreTests(unittest.TestCase):
         self.assertEqual(custom.max_inject, 1)
         self.assertEqual(custom.timeout_seconds, 1.5)
         self.assertEqual(custom.cooldown_turns, 8)
-        self.assertEqual(custom.window_turns, 3)
+        self.assertEqual(custom.window_turns, 5)
         self.assertEqual(custom.cache_max_turns, 6)
         self.assertAlmostEqual(custom.turn_decay, 0.5)
         self.assertAlmostEqual(custom.assistant_weight, 0.4)

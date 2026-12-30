@@ -58,15 +58,13 @@ GATE_SYSTEM_PROMPT = (
 )
 
 JEV_SYSTEM_PROMPT = (
-    "You are a relevance gate for implicit historical memory recall. "
-    "The preceding chat turns provide the recent ongoing conversation "
-    "context (both user and assistant messages). The final user turn "
-    "appends a candidate historical memory card.\n"
-    "Judge whether this card provides useful background context for the "
-    "ongoing conversation as a whole that would meaningfully inform the "
-    "response or save the user from re-explaining.\n"
-    "Reply No if it is merely a passing keyword match, generic small "
-    "talk, or only tangentially related.\n"
+    "You are helping decide which past memory cards to surface during a live "
+    "conversation. Approved cards are injected as brief background hints so "
+    "the assistant has relevant context without the user having to re-explain.\n"
+    "The preceding turns show recent conversation context, and the final turn "
+    "appends one candidate memory card. Decide whether this card provides "
+    "useful background context for what is being discussed toward the end of "
+    "the conversation.\n"
     "Reply with ONLY Yes or No."
 )
 
@@ -105,7 +103,7 @@ class RuntimeConfig:
     same_cluster_breakthrough_rank: int = 2
     exclude_recent_hours: float = 24.0
     min_query_chars: int = 4
-    window_turns: int = 4
+    window_turns: int = 3
     cache_max_turns: int = 8
     turn_decay: float = 0.65
     assistant_weight: float = 0.7
