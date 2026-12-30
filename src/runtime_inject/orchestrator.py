@@ -47,6 +47,7 @@ from .core import (
 )
 from .gate import call_gate_api, score_candidates_jev
 from .mute import default_muted_cards_path, fetch_cluster_members, load_muted_card_ids
+from .ocr import OcrCache, enrich_messages_with_ocr
 from .retrieval_io import (
     _hydrate_bodies_and_tags,
     _hydrate_clusters,
@@ -134,6 +135,7 @@ def run_runtime_inject(
     settings_override: dict[str, Any] | None = None,
     cfg_override: config.Config | None = None,
     tree_cache: LeafClusterCache | None = None,
+    ocr_cache: OcrCache | None = None,
     via: str = "direct",
     log_path: Path | None = None,
 ) -> RuntimeInjectResult:
@@ -200,9 +202,6 @@ def run_runtime_inject(
     if not rt_cfg.enabled:
         return _finish([], "disabled", 0, False)
 
-    if should_skip_prompt(query, min_chars=rt_cfg.min_query_chars):
-        return _finish([], "skipped_noise", 0, False)
-
     view = policy.parse_view(viewer)
     if cfg_obj is not None and not view.all_rooms:
         enabled_any = any(
@@ -222,6 +221,29 @@ def run_runtime_inject(
         raw_history = []
 
     all_messages = merge_current_user_message(raw_history, query)
+    has_current_media = bool(
+        all_messages and all_messages[-1].role == "user" and all_messages[-1].media_paths
+    )
+    if not has_current_media and should_skip_prompt(query, min_chars=rt_cfg.min_query_chars):
+        return _finish([], "skipped_noise", 0, False)
+
+    if rt_cfg.ocr_enabled and rt_cfg.ocr_max_images > 0 and any(m.media_paths for m in all_messages):
+        all_messages = enrich_messages_with_ocr(
+            all_messages,
+            binary_path=rt_cfg.ocr_binary,
+            base_dir=cfg_obj.base_dir if cfg_obj is not None else config.MEMORY,
+            timeout_seconds=rt_cfg.ocr_timeout_seconds,
+            max_images_per_message=rt_cfg.ocr_max_images,
+            max_chars_per_image=rt_cfg.ocr_max_chars_per_image,
+            max_total_chars_per_message=rt_cfg.ocr_max_chars,
+            cache=ocr_cache,
+        )
+
+    if has_current_media and should_skip_prompt(
+        all_messages[-1].text, min_chars=rt_cfg.min_query_chars
+    ):
+        return _finish([], "skipped_noise", 0, False)
+
     search_window = slice_recent_turns(all_messages, rt_cfg.window_turns)
     weighted = compute_window_weights(
         search_window,

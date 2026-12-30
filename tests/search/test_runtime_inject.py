@@ -44,7 +44,17 @@ from runtime_inject.mute import (  # noqa: E402
     save_mute_state,
     save_muted_card_ids,
 )
-from runtime_inject.state_io import load_ledger, save_ledger  # noqa: E402
+from runtime_inject.ocr import (  # noqa: E402
+    OcrCache,
+    enrich_messages_with_ocr,
+    ocr_images,
+    resolve_ocr_binary,
+)
+from runtime_inject.state_io import (  # noqa: E402
+    load_ledger,
+    read_recent_transcript_messages,
+    save_ledger,
+)
 from runtime_inject.core import (  # noqa: E402
     GATE_SYSTEM_PROMPT,
     JEV_SYSTEM_PROMPT,
@@ -57,9 +67,11 @@ from runtime_inject.core import (  # noqa: E402
     build_jev_card_messages,
     compute_window_weights,
     evaluate_candidates,
+    extract_transcript_image_paths,
     extract_user_request_text,
     filter_muted_candidates,
     filter_recent_candidates,
+    format_message_with_ocr,
     format_pointer_block,
     format_recent_context_block,
     format_room_context_block,
@@ -67,6 +79,7 @@ from runtime_inject.core import (  # noqa: E402
     fuse_window_candidates,
     merge_activated_candidates,
     merge_current_user_message,
+    normalize_ocr_text,
     parse_gate_response,
     parse_runtime_config,
     prune_momentum_seeds,
@@ -2995,6 +3008,269 @@ class TestRuntimeInjectRefactorRegressions(unittest.TestCase):
             self.assertEqual(orig.cooldown, {"s1": 2})
             self.assertEqual(orig.rejected_cooldown, {"r1": 1})
             self.assertEqual(orig.pruned_momentum, ["p1"])
+
+
+class TestRuntimeInjectOcr(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.db_path = self.tmp / "memory.db"
+        self.state_file = self.tmp / "state.json"
+        _make_temp_db(self.db_path)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _make_fake_ocr_script(self, body: str) -> Path:
+        script = self.tmp / "fake_ocr.py"
+        script.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+        script.chmod(0o755)
+        return script
+
+    def _make_cfg(self, *, ocr_binary: Path | None = None, ocr_enabled: bool = True) -> config.Config:
+        settings: dict[str, object] = {
+            "runtime_inject": {
+                "enabled": True,
+                "ocr_enabled": ocr_enabled,
+                "ocr_binary": str(ocr_binary) if ocr_binary is not None else "",
+                "ocr_timeout_seconds": 2.0,
+                "ocr_max_images": 5,
+                "ocr_max_chars_per_image": 240,
+                "ocr_max_chars": 600,
+                "exclude_recent_hours": 24,
+                "min_query_chars": 4,
+            }
+        }
+        return config.Config(
+            rooms=(config.RoomConfig(name="room-a", outputs=("runtime_inject",)),),
+            settings=settings,
+        )
+
+    def test_extract_transcript_image_paths_filters_and_dedups(self) -> None:
+        entry = {
+            "type": "USER_INPUT",
+            "media": [
+                {"mime_type": "image/png", "uri": "file:///tmp/a.png"},
+                {"mime_type": "IMAGE/JPEG", "uri": "/tmp/b.jpg"},
+                {"mime_type": "image/png", "uri": "/tmp/a.png"},
+                {"mime_type": "application/pdf", "uri": "/tmp/doc.pdf"},
+                {"mime_type": "image/webp", "uri": "   "},
+                "not-a-dict",
+            ],
+        }
+        self.assertEqual(extract_transcript_image_paths(entry), ("/tmp/a.png", "/tmp/b.jpg"))
+        self.assertEqual(extract_transcript_image_paths({}), ())
+
+    def test_normalize_and_format_message_with_ocr(self) -> None:
+        self.assertEqual(normalize_ocr_text("  hello\n\t  world  ", max_chars=20), "hello world")
+        self.assertEqual(normalize_ocr_text("abcdef", max_chars=4), "abcd")
+
+        msg_single = ContextMessage(role="user", text="看这张", step_index=1, media_paths=("/a.png",))
+        out_single = format_message_with_ocr(msg_single, {"/a.png": "炖肉\n钝刀"})
+        self.assertEqual(out_single.text, "看这张\n[Image OCR] 炖肉 钝刀")
+        self.assertEqual(out_single.media_paths, ("/a.png",))
+
+        # Multi-image fair budget split.
+        msg_multi = ContextMessage(
+            role="user",
+            text="",
+            step_index=2,
+            media_paths=("/1.png", "/2.png"),
+        )
+        out_multi = format_message_with_ocr(
+            msg_multi,
+            {"/1.png": "A" * 200, "/2.png": "B" * 200},
+            max_chars_per_image=200,
+            max_total_chars=140,
+        )
+        self.assertTrue(out_multi.text.startswith("[Image OCR] "))
+        ocr_body = out_multi.text[len("[Image OCR] ") :]
+        self.assertLessEqual(len(ocr_body), 140)
+        parts = ocr_body.split(" | ")
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(len(parts[0]), 70)
+        self.assertEqual(len(parts[1]), 67)
+
+        # Empty OCR passthrough returns original message unchanged.
+        self.assertIs(format_message_with_ocr(msg_single, {"/a.png": "   "}), msg_single)
+
+    def test_merge_current_user_message_preserves_media_and_image_only_turn(self) -> None:
+        img_only = ContextMessage(role="user", text="", step_index=0, media_paths=("/x.png",))
+        merged_empty = merge_current_user_message([img_only], "")
+        self.assertEqual(merged_empty, [img_only])
+
+        tail_with_media = ContextMessage(
+            role="user",
+            text="看图",
+            step_index=2,
+            media_paths=("/y.png",),
+        )
+        deduped = merge_current_user_message([tail_with_media], "看图")
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0].media_paths, ("/y.png",))
+
+    def test_ocr_cache_hit_mtime_invalidation_and_lru_eviction(self) -> None:
+        cache = OcrCache(max_entries=2)
+        cache.put(("a", 1, 10), "text-a")
+        cache.put(("b", 1, 10), "text-b")
+        # Touch 'a' so 'b' becomes LRU.
+        self.assertEqual(cache.get(("a", 1, 10)), "text-a")
+        cache.put(("c", 1, 10), "text-c")
+        self.assertIsNone(cache.get(("b", 1, 10)))
+        self.assertEqual(cache.get(("a", 1, 10)), "text-a")
+        self.assertEqual(cache.get(("c", 1, 10)), "text-c")
+        self.assertEqual(len(cache), 2)
+
+        # Real file mtime change invalidates cache entry.
+        img = self.tmp / "sample.png"
+        img.write_bytes(b"v1")
+        calls_file = self.tmp / "calls.txt"
+        script = self._make_fake_ocr_script(
+            f"import json, pathlib, sys\n"
+            f"cf = pathlib.Path({str(calls_file)!r})\n"
+            f"n = int(cf.read_text()) if cf.exists() else 0\n"
+            f"cf.write_text(str(n + 1))\n"
+            f"print(json.dumps([{{'path': p, 'text': f'run-{{n + 1}}'}} for p in sys.argv[1:]]))\n"
+        )
+        real_cache = OcrCache(max_entries=8)
+        r1 = ocr_images([str(img)], binary=script, cache=real_cache)
+        r2 = ocr_images([str(img)], binary=script, cache=real_cache)
+        self.assertEqual(r1[str(img)], "run-1")
+        self.assertEqual(r2[str(img)], "run-1")
+        self.assertEqual(calls_file.read_text(), "1")
+
+        img.write_bytes(b"v2-longer")
+        r3 = ocr_images([str(img)], binary=script, cache=real_cache)
+        self.assertEqual(r3[str(img)], "run-2")
+        self.assertEqual(calls_file.read_text(), "2")
+
+    def test_ocr_images_fail_open_on_missing_timeout_and_bad_json(self) -> None:
+        img = self.tmp / "img.png"
+        img.write_bytes(b"fake")
+
+        self.assertEqual(ocr_images([str(img)], binary=None), {})
+        self.assertIsNone(resolve_ocr_binary(str(self.tmp / "does-not-exist")))
+
+        bad_json = self._make_fake_ocr_script("print('not-json')")
+        self.assertEqual(ocr_images([str(img)], binary=bad_json), {})
+
+        slow = self._make_fake_ocr_script("import time; time.sleep(2.0)")
+        self.assertEqual(ocr_images([str(img)], binary=slow, timeout_seconds=0.1), {})
+
+    def test_transcript_reading_populates_media_paths(self) -> None:
+        tr = self.tmp / "transcript.jsonl"
+        rows = [
+            {
+                "type": "USER_INPUT",
+                "step_index": 0,
+                "content": "<USER_REQUEST>\n看图\n</USER_REQUEST>",
+                "media": [{"mime_type": "image/png", "uri": "file:///tmp/pic1.png"}],
+            },
+            {
+                "type": "USER_INPUT",
+                "step_index": 1,
+                "content": "<USER_REQUEST>\n\n</USER_REQUEST>",
+                "media": [{"mime_type": "image/jpeg", "uri": "/tmp/pic2.jpg"}],
+            },
+        ]
+        tr.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+        msgs = read_recent_transcript_messages(tr, max_turns=4)
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[0].media_paths, ("/tmp/pic1.png",))
+        self.assertEqual(msgs[1].text, "")
+        self.assertEqual(msgs[1].media_paths, ("/tmp/pic2.jpg",))
+
+    def test_run_runtime_inject_uses_ocr_and_reuses_cache(self) -> None:
+        img = self.tmp / "shot.png"
+        img.write_bytes(b"png-bytes")
+        calls_file = self.tmp / "ocr_calls.txt"
+        fake_ocr = self._make_fake_ocr_script(
+            f"import json, pathlib, sys\n"
+            f"cf = pathlib.Path({str(calls_file)!r})\n"
+            f"n = int(cf.read_text()) if cf.exists() else 0\n"
+            f"cf.write_text(str(n + 1))\n"
+            f"print(json.dumps([{{'path': p, 'text': '上次炖肉那把钝刀'}} for p in sys.argv[1:]]))\n"
+        )
+        tr = self.tmp / "transcript.jsonl"
+        tr.write_text(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "step_index": 0,
+                    "content": "<USER_REQUEST>\n看图\n</USER_REQUEST>",
+                    "media": [{"mime_type": "image/png", "uri": str(img)}],
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        cfg = self._make_cfg(ocr_binary=fake_ocr)
+        cache = OcrCache()
+
+        res1 = run_runtime_inject(
+            "看图",
+            "room-a",
+            db_path=self.db_path,
+            state_file=self.state_file,
+            conversation_id="conv-ocr-1",
+            transcript_path=tr,
+            cfg_override=cfg,
+            ocr_cache=cache,
+            no_llm=True,
+        )
+        self.assertEqual(res1.reason, "trigger")
+        self.assertIn("c_old_a", res1.selected_ids)
+        self.assertEqual(calls_file.read_text(), "1")
+
+        # Second pass with the same transcript/image should hit OcrCache.
+        res2 = run_runtime_inject(
+            "看图",
+            "room-a",
+            db_path=self.db_path,
+            state_file=self.tmp / "state2.json",
+            conversation_id="conv-ocr-2",
+            transcript_path=tr,
+            cfg_override=cfg,
+            ocr_cache=cache,
+            no_llm=True,
+        )
+        self.assertEqual(res2.reason, "trigger")
+        self.assertIn("c_old_a", res2.selected_ids)
+        self.assertEqual(calls_file.read_text(), "1")
+
+    def test_image_only_turn_with_empty_ocr_returns_skipped_noise(self) -> None:
+        img = self.tmp / "blank.png"
+        img.write_bytes(b"blank")
+        empty_ocr = self._make_fake_ocr_script(
+            "import json, sys; print(json.dumps([{'path': p, 'text': ''} for p in sys.argv[1:]]))"
+        )
+        tr = self.tmp / "transcript_blank.jsonl"
+        tr.write_text(
+            json.dumps(
+                {
+                    "type": "USER_INPUT",
+                    "step_index": 0,
+                    "content": "<USER_REQUEST>\n</USER_REQUEST>",
+                    "media": [{"mime_type": "image/png", "uri": str(img)}],
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        res = run_runtime_inject(
+            "",
+            "room-a",
+            db_path=self.db_path,
+            state_file=self.state_file,
+            conversation_id="conv-ocr-empty",
+            transcript_path=tr,
+            cfg_override=self._make_cfg(ocr_binary=empty_ocr),
+            no_llm=True,
+        )
+        self.assertEqual(res.reason, "skipped_noise")
+        self.assertEqual(res.selected_ids, [])
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import config
 from .core import (
     ContextMessage,
     ConversationLedger,
+    extract_transcript_image_paths,
     extract_user_request_text,
     slice_recent_turns,
 )
@@ -146,8 +147,16 @@ def read_recent_transcript_messages(
             continue
         if entry_type == "USER_INPUT":
             text = extract_user_request_text(content)
-            if text:
-                parsed.append(ContextMessage(role="user", text=text, step_index=step_index))
+            media_paths = extract_transcript_image_paths(obj)
+            if text or media_paths:
+                parsed.append(
+                    ContextMessage(
+                        role="user",
+                        text=text,
+                        step_index=step_index,
+                        media_paths=media_paths,
+                    )
+                )
         elif entry_type == "PLANNER_RESPONSE":
             text = content.strip()
             if text:

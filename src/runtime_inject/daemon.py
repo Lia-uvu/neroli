@@ -21,6 +21,7 @@ import policy
 
 from .cli import build_agy_output, parse_agy_hook_payload
 from .core import parse_runtime_config
+from .ocr import OcrCache
 from .orchestrator import run_runtime_inject
 from .retrieval_io import open_readonly_db
 from .tree_index import LeafClusterCache
@@ -99,6 +100,7 @@ class _RuntimeRequestHandler(socketserver.StreamRequestHandler):
                 muted_cards_file=muted_file,
                 cfg_override=server.cfg_override if server.cfg_override is not None else server.cfg_cache.get(),
                 tree_cache=server.tree_cache,
+                ocr_cache=server.ocr_cache,
                 via="daemon",
                 log_path=server.log_path,
             )
@@ -134,6 +136,7 @@ class RuntimeDaemonServer(socketserver.ThreadingUnixStreamServer):
         self.log_path = log_path
         self.cfg_cache = _ConfigCache()
         self.tree_cache = LeafClusterCache()
+        self.ocr_cache = OcrCache()
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             if self.socket_path.exists() or self.socket_path.is_symlink():

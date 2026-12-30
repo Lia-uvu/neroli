@@ -74,6 +74,7 @@ class ContextMessage:
     role: str
     text: str
     step_index: int = -1
+    media_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,12 @@ class RuntimeConfig:
     tree_rrf_weight: float = 1.2
     fts_rrf_weight: float = 1.0
     rrf_k: int = 10
+    ocr_enabled: bool = True
+    ocr_binary: str = ""
+    ocr_timeout_seconds: float = 1.2
+    ocr_max_images: int = 5
+    ocr_max_chars_per_image: int = 240
+    ocr_max_chars: int = 600
     muted_cards_file: str = ""
     structure_file: str = ""
 
@@ -272,6 +279,9 @@ def parse_runtime_config(settings: dict[str, Any]) -> RuntimeConfig:
     raw_muted_file = sec.get("muted_cards_file")
     muted_cards_file = raw_muted_file.strip() if isinstance(raw_muted_file, str) else defaults.muted_cards_file
 
+    raw_ocr_binary = sec.get("ocr_binary")
+    ocr_binary = raw_ocr_binary.strip() if isinstance(raw_ocr_binary, str) else defaults.ocr_binary
+
     if "structure_file" in sec:
         raw_structure_file = sec.get("structure_file")
         structure_file = raw_structure_file.strip() if isinstance(raw_structure_file, str) else ""
@@ -407,6 +417,16 @@ def parse_runtime_config(settings: dict[str, Any]) -> RuntimeConfig:
             "fts_rrf_weight", defaults.fts_rrf_weight, minimum=0.0
         ),
         rrf_k=_int("rrf_k", defaults.rrf_k, minimum=1),
+        ocr_enabled=_bool("ocr_enabled", defaults.ocr_enabled),
+        ocr_binary=ocr_binary,
+        ocr_timeout_seconds=_float(
+            "ocr_timeout_seconds", defaults.ocr_timeout_seconds, minimum=0.1
+        ),
+        ocr_max_images=_int("ocr_max_images", defaults.ocr_max_images, minimum=0),
+        ocr_max_chars_per_image=_int(
+            "ocr_max_chars_per_image", defaults.ocr_max_chars_per_image, minimum=16
+        ),
+        ocr_max_chars=_int("ocr_max_chars", defaults.ocr_max_chars, minimum=32),
         muted_cards_file=muted_cards_file,
         structure_file=structure_file,
     )
@@ -421,15 +441,92 @@ def extract_user_request_text(raw: str) -> str:
     return _ADDITIONAL_METADATA_RE.sub("", text).strip()
 
 
+def extract_transcript_image_paths(obj: Mapping[str, Any]) -> tuple[str, ...]:
+    """Extract deduplicated local image paths from a transcript entry's ``media`` field."""
+    raw_media = obj.get("media")
+    if not isinstance(raw_media, list):
+        return ()
+    paths: list[str] = []
+    seen: set[str] = set()
+    for item in raw_media:
+        if not isinstance(item, dict):
+            continue
+        mime = item.get("mime_type")
+        if not isinstance(mime, str) or not mime.lower().startswith("image/"):
+            continue
+        uri = item.get("uri")
+        if not isinstance(uri, str):
+            continue
+        cleaned = uri.strip()
+        if cleaned.startswith("file://"):
+            cleaned = cleaned[len("file://") :]
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        paths.append(cleaned)
+    return tuple(paths)
+
+
+def normalize_ocr_text(raw: str, *, max_chars: int = 240) -> str:
+    """Collapse whitespace in OCR output and cap its length."""
+    if max_chars <= 0:
+        return ""
+    collapsed = _WHITESPACE_RE.sub(" ", raw or "").strip()
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return collapsed[:max_chars].rstrip()
+
+
+def format_message_with_ocr(
+    msg: ContextMessage,
+    ocr_by_path: Mapping[str, str],
+    *,
+    max_images: int = 5,
+    max_chars_per_image: int = 240,
+    max_total_chars: int = 600,
+) -> ContextMessage:
+    """Append normalized ``[Image OCR]`` text for a message's image attachments."""
+    if not msg.media_paths or max_images <= 0 or max_total_chars <= 0:
+        return msg
+    paths = msg.media_paths[:max_images]
+    non_empty = [
+        raw
+        for p in paths
+        if (raw := ocr_by_path.get(p, "")) and _WHITESPACE_RE.sub(" ", raw).strip()
+    ]
+    if not non_empty:
+        return msg
+    per_img = min(max_chars_per_image, max(60, max_total_chars // len(non_empty)))
+    snippets = [s for raw in non_empty if (s := normalize_ocr_text(raw, max_chars=per_img))]
+    if not snippets:
+        return msg
+    joined = " | ".join(snippets)
+    if len(joined) > max_total_chars:
+        joined = joined[:max_total_chars].rstrip()
+    base = (msg.text or "").strip()
+    new_text = f"{base}\n[Image OCR] {joined}" if base else f"[Image OCR] {joined}"
+    return ContextMessage(
+        role=msg.role,
+        text=new_text,
+        step_index=msg.step_index,
+        media_paths=msg.media_paths,
+    )
+
+
 def merge_current_user_message(
     history: Sequence[ContextMessage],
     current_query: str,
 ) -> list[ContextMessage]:
     """Append ``current_query`` unless the tail history entry already matches it."""
     cleaned = [
-        ContextMessage(role=m.role, text=m.text.strip(), step_index=m.step_index)
+        ContextMessage(
+            role=m.role,
+            text=(m.text or "").strip(),
+            step_index=m.step_index,
+            media_paths=m.media_paths,
+        )
         for m in history
-        if m.role in ("user", "assistant") and (m.text or "").strip()
+        if m.role in ("user", "assistant") and ((m.text or "").strip() or m.media_paths)
     ]
     q_text = (current_query or "").strip()
     if not q_text:
