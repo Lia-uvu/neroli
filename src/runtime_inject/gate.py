@@ -278,7 +278,7 @@ def score_candidates_jev(
     timeout_seconds: float,
     top_logprobs: int = 20,
     temperature: float = 1.0,
-    msg_max_chars: int = 600,
+    msg_max_chars: int = 10000,
     room_context: str = "",
     recent_context: str = "",
     tail_grace_seconds: float = 0.35,

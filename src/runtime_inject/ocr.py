@@ -162,8 +162,8 @@ def enrich_messages_with_ocr(
     base_dir: Path | None = None,
     timeout_seconds: float = 1.2,
     max_images_per_message: int = 5,
-    max_chars_per_image: int = 240,
-    max_total_chars_per_message: int = 600,
+    max_chars_per_image: int = 10000,
+    max_total_chars_per_message: int = 10000,
     cache: OcrCache | None = None,
 ) -> list[ContextMessage]:
     """Attach OCR snippets to messages that carry ``media_paths`` (single batched call)."""

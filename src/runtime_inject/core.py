@@ -108,7 +108,7 @@ class RuntimeConfig:
     cache_max_turns: int = 8
     turn_decay: float = 0.65
     assistant_weight: float = 0.7
-    msg_max_chars: int = 600
+    msg_max_chars: int = 10000
     recent_context_hours: float = 24.0
     recent_context_max_cards: int = 40
     gate_mode: str = "jev"
@@ -139,8 +139,8 @@ class RuntimeConfig:
     ocr_binary: str = ""
     ocr_timeout_seconds: float = 1.2
     ocr_max_images: int = 5
-    ocr_max_chars_per_image: int = 240
-    ocr_max_chars: int = 600
+    ocr_max_chars_per_image: int = 10000
+    ocr_max_chars: int = 10000
     muted_cards_file: str = ""
     structure_file: str = ""
 
@@ -467,7 +467,7 @@ def extract_transcript_image_paths(obj: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(paths)
 
 
-def normalize_ocr_text(raw: str, *, max_chars: int = 240) -> str:
+def normalize_ocr_text(raw: str, *, max_chars: int = 10000) -> str:
     """Collapse whitespace in OCR output and cap its length."""
     if max_chars <= 0:
         return ""
@@ -482,8 +482,8 @@ def format_message_with_ocr(
     ocr_by_path: Mapping[str, str],
     *,
     max_images: int = 5,
-    max_chars_per_image: int = 240,
-    max_total_chars: int = 600,
+    max_chars_per_image: int = 10000,
+    max_total_chars: int = 10000,
 ) -> ContextMessage:
     """Append normalized ``[Image OCR]`` text for a message's image attachments."""
     if not msg.media_paths or max_images <= 0 or max_total_chars <= 0:
@@ -1199,7 +1199,7 @@ def build_gate_messages(
     candidates: Sequence[RuntimeCandidate],
     max_inject: int,
     *,
-    msg_max_chars: int = 600,
+    msg_max_chars: int = 10000,
     room_context: str = "",
     recent_context: str = "",
 ) -> list[dict[str, str]]:
@@ -1226,7 +1226,7 @@ def build_jev_card_messages(
     context_messages: Sequence[ContextMessage] | str,
     candidate: RuntimeCandidate,
     *,
-    msg_max_chars: int = 600,
+    msg_max_chars: int = 10000,
     room_context: str = "",
     recent_context: str = "",
 ) -> list[dict[str, str]]:
