@@ -227,6 +227,85 @@ class SearchAndPolicyTest(unittest.TestCase):
         self.assertIn("b#2", text_both)
         self.assertNotIn("b#1", text_both)
 
+    def test_cli_and_timeline_normalize_offset_and_local_date_bounds(self):
+        # 2026-12-31 01:00+08:00 == 2026-12-30T17:00:00Z (local midnight boundary)
+        db.insert_card(
+            self.conn,
+            _card("tz#early", room="roomA", headline="凌晨一点本地卡", ts="2026-12-30T17:00:00Z"),
+        )
+        # 2026-12-31 14:13+08:00 == 2026-12-31T06:13:00Z (inside 12:00..19:00+08:00)
+        db.insert_card(
+            self.conn,
+            _card("tz#mid", room="roomA", headline="下午两点本地卡", ts="2026-12-31T06:13:00Z"),
+        )
+        # 2026-12-31 20:07+08:00 == 2026-12-31T12:07:00Z (outside 12:00..19:00+08:00)
+        db.insert_card(
+            self.conn,
+            _card("tz#late", room="roomA", headline="晚上八点本地卡", ts="2026-12-31T12:07:00Z"),
+        )
+        self.conn.execute(
+            "INSERT INTO clusters (cluster_id, summary, parent_cluster_id, level) "
+            "VALUES ('c-tz', '时区', NULL, 1)"
+        )
+        for cid in ("tz#early", "tz#mid", "tz#late"):
+            self.conn.execute(
+                "INSERT INTO cluster_members (card_id, cluster_id, role) VALUES (?, 'c-tz', 'primary')",
+                (cid,),
+            )
+        self.conn.commit()
+
+        with mock.patch("timefmt.load_settings", return_value={"timezone": "Asia/Shanghai"}):
+            out_offset = io.StringIO()
+            with mock.patch("sys.stdout", out_offset):
+                retrieval._main(
+                    [
+                        "--db",
+                        str(self.path),
+                        "--viewer",
+                        "roomA",
+                        "--readonly",
+                        "--time",
+                        "2026-12-31T12:00:00+08:00",
+                        "2026-12-31T19:00:00+08:00",
+                        "--room",
+                        "roomA",
+                    ]
+                )
+            text_offset = out_offset.getvalue()
+            self.assertIn("tz#mid", text_offset)
+            self.assertNotIn("tz#early", text_offset)
+            self.assertNotIn("tz#late", text_offset)
+
+            out_day = io.StringIO()
+            with mock.patch("sys.stdout", out_day):
+                retrieval._main(
+                    [
+                        "--db",
+                        str(self.path),
+                        "--viewer",
+                        "roomA",
+                        "--readonly",
+                        "--time",
+                        "2026-12-31",
+                        "2026-12-31",
+                        "--room",
+                        "roomA",
+                    ]
+                )
+            text_day = out_day.getvalue()
+            self.assertIn("tz#early", text_day)
+            self.assertIn("tz#mid", text_day)
+            self.assertIn("tz#late", text_day)
+
+            tl_hits = retrieval.timeline(
+                self.conn,
+                self.view_a,
+                "c-tz",
+                since="2026-12-31T12:00:00+08:00",
+                until="2026-12-31T19:00:00+08:00",
+            )
+            self.assertEqual([h.card_id for h in tl_hits], ["tz#mid"])
+
 
 class TrajectoryAndCommunitiesTest(unittest.TestCase):
     def setUp(self):

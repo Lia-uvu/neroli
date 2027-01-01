@@ -478,6 +478,27 @@ class NeroliMcpServerTest(unittest.TestCase):
         self.assertIn("loft#1", tz_norm)
         self.assertNotIn("den#2", tz_norm)
 
+        with mock.patch("timefmt.load_settings", return_value={"timezone": "Asia/Shanghai"}):
+            mixed_range = mcp_server.call_tool(
+                self.conn,
+                None,
+                "neroli_recall",
+                {
+                    "viewer": "den",
+                    "since": "2026-08-03",
+                    "until": "2026-08-03T01:00:00+08:00",
+                },
+            )
+            self.assertFalse(mixed_range.get("isError"))
+
+            naive_time = mcp_server.call_tool(
+                self.conn,
+                None,
+                "neroli_recall",
+                {"viewer": "den", "since": "2026-08-03T01:00:00"},
+            )
+            self.assertTrue(naive_time["isError"])
+
         inherited = self.call("neroli_card", {"card_id": "den#1"}, default_viewer="den")
         self.assertIn("只有 den 能看的细节", inherited)
 

@@ -7,9 +7,7 @@ once on startup for switch-viewer hints, and delegates all memory operations to
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import json
-import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -21,6 +19,7 @@ import db
 import retrieval
 import workbench
 from policy import View, parse_view
+from timefmt import parse_time_bound
 
 SERVER_INFO = {"name": "neroli", "version": "2.0.0"}
 SUPPORTED_PROTOCOL_VERSIONS = {
@@ -37,7 +36,6 @@ MAX_EXPANDED_CARDS = 6
 MAX_BATCH_CARDS = 12
 MAX_RAW_CHARS = 48_000
 MAX_RAW_CONTEXT_TURNS = 10
-DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TIME_INPUT_DESCRIPTION = (
     "Valid YYYY-MM-DD date or RFC 3339 timestamp with timezone offset "
     "(for example 2026-10-31 or 2026-10-31T22:00:00+08:00; Z also accepted)."
@@ -403,33 +401,24 @@ def _optional_text(
     return stripped or None
 
 
-def _optional_time(arguments: dict[str, Any], key: str) -> str | None:
+def _optional_time(
+    arguments: dict[str, Any], key: str, *, end: bool = False
+) -> str | None:
     value = _optional_text(arguments, key, maximum=64)
     if value is None:
         return None
     try:
-        if DATE_ONLY_RE.fullmatch(value):
-            dt.date.fromisoformat(value)
-            return value
-        if "T" not in value:
-            raise ValueError
-        parsed = dt.datetime.fromisoformat(
-            value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
-        )
-        if parsed.tzinfo is None:
-            raise ValueError
+        return parse_time_bound(value, end=end, require_tz=True)
     except ValueError as exc:
         raise ToolInputError(
             f"{key} must be a valid YYYY-MM-DD date or RFC 3339 timestamp with timezone"
         ) from exc
-    normalized = parsed.astimezone(dt.timezone.utc).isoformat()
-    return normalized.replace("+00:00", "Z")
 
 
 def _time_range(arguments: dict[str, Any]) -> tuple[str | None, str | None]:
-    since = _optional_time(arguments, "since")
-    until = _optional_time(arguments, "until")
-    if since and until and since > retrieval._until_bound(until):
+    since = _optional_time(arguments, "since", end=False)
+    until = _optional_time(arguments, "until", end=True)
+    if since and until and since > until:
         raise ToolInputError("since must not be later than until")
     return since, until
 

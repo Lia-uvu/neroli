@@ -19,7 +19,7 @@ from .types import (
     RawTurn,
     Trajectory,
     TrajectoryNode,
-    _until_bound,
+    _time_filters,
 )
 
 
@@ -124,12 +124,9 @@ def timeline(
     rm_sql, rm_params = policy.room_filter_sql(rooms, "c")
     clauses = ["cm.role = 'primary'", f"cm.cluster_id IN ({ph})", vis_sql, rm_sql]
     params: list[Any] = [*ids, *vis_params, *rm_params]
-    if since:
-        clauses.append("c.timestamp >= ?")
-        params.append(since)
-    if until:
-        clauses.append("c.timestamp <= ?")
-        params.append(_until_bound(until))
+    t_clauses, t_params = _time_filters(since, until, "c")
+    clauses.extend(t_clauses)
+    params.extend(t_params)
     limit_sql = ""
     if limit is not None:
         limit_sql = " LIMIT ?"

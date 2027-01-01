@@ -6,17 +6,15 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
-from timefmt import format_local_timestamp
+from timefmt import format_local_timestamp, normalize_time_bound
 
 _NONASCII_GAP = re.compile(r"(?<=[^\x00-\x7f])\s+(?=[^\x00-\x7f])")
 _SQLITE_IN_CHUNK = 500
 
 
 def _until_bound(until: str | None) -> str | None:
-    """Extend date-only bounds to end-of-day so single-day ranges stay inclusive."""
-    if until and len(until) <= 10:
-        return until + "T23:59:59Z"
-    return until
+    """Normalize an upper time bound to UTC ``Z`` (inclusive end-of-day for dates)."""
+    return normalize_time_bound(until, end=True)
 
 
 def _clean_snip(snip: str) -> str:
@@ -32,7 +30,7 @@ def _time_filters(
     params: list[Any] = []
     if since:
         clauses.append(f"{pfx}timestamp >= ?")
-        params.append(since)
+        params.append(normalize_time_bound(since, end=False))
     if until:
         clauses.append(f"{pfx}timestamp <= ?")
         params.append(_until_bound(until))
