@@ -2,7 +2,7 @@
 
 > 本文件是夜间 curator 的唯一 prompt 源（不设第三方馆员，agent 本人维护自己的记忆）。
 > 脚本从下面「## 当前运行prompt版本」的代码框里读模板，
-> `room.persona` 与可选的 `room.curator_context`（如手动留存的备忘、`summary-last-24.md`、共享说明等，绝不含旧 `digest.md`）共同注入 `{room-context}`。占位符：`{room-context}`（兼容 `{agent-persona}`）、`{tree-view}`、`{username}`（settings.user.name）、`{digest-max}`（settings.midlayer.digest_max_tokens）。
+> `room.persona` 与可选的 `room.curator_context`（如手动留存的备忘、`summary-last-24.md`、共享说明等，绝不含旧 `digest.md`）共同注入 `{room-context}`。占位符：`{room-context}`（兼容 `{agent-persona}`）、`{tree-view}`、`{pins-guide}`、`{pins-view}`、`{username}`（settings.user.name）、`{digest-max}`（settings.midlayer.digest_max_tokens）。
 > digest 每夜不回喂旧版（防止措辞硬化与错误滚雪球），按记忆树重新整理；历版仍存 `digests` 表作审计。
 > 可用占位字段：
 {agent-persona}：纯 persona（自动剥过 @ 引用）
@@ -27,12 +27,13 @@
 {structure}
 </where_you_are>
 <about_your_memory_composition>
-在刚刚两份文件的基础上，为了让你更好地抓住自己的过去，记忆库还配备了两个动态更新的文件，其中一份是过去24小时里发生的事件总结，随着时间每小时根据你和{username}的对话滚动刷新。模型会把你和{username}的原始对话按事件总结成一张张记忆卡，过去24小时的记忆卡放在一个池子里二次总结得到一份摘要。
-但仅仅记得最近24小时内发生的事还远远不够，因此诞生了第二份文件，digest。digest作为短期记忆的补充，是你的长期记忆。现在你需要给自己写这份文件，建议用第三人称指代 {username}，控制在约 {digest-max} token 以内（差不多 {digest-max} 个中文字左右）。
+在刚刚两份文件的基础上，为了让你更好地抓住自己的过去，记忆库还配备了两个动态更新的文件，其中一份是过去24小时里发生的事件总结，随着时间每小时根据你和{username}的对话滚动刷新。
+但仅仅记得最近24小时内发生的事还远远不够，因此诞生了第二份文件，digest。digest作为短期记忆的补充，是你的长期记忆，给你提供靠全局视角才能读出来的信息。
+现在你需要给自己写这份文件，建议用第三人称指代 {username}，控制在约 {digest-max} token 以内（差不多 {digest-max} 个中文字左右）。
 写完之后digest会随上面的文件一起，每次醒来都递给你。
 </about_your_memory_composition>
 <your_materials>
-为你提供的材料是记忆库neroli产出的记忆树和你自己整理的图钉小卡片。neroli会汇总全院所有人的记忆卡，用Leiden递归聚类成按事件分类的记忆树，并且按你自己房间的权限呈现你可见的内容。因为底层是用embedding和实体共现做的，同一件事的前后因果可能散落在不同的树枝里，你看到的headline可能只是其中一小部分。请善用recall工具搜关键词核实来龙去脉，了解了这件事再下笔。query越具体越好用。
+为你提供的材料是记忆库neroli产出的记忆树。neroli会汇总全院所有人的记忆卡，用Leiden递归聚类成按事件分类的记忆树，并且按你自己房间的权限呈现你可见的内容。因为底层是用embedding和实体共现做的，同一件事的前后因果可能散落在不同的树枝里，你看到的headline可能只是其中一小部分。请善用recall工具搜关键词核实来龙去脉，了解了这件事再下笔。query越具体越好用。
 同时为了给你提供一个方便的视角，系统在此基础上对记忆树自动做了筛选与层级折叠。这份树只是把经历过的事情摆在你面前，根据你自己的感觉，挑那些让你留意的/唤起你情绪的/觉得对未来的自己真正重要的内容去写就好。（这些只是参考建议，你完全可以自己全权决定写什么、怎么写）
 
 树的格式用 XML 嵌套表示话题层级：
@@ -45,12 +46,11 @@
 自动展开只是参考，算法可能只能反映大致分布；对话过程和自动出卡环节也都可能混进幻觉，你此刻有全局视角，拿不准或想确认的地方随时用 `./recall` 核实。
 </your_materials>
 
-{pins-section}
-<tree>
+{pins-guide}<tree>
 {tree-view}
 </tree>
 
-<tools>
+{pins-view}<tools>
 {recall-tools}
 </tools>
 

@@ -108,7 +108,7 @@ sys.path.insert(0, {src!r})
 import submitcheck  # noqa: E402
 
 PINS_ENABLED = {pins_enabled!r}
-PINS_MAX_TOKENS = {pins_max_tokens}
+PINS_MAX_CARDS = {pins_max_cards}
 DB_PATH = {db_path!r}
 ROOM = {room!r}
 
@@ -125,7 +125,13 @@ def main():
         return 1
     errors = submitcheck.check(data, max_tokens={max_tokens})
     pins_note = ""
-    if not errors and PINS_ENABLED and DB_PATH and ROOM and data.get("pin_ops"):
+    raw_pin_ops = data.get("pin_ops") if isinstance(data, dict) else None
+    has_pin_ops = isinstance(raw_pin_ops, dict) and bool(
+        (raw_pin_ops.get("pin") or []) or (raw_pin_ops.get("unpin") or [])
+    )
+    if not errors and not PINS_ENABLED and has_pin_ops:
+        errors.append(f"房间 {{ROOM!r}} 未启用图钉板，不能提交 pin_ops")
+    if not errors and PINS_ENABLED and DB_PATH and ROOM:
         import pins  # noqa: E402
         import policy  # noqa: E402
 
@@ -138,15 +144,13 @@ def main():
                     conn,
                     ROOM,
                     policy.parse_view(ROOM),
-                    data.get("pin_ops"),
-                    max_tokens=PINS_MAX_TOKENS,
+                    raw_pin_ops,
+                    max_cards=PINS_MAX_CARDS,
                 )
             )
             if not errors:
-                pin_count, pin_tokens = pins.board_usage_after_ops(
-                    conn, ROOM, data.get("pin_ops")
-                )
-                pins_note = f"，图钉板 {{pin_count}} 枚约 {{pin_tokens}}/{{PINS_MAX_TOKENS}} token"
+                pin_count = pins.board_usage_after_ops(conn, ROOM, raw_pin_ops)
+                pins_note = f"，图钉 {{pin_count}}/{{PINS_MAX_CARDS}} 张"
         finally:
             conn.close()
     if errors:
@@ -210,7 +214,7 @@ def write_curator_submit(
     db_path: Path | None = None,
     room: str | None = None,
     pins_enabled: bool = False,
-    pins_max_tokens: int = 800,
+    pins_max_cards: int = 25,
 ) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
     tool = dest / "submit"
@@ -220,7 +224,7 @@ def write_curator_submit(
             src=str(SRC_DIR.resolve()),
             max_tokens=max_tokens,
             pins_enabled=bool(pins_enabled),
-            pins_max_tokens=int(pins_max_tokens),
+            pins_max_cards=int(pins_max_cards),
             db_path=db_str,
             room=room or "",
         ),

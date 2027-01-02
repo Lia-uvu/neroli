@@ -1,3 +1,4 @@
+-- schema v22（2027-01-02，极简卡片图钉表 curator_pinned_cards，替代 v20 的 curator_pins/curator_pin_cards）
 -- schema v21（2026-12-16，tag_resolve_state 记录未归并 df=1 标签审查水位）
 -- schema v20（2026-12-16，每房间动态图钉板 curator_pins + curator_pin_cards）
 -- schema v19（2026-12-13，card_salience 新增 key_scope，区分公开层与 private 层关键卡）
@@ -32,7 +33,7 @@
 -- 暂未含（待设计）：profile 画像注入层；embedding 向量索引。
 
 PRAGMA journal_mode = WAL;
-PRAGMA user_version = 21;
+PRAGMA user_version = 22;
 
 CREATE TABLE IF NOT EXISTS pipeline_runs (
   id TEXT PRIMARY KEY,
@@ -408,29 +409,19 @@ CREATE TABLE IF NOT EXISTS digests (
   PRIMARY KEY (night, room)
 );
 
--- 动态图钉板（v20）：每房间独立维护的长期线索锚点，绑定永久 card_id 集合，解耦夜间重聚类。
-CREATE TABLE IF NOT EXISTS curator_pins (
-  pin_id        TEXT NOT NULL,
+-- 卡片图钉表（v22）：每房间直接钉选永久 card_id 集合，无二手笔记，每夜在树后全展开。
+CREATE TABLE IF NOT EXISTS curator_pinned_cards (
   room          TEXT NOT NULL,
-  note          TEXT NOT NULL DEFAULT '',
+  card_id       TEXT NOT NULL REFERENCES cards(card_id) ON DELETE CASCADE,
   status        TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
-  created_night TEXT NOT NULL,
+  pinned_night  TEXT NOT NULL,
   updated_night TEXT NOT NULL,
-  PRIMARY KEY (room, pin_id)
+  PRIMARY KEY (room, card_id)
 );
-CREATE INDEX IF NOT EXISTS curator_pins_room_status_idx
-  ON curator_pins(room, status, updated_night DESC);
-
-CREATE TABLE IF NOT EXISTS curator_pin_cards (
-  room        TEXT NOT NULL,
-  pin_id      TEXT NOT NULL,
-  card_id     TEXT NOT NULL REFERENCES cards(card_id) ON DELETE CASCADE,
-  added_night TEXT NOT NULL,
-  PRIMARY KEY (room, pin_id, card_id),
-  FOREIGN KEY (room, pin_id) REFERENCES curator_pins(room, pin_id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS curator_pin_cards_card_idx
-  ON curator_pin_cards(card_id);
+CREATE INDEX IF NOT EXISTS curator_pinned_cards_room_status_idx
+  ON curator_pinned_cards(room, status, updated_night DESC);
+CREATE INDEX IF NOT EXISTS curator_pinned_cards_card_idx
+  ON curator_pinned_cards(card_id);
 
 -- 卡片取用日志（v8）：--card 展开时记一笔，treesnap 聚合成取用热喂 curator。
 -- ts 由写入方给 UTC ISO（与 cards.timestamp 可比）；DEFAULT 只是兜底。

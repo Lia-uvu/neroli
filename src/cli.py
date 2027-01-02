@@ -958,7 +958,7 @@ def _run_curate_stage(
                 rc = f" [recall={r['recall_calls']}]" if "recall_calls" in r else ""
                 po = r.get("pin_ops") or {}
                 po_str = (
-                    f" [pins +{po.get('added', 0)}/~{po.get('updated', 0)}/-{po.get('removed', 0)}]"
+                    f" [pins +{po.get('pinned', 0)}/-{po.get('unpinned', 0)}]"
                     if any(po.values())
                     else ""
                 )
@@ -1446,7 +1446,7 @@ def _run_subcommand(argv: list[str]) -> int:
     p_cur.add_argument("--night", default=None)
     p_cur.add_argument("--context-room", default=None)
     p_cur.add_argument("--room", default=None, help="Only curate the specified room.")
-    p_cur.add_argument("--cold-start", action="store_true", help="Disable tree time decay and widen expansion for initial pin board setup.")
+    p_cur.add_argument("--cold-start", action="store_true", help="Disable tree time decay and show all salience key cards for cold start.")
 
     # history
     p_hist = sub.add_parser("history", help="Query or render canonical conversation history.")

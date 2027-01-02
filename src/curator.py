@@ -47,10 +47,10 @@ def digest_max_tokens(*, cfg: Config | None = None) -> int:
     return int(mid.get("digest_max_tokens", mid.get("digest_max_chars", 1000)))
 
 
-def pins_max_tokens(*, cfg: Config | None = None) -> int:
-    """图钉板（所有活跃纸片 note 合计）的注入预算（token 估算值）。"""
+def pins_max_cards(*, cfg: Config | None = None) -> int:
+    """图钉卡片数量硬上限（动态读取 settings.midlayer.pins_max_cards）。"""
     mid = _midlayer_settings(cfg)
-    return int(mid.get("pins_max_tokens", pins.DEFAULT_PINS_MAX_TOKENS))
+    return int(mid.get("pins_max_cards", pins.DEFAULT_PINS_MAX_CARDS))
 
 
 def pins_enabled_for_room(room: str, *, cfg: Config | None = None) -> bool:
@@ -125,21 +125,22 @@ def export_workbench(
     (dest / "tree-view.md").write_text(tree_view, encoding="utf-8")
 
     pins_on = pins_enabled_for_room(room, cfg=active_cfg)
-    pins_limit = pins_max_tokens(cfg=active_cfg)
+    pins_limit = pins_max_cards(cfg=active_cfg)
+    pins_view_path = dest / "pins-view.md"
     if pins_on:
-        fresh_ids = treesnap.collect_fresh_card_ids(
-            conn,
-            night=night,
-            viewer=view,
-            fresh_after_night=last_success,
-            fresh_from_success=True,
-        )
         pins_view = pins.render_pins_xml(
-            conn, room, view, fresh_card_ids=fresh_ids, max_tokens=pins_limit
+            conn,
+            room,
+            view,
+            max_cards=pins_limit,
+            omit_when_empty=cold_start,
         )
-        (dest / "pins-view.md").write_text(pins_view + "\n", encoding="utf-8")
+        if pins_view:
+            pins_view_path.write_text(pins_view + "\n", encoding="utf-8")
+        else:
+            pins_view_path.unlink(missing_ok=True)
     else:
-        (dest / "pins-view.md").unlink(missing_ok=True)
+        pins_view_path.unlink(missing_ok=True)
 
     workbench.write_recall_wrapper(dest, db_path, room)
     workbench.write_curator_submit(
@@ -148,7 +149,7 @@ def export_workbench(
         db_path=db_path,
         room=room,
         pins_enabled=pins_on,
-        pins_max_tokens=pins_limit,
+        pins_max_cards=pins_limit,
     )
     return dest
 
@@ -308,32 +309,36 @@ def _extract_prompt_block(text: str, heading: str) -> str:
     return m.group(2).strip() if m else ""
 
 
-def _render_pins_section(
-    room: str, dest: Path, *, cfg: Config, cold_start: bool = False
+def _render_pins_guide(
+    room: str, *, cfg: Config, cold_start: bool = False
 ) -> str:
     if not pins_enabled_for_room(room, cfg=cfg):
         return ""
     if not PIN_BOARD_PROMPT_FILE.is_file():
         raise FileNotFoundError(f"missing pin board prompt file: {PIN_BOARD_PROMPT_FILE}")
     raw = PIN_BOARD_PROMPT_FILE.read_text(encoding="utf-8")
-    template = _extract_prompt_block(raw, "当前运行prompt版本")
+    heading = "冷启动prompt版本" if cold_start else "常规运行prompt版本"
+    template = _extract_prompt_block(raw, heading)
     if not template:
-        raise ValueError(f"missing '当前运行prompt版本' block in {PIN_BOARD_PROMPT_FILE}")
-    cold_block = _extract_prompt_block(raw, "冷启动补充") if cold_start else ""
-    cold_note = f"\n\n{cold_block}" if cold_block else ""
-    pins_view = _workbench_text(dest, "pins-view.md", fallback='<pins empty="true" />')
-    pins_max = str(pins_max_tokens(cfg=cfg))
+        raise ValueError(f"missing '{heading}' block in {PIN_BOARD_PROMPT_FILE}")
+    pins_max = str(pins_max_cards(cfg=cfg))
     replacements = {
-        "{pins-view}": pins_view,
-        "{pins_view}": pins_view,
         "{pins-max}": pins_max,
         "{pins_max}": pins_max,
-        "{cold-start-note}": cold_note,
-        "{cold_start_note}": cold_note,
     }
     pattern = re.compile("|".join(re.escape(k) for k in replacements))
     body = pattern.sub(lambda m: replacements[m.group(0)], template)
     return body + "\n\n"
+
+
+def _render_pins_view(room: str, dest: Path, *, cfg: Config) -> str:
+    if not pins_enabled_for_room(room, cfg=cfg):
+        return ""
+    path = dest / "pins-view.md"
+    if not path.exists():
+        return ""
+    text = path.read_text(encoding="utf-8").strip()
+    return f"{text}\n\n" if text else ""
 
 
 def _fill_prompt(
@@ -351,7 +356,8 @@ def _fill_prompt(
     long_term = _render_long_term(room, cfg=active_cfg)
     summary_last24 = _render_summary_last24(room, cfg=active_cfg)
     tree_view = _workbench_text(dest, "tree-view.md")
-    pins_section = _render_pins_section(room, dest, cfg=active_cfg, cold_start=cold_start)
+    pins_guide = _render_pins_guide(room, cfg=active_cfg, cold_start=cold_start)
+    pins_view = _render_pins_view(room, dest, cfg=active_cfg)
     settings = active_cfg.settings or load_settings()
     template = fill_username(_prompt_template(), settings=settings)
     max_tok = str(digest_max_tokens(cfg=active_cfg))
@@ -368,8 +374,10 @@ def _fill_prompt(
         "{long_term}": long_term,
         "{summary-last-24}": summary_last24,
         "{summary_last_24}": summary_last24,
-        "{pins-section}": pins_section,
-        "{pins_section}": pins_section,
+        "{pins-guide}": pins_guide,
+        "{pins_guide}": pins_guide,
+        "{pins-view}": pins_view,
+        "{pins_view}": pins_view,
         "{tree-view}": tree_view,
         "{tree_view}": tree_view,
         "{recall-tools}": recall_tools,
@@ -412,21 +420,21 @@ def _validate_submission_dict(
     *,
     max_tokens: int,
     pins_on: bool,
-    pins_max: int = pins.DEFAULT_PINS_MAX_TOKENS,
+    pins_max: int = pins.DEFAULT_PINS_MAX_CARDS,
 ) -> list[str]:
     errors = submitcheck.check(data, max_tokens=max_tokens)
     if errors or not isinstance(data, dict):
         return errors
     pin_ops = data.get("pin_ops")
-    if pin_ops:
-        if not pins_on:
+    if not pins_on:
+        if pins.has_pin_ops(pin_ops):
             errors.append(f"房间 {room!r} 未启用图钉板，不能提交 pin_ops")
-        else:
-            errors.extend(
-                pins.validate_pin_ops(
-                    conn, room, parse_view(room), pin_ops, max_tokens=pins_max
-                )
+    else:
+        errors.extend(
+            pins.validate_pin_ops(
+                conn, room, parse_view(room), pin_ops, max_cards=pins_max
             )
+        )
     return errors
 
 
@@ -452,7 +460,7 @@ def run_curation(
     results = []
     failures: list[tuple[str, Exception]] = []
     limit_tokens = digest_max_tokens(cfg=active_cfg)
-    pins_limit_tokens = pins_max_tokens(cfg=active_cfg)
+    pins_limit_cards = pins_max_cards(cfg=active_cfg)
     for room in target_rooms:
         prompt = ""
         error_recorded = False
@@ -479,7 +487,7 @@ def run_curation(
                     parsed,
                     max_tokens=limit_tokens,
                     pins_on=pins_on,
-                    pins_max=pins_limit_tokens,
+                    pins_max=pins_limit_cards,
                 ):
                     parsed = None
                 if parsed is None:
@@ -506,7 +514,7 @@ def run_curation(
                     parsed,
                     max_tokens=limit_tokens,
                     pins_on=pins_on,
-                    pins_max=pins_limit_tokens,
+                    pins_max=pins_limit_cards,
                 ):
                     parsed = None
                 submitted = parsed is not None
@@ -518,7 +526,7 @@ def run_curation(
                         parsed,
                         max_tokens=limit_tokens,
                         pins_on=pins_on,
-                        pins_max=pins_limit_tokens,
+                        pins_max=pins_limit_cards,
                     )
                     if errors:
                         record_model_call(
@@ -538,8 +546,8 @@ def run_curation(
             record_model_call(conn, run_id, f"curate:{room}", prompt, raw, parsed, session_id=room)
             pin_counts = (
                 pins.apply_pin_ops(conn, room, night, parsed.get("pin_ops"))
-                if pins_on and parsed.get("pin_ops")
-                else {"added": 0, "updated": 0, "removed": 0}
+                if pins_on and pins.has_pin_ops(parsed.get("pin_ops"))
+                else {"pinned": 0, "unpinned": 0}
             )
             digest = _limit_digest(parsed.get("digest") or "", max_tokens=limit_tokens)
             if digest:
@@ -835,7 +843,7 @@ def export_curate_job(
         "model": profile.model,
         "workbench_dir": str(dest),
         "max_tokens": limit_tokens,
-        "pins_max_tokens": pins_max_tokens(cfg=active_cfg),
+        "pins_max_cards": pins_max_cards(cfg=active_cfg),
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
     _atomic_write_text(prompt_path, prompt_body + queue_footer)
@@ -901,7 +909,10 @@ def import_curate_jobs(
                 night = str(meta["night"])
                 model_name = str(meta.get("model") or meta.get("profile") or "queue")
                 limit_tokens = int(meta.get("max_tokens") or digest_max_tokens(cfg=active_cfg))
-                pins_limit_tokens = int(meta.get("pins_max_tokens") or pins_max_tokens(cfg=active_cfg))
+                raw_pins_max = meta.get("pins_max_cards")
+                pins_limit_cards = int(
+                    raw_pins_max if raw_pins_max is not None else pins_max_cards(cfg=active_cfg)
+                )
             except (ValueError, KeyError, TypeError) as exc:
                 failed.append({"job_id": file_job_id, "error": f"invalid curate metadata: {exc}"})
                 continue
@@ -925,7 +936,7 @@ def import_curate_jobs(
                 parsed,
                 max_tokens=limit_tokens,
                 pins_on=pins_on,
-                pins_max=pins_limit_tokens,
+                pins_max=pins_limit_cards,
             )
             run_id = _run_id_for(model_name, room)
 
@@ -953,8 +964,8 @@ def import_curate_jobs(
             try:
                 pin_counts = (
                     pins.apply_pin_ops(conn, room, night, parsed.get("pin_ops"))
-                    if pins_on and parsed.get("pin_ops")
-                    else {"added": 0, "updated": 0, "removed": 0}
+                    if pins_on and pins.has_pin_ops(parsed.get("pin_ops"))
+                    else {"pinned": 0, "unpinned": 0}
                 )
                 digest = _limit_digest(parsed.get("digest") or "", max_tokens=limit_tokens)
                 if digest:

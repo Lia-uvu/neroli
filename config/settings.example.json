@@ -150,6 +150,8 @@
     "timeout_seconds": 900,
     "snapshot_keep_nights": 14,
     "digest_max_tokens": 1000,
+    "pins_max_cards": 25,
+    "pins_rooms": [],
     "home_min": 0.5,
     "split_min": 0.3
   },

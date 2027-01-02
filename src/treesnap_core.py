@@ -251,6 +251,178 @@ def render_memory_tree(
     if not stats:
         return f"（{night} 对当前视角尚无可见记忆卡）\n"
 
+    # 预计算全局年份范围与节点属性/冷枝渲染辅助
+    all_visible_cards = [c for cards in direct_cards.values() for c in cards]
+    years = {
+        ld[:4]
+        for c in all_visible_cards
+        for ld in (local_date(c.get("timestamp"), tz),)
+        if len(ld) >= 4 and ld != "—"
+    }
+    multi_year = len(years) > 1
+    all_months = sorted(
+        {
+            ld[:7]
+            for c in all_visible_cards
+            for ld in (local_date(c.get("timestamp"), tz),)
+            if len(ld) >= 7 and ld != "—"
+        }
+    )
+    span_str = f"{all_months[0]}..{all_months[-1]}" if all_months else "—"
+
+    def _node_attrs(
+        cid: str, *, merged: int | None = None, show_own: bool = False
+    ) -> str:
+        st = stats[cid]
+        cards = sub_cards[cid]
+        parts = [f'id="{xml_attr(cid)}"', f'n="{st["n"]}"']
+        if show_own and not viewer_all_rooms:
+            own_cnt = sum(1 for c in cards if is_own_room_fn(c.get("room") or ""))
+            if own_cnt < st["n"]:
+                parts.append(f'own="{own_cnt}/{st["n"]}"')
+        hist = format_hist(cards, tz=tz, multi_year=multi_year)
+        if hist:
+            parts.append(f'hist="{hist}"')
+        if st["fresh"]:
+            parts.append(f'new="{st["fresh"]}"')
+        if st["reads"] and st["latest_read_age"] <= 30.0:
+            parts.append(f'r="{st["reads"]}"')
+        if merged is not None:
+            parts.append(f'merged="{merged}"')
+        parts.append(f'tags="{xml_attr(cluster_tags(cid, 4))}"')
+        return " ".join(parts)
+
+    def _cold_line(cold_ids: list[str], indent: str) -> str:
+        cold_cards = sum(stats[c]["n"] for c in cold_ids)
+        parts = [
+            f"{c}({format_hist(sub_cards[c], tz=tz, multi_year=multi_year) or stats[c]['d1']}){cluster_tags(c, 2)}"
+            for c in cold_ids[:8]
+        ]
+        if len(cold_ids) > 8:
+            parts.append(f"+{len(cold_ids) - 8} more")
+        return f'{indent}<cold n="{cold_cards}" items="{xml_attr("; ".join(parts))}"/>'
+
+    seen_fresh_ids = {
+        c["card_id"]
+        for cards in sub_cards.values()
+        for c in cards
+        if is_fresh_card(c)
+    }
+    total_fresh = len(seen_fresh_ids)
+
+    root_attrs = [
+        f'night="{xml_attr(night)}"',
+        f'view="{xml_attr(viewer_label)}"',
+        f'span="{xml_attr(span_str)}"',
+    ]
+    if cold_start:
+        root_attrs.append('mode="cold-start"')
+    if fresh_baseline:
+        root_attrs.append(f'since="{xml_attr(fresh_baseline)}"')
+        root_attrs.append(f'since_new="{total_fresh}"')
+    else:
+        root_attrs.append(f'new="{total_fresh}"')
+    lines = [f'<memory_tree {" ".join(root_attrs)}>']
+
+    # 近期被 recall 查看较多的可见卡
+    recent_reads: list[tuple[int, str, str, str]] = []
+    seen_cards_all = {
+        c["card_id"]: (c.get("room") or "", c["headline"])
+        for cards in sub_cards.values()
+        for c in cards
+    }
+    for card_id, (room_name, headline) in seen_cards_all.items():
+        ev_list = acc_by_card.get(card_id, ())
+        recent_n = sum(1 for ats, _ in ev_list if age_days(ats) <= 14.0)
+        if recent_n > 0:
+            recent_reads.append((recent_n, card_id, room_name, headline))
+    if recent_reads:
+        recent_reads.sort(key=lambda t: (-t[0], t[1]))
+        lines.append("  <recalled>")
+        for n, cid, rm, hl in recent_reads[:5]:
+            rpart = f"[{rm}] " if rm else ""
+            lines.append(f"    {cid} r={n} {rpart}{hl}")
+        lines.append("  </recalled>")
+
+    if cold_start:
+        # 冷启动：关闭时间衰减、共爆合并与比例截断，按原树展示全部含 is_key/未打分卡的叶子
+        cold_display_by_leaf: dict[str, list[dict[str, Any]]] = {
+            cid: [
+                c
+                for c in sub_cards[cid]
+                if is_key_fn(c) or c["salience"] is None
+            ]
+            for cid, st in stats.items()
+            if st["is_leaf"]
+        }
+        active_leaf_ids = {
+            cid for cid, cards in cold_display_by_leaf.items() if cards
+        }
+        has_active_cold_cache: dict[str, bool] = {}
+
+        def has_active_cold(cid: str) -> bool:
+            if cid in has_active_cold_cache:
+                return has_active_cold_cache[cid]
+            res = (cid in active_leaf_ids) or any(
+                has_active_cold(ch) for ch in children.get(cid, ()) if ch in stats
+            )
+            has_active_cold_cache[cid] = res
+            return res
+
+        def fmt_leaf_cold_start(cid: str, indent: str) -> list[str]:
+            out = [f"{indent}<leaf {_node_attrs(cid, show_own=True)}>"]
+            for c in cold_display_by_leaf[cid]:
+                ld = local_date(c.get("timestamp"), tz)
+                if ld == "—":
+                    dstr = ""
+                elif multi_year:
+                    dstr = f"{ld[2:]} "
+                else:
+                    dstr = f"{ld[5:]} "
+                mark = "★" if is_key_fn(c) else "·"
+                rstr = f"[{c['room']}] " if c.get("room") else ""
+                out.append(f"{indent}  {mark} {dstr}{rstr}{c['headline']} ({c['card_id']})")
+            out.append(f"{indent}</leaf>")
+            return out
+
+        def walk_cold(cid: str, depth: int) -> None:
+            if cid not in stats:
+                return
+            indent = "  " * (depth + 1)
+            if stats[cid]["is_leaf"]:
+                if cid in active_leaf_ids:
+                    lines.extend(fmt_leaf_cold_start(cid, indent))
+                return
+
+            ch_list = [ch for ch in children.get(cid, ()) if ch in stats]
+            active_ch = [ch for ch in ch_list if has_active_cold(ch)]
+            cold_ch = [ch for ch in ch_list if not has_active_cold(ch)]
+
+            if depth > 0 and len(active_ch) == 1 and not cold_ch:
+                walk_cold(active_ch[0], depth)
+                return
+
+            if depth > 0 and not has_active_cold(cid):
+                return
+
+            tag_name = "topic" if depth == 0 else "group"
+            lines.append(f"{indent}<{tag_name} {_node_attrs(cid)}>")
+            active_ch.sort(key=lambda ch: (-stats[ch]["score"], ch))
+            for ch in active_ch:
+                walk_cold(ch, depth + 1)
+            if cold_ch:
+                cold_ch.sort(key=lambda ch: (-stats[ch]["score"], ch))
+                lines.append(_cold_line(cold_ch, indent + "  "))
+            lines.append(f"{indent}</{tag_name}>")
+
+        roots = [r for r in children.get(None, ()) if r in stats]
+        roots.sort(key=lambda r: (-stats[r]["score"], r))
+        for r in roots:
+            walk_cold(r, 0)
+
+        lines.append("</memory_tree>")
+        return "\n".join(lines) + "\n"
+
     # 非根内部节点的同期共爆检验
     for cid, st in stats.items():
         if st["is_leaf"]:
@@ -315,12 +487,8 @@ def render_memory_tree(
         blocked.update(descendants(cid))
 
     n_u = len(units)
-    if cold_start:
-        strong_n = min(n_u, max(20, min(40, round(n_u * 0.20))))
-        mid_n = min(n_u - strong_n, max(24, min(60, round(n_u * 0.30))))
-    else:
-        strong_n = min(n_u, max(14, min(28, round(n_u * 0.14))))
-        mid_n = min(n_u - strong_n, max(16, min(32, round(n_u * 0.16))))
+    strong_n = min(n_u, max(14, min(28, round(n_u * 0.14))))
+    mid_n = min(n_u - strong_n, max(16, min(32, round(n_u * 0.16))))
     unit_tier: dict[str, str] = {}
     for idx, u in enumerate(units):
         if idx < strong_n:
@@ -329,56 +497,6 @@ def render_memory_tree(
             unit_tier[u["cid"]] = "mid"
         else:
             unit_tier[u["cid"]] = "cold"
-
-    all_visible_cards = [c for cards in direct_cards.values() for c in cards]
-    years = {
-        ld[:4]
-        for c in all_visible_cards
-        for ld in (local_date(c.get("timestamp"), tz),)
-        if len(ld) >= 4 and ld != "—"
-    }
-    multi_year = len(years) > 1
-    all_months = sorted(
-        {
-            ld[:7]
-            for c in all_visible_cards
-            for ld in (local_date(c.get("timestamp"), tz),)
-            if len(ld) >= 7 and ld != "—"
-        }
-    )
-    span_str = f"{all_months[0]}..{all_months[-1]}" if all_months else "—"
-
-    def _node_attrs(
-        cid: str, *, merged: int | None = None, show_own: bool = False
-    ) -> str:
-        st = stats[cid]
-        cards = sub_cards[cid]
-        parts = [f'id="{xml_attr(cid)}"', f'n="{st["n"]}"']
-        if show_own and not viewer_all_rooms:
-            own_cnt = sum(1 for c in cards if is_own_room_fn(c.get("room") or ""))
-            if own_cnt < st["n"]:
-                parts.append(f'own="{own_cnt}/{st["n"]}"')
-        hist = format_hist(cards, tz=tz, multi_year=multi_year)
-        if hist:
-            parts.append(f'hist="{hist}"')
-        if st["fresh"]:
-            parts.append(f'new="{st["fresh"]}"')
-        if st["reads"] and st["latest_read_age"] <= 30.0:
-            parts.append(f'r="{st["reads"]}"')
-        if merged is not None:
-            parts.append(f'merged="{merged}"')
-        parts.append(f'tags="{xml_attr(cluster_tags(cid, 4))}"')
-        return " ".join(parts)
-
-    def _cold_line(cold_ids: list[str], indent: str) -> str:
-        cold_cards = sum(stats[c]["n"] for c in cold_ids)
-        parts = [
-            f"{c}({format_hist(sub_cards[c], tz=tz, multi_year=multi_year) or stats[c]['d1']}){cluster_tags(c, 2)}"
-            for c in cold_ids[:8]
-        ]
-        if len(cold_ids) > 8:
-            parts.append(f"+{len(cold_ids) - 8} more")
-        return f'{indent}<cold n="{cold_cards}" items="{xml_attr("; ".join(parts))}"/>'
 
     def short_date(ts: str | None) -> str:
         d = local_date(ts, tz)
@@ -582,46 +700,6 @@ def render_memory_tree(
         )
         has_active_cache[cid] = res
         return res
-
-    seen_fresh_ids = {
-        c["card_id"]
-        for cards in sub_cards.values()
-        for c in cards
-        if is_fresh_card(c)
-    }
-    total_fresh = len(seen_fresh_ids)
-
-    root_attrs = [
-        f'night="{xml_attr(night)}"',
-        f'view="{xml_attr(viewer_label)}"',
-        f'span="{xml_attr(span_str)}"',
-    ]
-    if fresh_baseline:
-        root_attrs.append(f'since="{xml_attr(fresh_baseline)}"')
-        root_attrs.append(f'since_new="{total_fresh}"')
-    else:
-        root_attrs.append(f'new="{total_fresh}"')
-    lines = [f'<memory_tree {" ".join(root_attrs)}>']
-
-    # 近期被 recall 查看较多的可见卡
-    recent_reads: list[tuple[int, str, str, str]] = []
-    seen_cards_all = {
-        c["card_id"]: (c.get("room") or "", c["headline"])
-        for cards in sub_cards.values()
-        for c in cards
-    }
-    for card_id, (room_name, headline) in seen_cards_all.items():
-        ev_list = acc_by_card.get(card_id, ())
-        recent_n = sum(1 for ats, _ in ev_list if age_days(ats) <= 14.0)
-        if recent_n > 0:
-            recent_reads.append((recent_n, card_id, room_name, headline))
-    if recent_reads:
-        recent_reads.sort(key=lambda t: (-t[0], t[1]))
-        lines.append("  <recalled>")
-        for n, cid, rm, hl in recent_reads[:5]:
-            rpart = f"[{rm}] " if rm else ""
-            lines.append(f"    {cid} r={n} {rpart}{hl}")
-        lines.append("  </recalled>")
 
     def walk(cid: str, depth: int) -> None:
         if cid not in stats:

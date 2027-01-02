@@ -432,6 +432,31 @@ class TurnsWatermarkTest(unittest.TestCase):
             ).fetchone()
             self.assertEqual(tuple(state_row), (1, 42))
             conn.commit()
+
+            mig22 = (
+                ROOT / "migrations" / "022-curator-pinned-cards.sql"
+            ).read_text(encoding="utf-8")
+            conn.executescript(mig22)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 22)
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            self.assertNotIn("curator_pins", tables)
+            self.assertNotIn("curator_pin_cards", tables)
+            self.assertIn("curator_pinned_cards", tables)
+            conn.execute(
+                "INSERT INTO curator_pinned_cards (room, card_id, pinned_night, updated_night) "
+                "VALUES ('greenhouse', 'c#1', '2027-01-02', '2027-01-02')"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO curator_pinned_cards (room, card_id, status, pinned_night, updated_night) "
+                    "VALUES ('greenhouse', 'c#2', 'deleted', '2027-01-02', '2027-01-02')"
+                )
+            conn.commit()
             self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             conn.close()
