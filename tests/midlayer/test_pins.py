@@ -591,7 +591,7 @@ class CardPinsTests(unittest.TestCase):
                 "den", "2027-01-02", den_dest, cfg=self.cfg, cold_start=False
             )
 
-        self.assertIn("你最多可以同时钉 **25 张**卡片", normal_prompt)
+        self.assertIn("这 **25 个**图钉位", normal_prompt)
         self.assertNotIn("第一次为首页挑图钉卡片", normal_prompt)
         self.assertIn('<pins count="1" max="25" remaining="24">', normal_prompt)
         self.assertLess(normal_prompt.index("<pins_guide>"), normal_prompt.index("<tree>"))
