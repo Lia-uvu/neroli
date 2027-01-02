@@ -1,7 +1,7 @@
 # 运维 · Incidents（高频排障剧本）
 
 > 只留**可能复发、靠静态测试抓不住**的运行期故障剧本。已修复并有回归测试的历史事故复盘归档在
-> [DESIGN-HISTORY/incidents-archive.md](../../DESIGN-HISTORY/incidents-archive.md)。
+> [incidents-archive.md](incidents-archive.md)。
 > 日常巡检入口：`bin/status.sh`（只读体检，专抓“该发生的没发生”）。
 
 ## 1. CLI / Codex 静默失败与 launchd PATH 漂移

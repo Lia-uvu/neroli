@@ -1,7 +1,7 @@
 # Neroli 历史事故归档（已修复）
 
 > 本文件归档**已定位、已修复并补齐回归测试**的历史事故复盘，供后续考古背景参考。
-> 现役高频故障排查与日常巡检见 [skills/ops/incidents.md](../skills/ops/incidents.md)。
+> 现役高频故障排查与日常巡检见 [incidents.md](incidents.md)。
 
 ## 2026-11-29 跨房出卡连坐卡住 `summary-last-24.md` 与白天 watcher 报警失灵
 
